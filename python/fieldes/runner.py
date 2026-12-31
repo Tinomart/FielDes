@@ -152,28 +152,49 @@ _paused = None
 last_hole = None
 
 
-def _holes(stmt):
-    ''' The placeholders -- `...` written where a call is given an argument -- in a top-level statement, as [(line, column)].  A statement
-        that has one is not run: the run stops before it, until what goes there is written (FielDes puts a placeholder in place of a
-        model that is taken out of a call that cannot do without it, and in the calls it writes for you).  `...` that is no argument
-        (the body of a stub function, `x[..., 0]`) is not one '''
+def _holes(stmt, source=''):
+    ''' The placeholders in a top-level statement of `source`, as [(line, column)]: `...` where something is needed (an argument of a call, the value of an assignment or a
+        return, a condition, what a `for` runs over, what a `with` opens or an `except` catches, the whole code of an `if`, a loop, a `try` or a `with`) and `___` where a name
+        is needed (Python takes no `...` there).  A statement that has one is not run: the run stops before it, until what goes there is written.  `...` as the code of a stub
+        function and `x[..., 0]` are not placeholders '''
     found = []
+    blank = (lambda n: isinstance(n, ast.Constant) and n.value is Ellipsis)
 
     def walk(node, in_call):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found.extend((r.value.lineno, r.value.col_offset) for r in ast.walk(node) if isinstance(r, ast.Return) and blank(r.value))
             return
-        if isinstance(node, ast.Constant) and node.value is Ellipsis:
+        if isinstance(node, (ast.ClassDef, ast.Lambda)):
+            return
+        if blank(node):
             if in_call:
                 found.append((node.lineno, node.col_offset))
             return
         if isinstance(node, ast.Subscript):
             walk(node.value, in_call)       # (what is indexed, not the index: numpy's `x[..., 0]`)
             return
+        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.ExceptHandler)):
+            for part in ('body', 'orelse', 'finalbody'):
+                code = getattr(node, part, None)
+                if code and len(code) == 1 and isinstance(code[0], ast.Expr) and blank(code[0].value):
+                    found.append((code[0].value.lineno, code[0].value.col_offset))
+        needed = node.test if isinstance(node, (ast.If, ast.While)) else node.iter if isinstance(node, (ast.For, ast.AsyncFor)) \
+            else node.context_expr if isinstance(node, ast.withitem) else node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) \
+            else node.type if isinstance(node, ast.ExceptHandler) else None
         for child in ast.iter_child_nodes(node):
-            walk(child, in_call or isinstance(node, ast.Call))
+            walk(child, in_call or isinstance(node, ast.Call) or child is needed)
 
     walk(stmt, False)
-    return found
+    lines = source.split('\n')[stmt.lineno - 1:stmt.end_lineno]
+    if any('___' in line for line in lines):
+        import io, tokenize
+        try:
+            for t in tokenize.generate_tokens(io.StringIO('\n'.join(lines) + '\n').readline):
+                if t.type == tokenize.NAME and t.string == '___':
+                    found.append((stmt.lineno + t.start[0] - 1, len(lines[t.start[0] - 1][:t.start[1]].encode('utf-8'))))
+        except (tokenize.TokenError, SyntaxError):
+            pass
+    return sorted(found)
 
 
 def _hit(breakpoints, p, prev_end=0):
@@ -224,6 +245,21 @@ def _blocks():
         return {}, ''
 
 
+def _watch_vars(state, env):
+    ''' The var() calls of the run are noted, so that a statement that is kept can register its numbers again just as it did '''
+    state['var_calls'] = []
+    real = env.get('var')
+    if real is None:
+        return
+
+    def var(*args):
+        out = real(*args)
+        if len(args) >= 2:
+            state['var_calls'].append(args)
+        return out
+    state['gs']['var'] = var
+
+
 def run(s, breakpoints=None, **env):
     ''' Evaluates a string, clause-by-clause.
 
@@ -256,6 +292,9 @@ def run(s, breakpoints=None, **env):
         'printed': io.StringIO(),
     }
     state['printed'].write(block_trouble)
+    _watch_vars(state, env)
+    from fieldes import statement_cache
+    state['cache'] = statement_cache.Run(env, block_functions)
     import os
     profile_to = os.environ.get('FIELDES_PROFILE_RUN')
     if profile_to:
@@ -444,6 +483,46 @@ def _shift_places(running, shifts):
         pass
 
 
+def _stop_asked():
+    ''' Whether the run was asked to stop (the red dot, run again).  Looked for between statements and between the items of a loop: the exception that carries the request is thrown away when it lands in a
+        destructor, and a script that builds many fields runs destructors all the time '''
+    try:
+        import _fieldes_host as host
+    except ImportError:
+        return False
+    wanted = getattr(host, 'stop_wanted', None)
+    return bool(wanted is not None and wanted())
+
+
+def _run_ending():
+    ''' The run is at its cleanup: no stop is sent into it any more '''
+    try:
+        import _fieldes_host as host
+        ending = getattr(host, 'run_ending', None)
+        if ending is not None:
+            ending()
+    except ImportError:
+        pass
+
+
+def _quiet_stop_in_destructors():
+    ''' The stop of a run that lands in a destructor cannot go anywhere and is sent again: it is no error to print '''
+    import sys
+    previous = sys.unraisablehook
+
+    def hook(unraisable):
+        if unraisable.exc_type is KeyboardInterrupt:
+            return
+        if unraisable.exc_type is Exception and not getattr(unraisable.exc_value, 'args', None):
+            return
+        previous(unraisable)
+
+    sys.unraisablehook = hook
+
+
+_quiet_stop_in_destructors()
+
+
 def stop_after_statement():
     ''' Asks the run that is going to stop when the statement that runs is done -- not in it: what it makes is whole and kept (a solver's
         result, a field), so that the run that follows finds it made -- for an edit below it that cannot be put into the run '''
@@ -451,6 +530,29 @@ def stop_after_statement():
     if st is not None:
         _tlog('an edit asks the run to stop when its statement is done')
         st['stop'] = True
+
+
+def _flat_for_view(values):
+    ''' A list of models that the script wrote: what a model shows of itself is a list for some (one drawn with its parts beside it: a model placed with extras, a mirrored one, an app's) and the
+        viewport reads one level of a list only -- those are put side by side here, or such a model in a list was not drawn at all '''
+    for i, value in enumerate(values):
+        if not isinstance(value, (list, tuple)):
+            continue
+        parts, changed = [], False
+        for item in value:
+            display = getattr(item, '_display', None)
+            try:
+                shown = display() if callable(display) else None
+            except Exception:
+                shown = None
+            if isinstance(shown, (list, tuple)):
+                parts.extend(shown)
+                changed = True
+            else:
+                parts.append(item)
+        if changed:
+            values[i] = parts
+    return values
 
 
 def _publish_partial(out, lines, running_line=-1):
@@ -462,7 +564,7 @@ def _publish_partial(out, lines, running_line=-1):
         if publish is not None:
             import time
             started = time.time()
-            publish(list(out), list(lines), running_line)
+            publish(_flat_for_view(list(out)), list(lines), running_line)
             _tlog('the shapes so far were handed to the viewport in %.0f ms (%d of them, before the line %d)' % (1000.0 * (time.time() - started), len(out), running_line + 1))
     except Exception:
         pass
@@ -542,7 +644,7 @@ def _partial_scenes(state):
 
 
 def _profiled(code, gs, line):
-    ''' (a measurement for the lag of H68c, only with FIELDES_PROFILE set) runs a statement under cProfile, and writes where its time went to the window's log when it took more than a second '''
+    ''' Runs a statement under cProfile, and writes where its time went to the window's log when it took more than a second '''
     import cProfile
     import io
     import pstats
@@ -565,7 +667,7 @@ def _profiled(code, gs, line):
 
 def _tlog(message):
     ''' With FIELDES_TIMING set (a test window's launcher sets it, the program as the user starts it does not): one line of the window's log with the clock the automation lines use, so that what a run does
-        can be put beside what the window was told (the lag when a point is dragged out of a face, H68c) '''
+        can be put beside what the window was told '''
     import os
     if os.environ.get('FIELDES_TIMING'):
         import sys
@@ -595,7 +697,7 @@ def _continue(state, breakpoints, skip_first):
         outline.run_began()
         try:
             from fieldes.stdlib import cad_import
-            cad_import._begin_run()             # (a script begins: it has imported nothing, and set no resolution of its own)
+            cad_import._begin_run()                 # (a script begins: it has imported nothing, and set no resolution of its own)
         except Exception:
             pass
     # Progress: which statement runs (how many there are is known now)
@@ -623,7 +725,7 @@ def _continue(state, breakpoints, skip_first):
                         break
                     p = body[i]
                 state['t0'] = time.time()
-                holes = _holes(p)
+                holes = _holes(p, state['s'])
                 pending = state.setdefault('pending', set())
                 waits = bool(holes) or (bool(pending) and any(
                     isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in pending for n in ast.walk(p)))
@@ -652,11 +754,26 @@ def _continue(state, breakpoints, skip_first):
                     _paused = state
                     break
                 state['skip'] = -1
+                if _stop_asked():
+                    raise KeyboardInterrupt
+                cache = state['cache']
+                step = cache.step(p, source_lines, gs, state)
+                if step.entry is not None:
+                    r = cache.replay(step, p, gs, state)
+                    with lock:
+                        i = state['i']
+                        out.append(r)
+                        lines.append((p.lineno, p.end_lineno))
+                        outline.record(p, state['src'], gs, r)
+                        if pending:
+                            pending -= {n.id for n in ast.walk(p) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+                        state['i'] = i + 1
+                    continue
                 running_lines = (p.lineno, p.end_lineno)
                 _t_stmt = time.time()
                 _c_stmt = time.thread_time()
                 _tlog('line %d begins' % p.lineno)
-                _s0 = _s1 = _s2 = _s3 = _s4 = _s5 = time.time()          # (a measurement of where a statement's time goes, only printed with FIELDES_TIMING: H72)
+                _s0 = _s1 = _s2 = _s3 = _s4 = _s5 = time.time()
                 run_progress.end_to(0)
                 if progress_lib:
                     progress_lib.libfive_run_step(i, run_progress._b(_step_label(source_lines, p)))
@@ -695,6 +812,7 @@ def _continue(state, breakpoints, skip_first):
                                               time.time() - started)
                         _s4 = time.time()
                     made_from.note(p, gs, inputs)           # (the model keeps the models it was made from: a field the cache handed back too -- these are this run's)
+                cache.ran(step, p, gs, state, r)
                 with lock:
                     i = state['i']      # (an edit put into the run while the statement ran has moved it: see apply_edit)
                     _took = time.time() - _t_stmt
@@ -726,10 +844,12 @@ def _continue(state, breakpoints, skip_first):
             watcher.error_scene()
         raise
     finally:
+        _run_ending()                   # (no stop is sent into the cleanup any more, and one that is on its way is taken back)
+        running_state = None            # (an edit now finds no run to put itself into: it makes one)
         running_lines = None
+        _tlog('%d of %d statements are kept from earlier runs' % (state['cache'].kept, len(body)))
+        state['cache'].finished()
         _tlog('the run ends')
-        with lock:
-            running_state = None            # (an edit now finds no run to put itself into: it makes one)
         if watcher:
             watcher.close()
         last_output = state['printed'].getvalue()
@@ -743,4 +863,4 @@ def _continue(state, breakpoints, skip_first):
         last_paused = state['hole'][0]
         last_hole = state['hole']
     outline.finish(state['s'], gs, out)         # (what takes a measurement of the shapes: the tree is asked for again when it is done)
-    return list(out)
+    return _flat_for_view(list(out))

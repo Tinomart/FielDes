@@ -437,7 +437,6 @@ check('threaded rod: it names its axis (z), the same after its side is pulled', 
 turned_axis = getattr(place_args(rod, rotation=(90, 0, 0)), '_pull_axis', None)
 check('threaded rod: ... turned with it (a quarter turn about x lays the axis along y)', turned_axis is not None and abs(turned_axis[0]) < 1e-9 and abs(abs(turned_axis[1]) - 1.0) < 1e-9 and abs(turned_axis[2]) < 1e-9, str(turned_axis))
 check('threaded rod: ... and not by a move', getattr(place_args(rod, position=(5, 5, 5)), '_pull_axis', None) == (0.0, 0.0, 1.0))
-# The rod of a standard screw (the old thread, with the sizes of the screws): fixed sizes, no handles (the user, 2026-10-28: "threaded rod normed" ... "it does not have the drag handles that the other one has")
 normed = threaded_rod_normed('M8', 10)
 check('threaded rod normed: two handle numbers, its ends (the other one has three: the radius too) -- nothing on its side', len(getattr(normed, '_handle_params', None) or []) == 2 and len(getattr(rod, '_handle_params', None) or []) == 3, str(getattr(normed, '_handle_params', None)))
 nr = thread_reach(normed, 1.25)

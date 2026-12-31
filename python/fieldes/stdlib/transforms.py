@@ -124,8 +124,7 @@ def symmetric_z(t):
         args[0].ptr))
 
 def _kept_a_distance(out, factors):
-    """ The field of a shape that the space was scaled by `factors` (x, y, z) -- the library's remap of the point asked at, which divides every distance by the scale -- made a DISTANCE again (the user, 2026-11-12, H176: "Fields that make a
-        body should ALWAYS be true distance fields, without any weirdness going on"; measured on his bowl: a difference with scale=3.29543 had a gradient of 0.301 = 1 / 3.295, and every union and difference made of it had less than one):
+    """ The field of a shape that the space was scaled by `factors` (x, y, z) -- the library's remap of the point asked at, which divides every distance by the scale -- made a DISTANCE again:
         a surface scaled by s lies s times as far from a point, so the field is multiplied by s.  With the same factor on all three axes that is exact; with different ones no field is the distance to the
         scaled surface in closed form, and the smallest factor is used: the field is never more than the distance (its gradient is at most 1, and exactly 1 along the axis that is scaled least).  A factor that is a
         number or a var() (an expression: the smallest of the three, as the numbers have it) """
@@ -568,22 +567,14 @@ RAW = {}
 def _placed_display(display, prev, args, kwargs):
     ''' The triangles a tessellated part is drawn from (see tessellated_import), placed as the transform `prev(shape, *args)`
         -- one of the affine ones: move, rotate, scale, reflect -- places the part.  A transform makes the field `shape`
-        composed with its inverse G, so applied to the coordinate fields it hands back G itself, worked out here from
-        G at four points (with the numbers the script has for its var()s); the triangles' matrix is then G^-1 after
-        the one they had.  Nothing of the triangles is touched: they are the same bytes, placed by a matrix. '''
-    from fieldes.stdlib.fields import _eval_many
+        composed with its inverse G (_asked_at works G out, a scale's distance factor taken off); the triangles'
+        matrix is then G^-1 after the one they had.  Nothing of the triangles is touched: they are the same bytes,
+        placed by a matrix. '''
     key, verts, tris, m = display
-    probes = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (0.0, 100.0, 0.0), (0.0, 0.0, 100.0)]
-    g = [_eval_many(prev(axis, *args, **kwargs), probes) for axis in (Shape.X(), Shape.Y(), Shape.Z())]
-    b = [g[r][0] for r in range(3)]
-    a = [[(g[r][c + 1] - g[r][0]) / 100.0 for c in range(3)] for r in range(3)]       # G(p) = a p + b
-    (m00, m01, m02), (m10, m11, m12), (m20, m21, m22) = a
-    det = m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20)
-    if abs(det) < 1e-12:
+    found = _asked_at(prev, args, kwargs)
+    if found is None:
         return None
-    inv = [[(m11 * m22 - m12 * m21) / det, (m02 * m21 - m01 * m22) / det, (m01 * m12 - m02 * m11) / det],
-           [(m12 * m20 - m10 * m22) / det, (m00 * m22 - m02 * m20) / det, (m02 * m10 - m00 * m12) / det],
-           [(m10 * m21 - m11 * m20) / det, (m01 * m20 - m00 * m21) / det, (m00 * m11 - m01 * m10) / det]]
+    inv, b = found
     old = [[m[4 * r + c] for c in range(3)] for r in range(3)]
     shift = [m[4 * r + 3] - b[r] for r in range(3)]
     new = []
@@ -593,7 +584,73 @@ def _placed_display(display, prev, args, kwargs):
     return (key, verts, tris, tuple(new))
 
 
+def _asked_at(prev, args, kwargs):
+    ''' The map G(p) = a p + b of one of the affine transforms (move, rotate, scale, reflect): the transform makes the
+        field of a shape asked at G(p), so applied to the coordinate fields it hands back G itself, worked out from four
+        points with the numbers the script has for its var()s.  A scale multiplies the field as well, to keep it a
+        distance (_kept_a_distance): that factor, read from a constant field, is taken off.  Gives (the inverse of a, b)
+        -- a point q of the shape is put at inverse (q - b) -- or None when G is not one such map (a scale or an angle
+        that is a field) or cannot be undone '''
+    from fieldes.stdlib.fields import _eval_many
+    probes = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (0.0, 100.0, 0.0), (0.0, 0.0, 100.0), (37.0, -53.0, 71.0), (-211.0, 89.0, -17.0)]
+    factor = _eval_many(prev(Shape.wrap(1.0), *args, **kwargs), probes[:1])[0]
+    if not factor:
+        return None
+    g = [[v / factor for v in _eval_many(prev(axis, *args, **kwargs), probes)] for axis in (Shape.X(), Shape.Y(), Shape.Z())]
+    b = [g[r][0] for r in range(3)]
+    a = [[(g[r][c + 1] - g[r][0]) / 100.0 for c in range(3)] for r in range(3)]
+    for n in (4, 5):
+        for r in range(3):
+            want = b[r] + sum(a[r][c] * probes[n][c] for c in range(3))
+            if abs(g[r][n] - want) > 1e-3 * (1.0 + abs(want)):
+                return None
+    (m00, m01, m02), (m10, m11, m12), (m20, m21, m22) = a
+    det = m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20)
+    if abs(det) < 1e-12:
+        return None
+    inv = [[(m11 * m22 - m12 * m21) / det, (m02 * m21 - m01 * m22) / det, (m01 * m12 - m02 * m11) / det],
+           [(m12 * m20 - m10 * m22) / det, (m00 * m22 - m02 * m20) / det, (m02 * m10 - m00 * m12) / det],
+           [(m10 * m21 - m11 * m20) / det, (m01 * m20 - m00 * m21) / det, (m00 * m11 - m01 * m10) / det]]
+    return inv, b
+
+
+def _box_follows(box, prev, args, kwargs):
+    ''' The box that holds a shape, placed as the transform `prev(shape, *args)` places the shape: the box round the
+        eight placed corners, or None '''
+    found = _asked_at(prev, args, kwargs)
+    if found is None:
+        return None
+    inv, b = found
+    corners = [[float(box[(n >> k) & 1][k]) for k in range(3)] for n in range(8)]
+    placed = [[sum(inv[r][c] * (q[c] - b[c]) for c in range(3)) for r in range(3)] for q in corners]
+    pad = 2e-5 * (1.0 + max(abs(v) for p in placed for v in p))       # (the rounding of the numbers the map was read from)
+    return (tuple(min(p[r] for p in placed) - pad for r in range(3)),
+            tuple(max(p[r] for p in placed) + pad for r in range(3)))
+
+
+def _unequal_scale(name, args, kwargs):
+    ''' True when a scale stretches the axes by different factors (a var() is read as its number) '''
+    if name == 'scale_xyz':
+        given = args[0] if args else kwargs.get('s')
+        factors = list(given) if given is not None else []
+    elif name in ('scale_x', 'scale_y', 'scale_z'):
+        factors = [args[0] if args else kwargs.get('s' + name[-1]), 1.0]
+    else:
+        return False
+    numbers = []
+    for factor in factors:
+        try:
+            if isinstance(factor, Shape):
+                from fieldes.stdlib.curves import value_of
+                factor = value_of(factor)
+            numbers.append(abs(float(factor)))
+        except Exception:
+            return True                              # (a scale that is a field: the axes may differ)
+    return bool(numbers) and max(numbers) - min(numbers) > 1e-6 * max(numbers)
+
+
 def _exact_follows(name):
+    transform = name        # (f loops over a `name` of its own, which hides this one inside it)
     prev = globals()[name]
     RAW[name] = prev
     def f(t, *args, **kwargs):
@@ -605,6 +662,23 @@ def _exact_follows(name):
         get = getattr(t, '_distance_of', None)
         if get is not None:
             out._distance_of = _lazy_once(lambda: prev(get(), *args, **kwargs))
+        solid = getattr(t, '_mesh_solid', None)
+        if solid is not None:
+            out._mesh_solid = _lazy_once(lambda: None if solid() is None else prev(solid(), *args, **kwargs))
+        if getattr(t, '_loose_distance', False) or _unequal_scale(transform, args, kwargs):
+            out._loose_distance = True
+        if getattr(t, '_combined_distance', False):
+            out._combined_distance = True
+        if getattr(t, '_reach_limited', False):
+            out._reach_limited = True
+        box = getattr(t, '_bounds', None) or getattr(t, '_held_box', None)
+        if box and not getattr(out, '_bounds', None):
+            try:
+                placed = _box_follows(box, prev, args, kwargs)
+            except Exception:
+                placed = None
+            if placed is not None:
+                out._held_box = placed
         # (a distance field is drawn from its own field, which has the same surface -- see exact_distance: that one is placed the way the distance is)
         shown = getattr(t, '_display_field', None)
         if shown is not None:
@@ -620,9 +694,12 @@ def _exact_follows(name):
             moved = _placed_display(display, prev, args, kwargs)
             if moved is not None:
                 out._display_mesh = moved
+        if getattr(t, '_mesh_dots', None) is not None:
+            from fieldes.stdlib.mesh_import import _carry_corners
+            _carry_corners(t, out, _asked_at(prev, args, kwargs))
         if hasattr(t, '_exact_source') or hasattr(t, '_exact_sources'):
             from fieldes.stdlib import cad_import
-            cad_import._carry_exact(out, t, (name, args, kwargs))
+            cad_import._carry_exact(out, t, (transform, args, kwargs))
         if getattr(t, '_locks', None):
             from fieldes.stdlib import excluded
             out._locks = excluded.moved(prev, t, args, kwargs)

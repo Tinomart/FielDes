@@ -192,7 +192,7 @@ class _Condition:
 
 class _Support(_Condition):
     _call = 'fixed(...)'
-    rotation = None             # (H192: a support that restrains no turning has no entry of its own for it -- the key of a result that was saved before there was a rotation restraint is the same)
+    rotation = None
 
     def __init__(self, region, displacement, rotation=None):
         self.region = region
@@ -293,9 +293,8 @@ class FieldResult:
 
     @property
     def _bounds(self):
-        ''' The box of the result's field (H189): what is made of a result -- a union with it, a smoothing of it -- has the box of what it is made of, and the render region and the resolution of
-            a body come from that box.  `__getattr__` below refuses every private name, so a result had no box of its own and every body made of an optimisation (union_1, smooth_2, difference_3,
-            union_2 of his bowl) had none: it was meshed over the scene's region and drawn again whenever the region changed '''
+        ''' The box of the result's field: what is made of a result -- a union with it, a smoothing of it -- has the box of what it is made of, and the render region and the resolution of
+            a body come from that box.  `__getattr__` below refuses every private name, so a result had no box of its own and every body made of an optimisation had none: it was meshed over the scene's region and drawn again whenever the region changed '''
         own = self.__dict__.get('_own_bounds')
         if own is not None:
             return own
@@ -304,8 +303,6 @@ class FieldResult:
         except Exception:
             box = None
         if box is None:
-            # (H195: the stress field of an analysis has no box, but the result is drawn on its PART: the box of the part is the box of the result, and the render region is fitted to it like to a body.  Without it
-            # an analysis shown alone was cut off by the region of the script, and the region never grew to hold it)
             for name in ('shape', 'part', 'body'):
                 owner = self.__dict__.get(name)
                 if owner is None:
@@ -379,8 +376,6 @@ _optimization_slot = [False]
 def _slot_of(item):
     ''' The input a condition goes in (`supports`, `loads`, `inlets` ...), or None '''
     if not _optimization_slot[0]:
-        # (the condition of an optimization -- made from a result block, see analysis_results.optimization_condition -- goes in the `conditions` of a topology optimization: told here, at the
-        # first call, so that it does not depend on which module was loaded first; the user, 2026-11-02, F35b: a condition dropped on the constraints of a call in the tree)
         try:
             from fieldes.stdlib.analysis_results import OptimizationCondition
             _register_slots({'conditions': ((OptimizationCondition,), 'keep_below(...), minimize(...) and the other conditions made from a result')})
@@ -799,8 +794,6 @@ class Result(FieldResult):
         density = self.material.density
         if isinstance(density, Shape):
             return None
-        # (the mass is a result like the volume: a property of the class stands before an attribute of the instance, so the result that wrap_numbers made for it was never what `analysis.mass` gave --
-        # it gave the formula volume * density, which the tree drew as a field; the user, 2026-11-03, H100: the rows of a result carry the result icon)
         number = float(self.volume) * density * 1000.0
         from fieldes.stdlib import analysis_results
         return analysis_results.mass_result(self, number)
@@ -923,7 +916,7 @@ def _bounds(shape):
         hit, found = memory.get(key)
         if hit:
             return found
-    from fieldes.stdlib.fields import tight_extent      # (searched with the script's var() numbers; the flat faces of the box put on the faces of the part, so that the mesh can be fitted to them: H202)
+    from fieldes.stdlib.fields import tight_extent
     found = tight_extent(shape)
     if found is None:
         raise FeaError('could not find the extent of the part: pass bounds=(xyz_min, xyz_max)')
@@ -933,7 +926,7 @@ def _bounds(shape):
 
 
 def _fitted_voxel_size(lo, hi, h):
-    ''' The size of the voxels adjusted to fit the part (H202, the user, 2026-11-13: "If the mesh cannot fit the exact element size, then the element size are adjusted TO FIT AS BEST AS POSSIBLE").
+    ''' The size of the voxels adjusted to fit the part.
         The voxels are cubes of one size along the three axes, so one size is chosen for all three: of the sizes that fit one of the extents of the part with a whole number of voxels (and the
         ones next to them), within a quarter of `h`, the one with the least of the part left in a row of voxels that the part's far face cuts, over the three axes together, and the least change
         of the size (a part 100 x 20 x 10 at 4 mm: 3.33 mm, which is 30, 6 and 3 voxels and none cut, where 4 mm leaves a row of the 3 that is half empty).  `h` itself when nothing fits better '''
@@ -1036,7 +1029,6 @@ def _static_analysis_solve(shape, supports, loads, material, element_size, bound
             thin_notes, walls = [], {}
             element_size = default_element_size(shape, lo, hi, 30.0 if element == 'tet10' else 60.0, 250000 if element == 'tet10' else 1000000, notes=thin_notes, quadratic=element == 'tet10', walls=walls)
             if element == 'tet':
-                # (H193: a thin wall with a few linear tetrahedra across it is too stiff in bending, a cantilever plate by about 20 %, and nothing in the result says so: the advice is printed)
                 advice = thin_notes[0] if thin_notes else locking_note(walls.get('wall'), element_size)
                 if advice:
                     print('static_analysis: ' + advice)
@@ -1054,7 +1046,7 @@ def _static_analysis_solve(shape, supports, loads, material, element_size, bound
     # too stiff from that alone)
     pad = 1e-6 * max(max(size), 1e-9)
     if element in ('tet', 'tet10'):
-        pad = 0.0                   # (the lattice of the tetrahedra is fitted to the region: its faces on the part's faces exactly, not a hair off them -- H202)
+        pad = 0.0
     region = libfive_region_t()
     for i, axis in enumerate((region.X, region.Y, region.Z)):
         axis.lower, axis.upper = lo[i] - pad, hi[i] + pad
@@ -1430,8 +1422,6 @@ class ModalResult(FieldResult):
         density = self.material.density
         if isinstance(density, Shape):
             return None
-        # (the mass is a result like the volume: a property of the class stands before an attribute of the instance, so the result that wrap_numbers made for it was never what `analysis.mass` gave --
-        # it gave the formula volume * density, which the tree drew as a field; the user, 2026-11-03, H100: the rows of a result carry the result icon)
         number = float(self.volume) * density * 1000.0
         from fieldes.stdlib import analysis_results
         return analysis_results.mass_result(self, number)
@@ -1539,7 +1529,7 @@ def _modal_analysis_solve(shape, supports, material, modes, element_size, bounds
         element_size = _fitted_voxel_size(lo, hi, element_size)
     pad = 1e-6 * max(max(size), 1e-9)
     if element in ('tet', 'tet10'):
-        pad = 0.0                   # (the lattice of the tetrahedra is fitted to the region: its faces on the part's faces exactly, not a hair off them -- H202)
+        pad = 0.0
     region = libfive_region_t()
     for i, axis in enumerate((region.X, region.Y, region.Z)):
         axis.lower, axis.upper = lo[i] - pad, hi[i] + pad
@@ -1606,7 +1596,6 @@ def _copy_for(result, shape):
     return r
 
 
-# The numbers an analysis gives are analysis results too (the user, 2026-11-03, H91): `stress.compliance`, `stress.max_von_mises`, `modes.frequencies[0]` -- see analysis_results.wrap_numbers
 from fieldes.stdlib.analysis_results import rebind as _rebind, wrap_class as _wrap_class
 for _cls in (Result, TetResult, ModalResult):
     _wrap_class(_cls)
@@ -1618,12 +1607,13 @@ class _ColoredShape(Shape):
 
 def colored(shape, field, range=None, label=None, colormap='turbo'):
     ''' `shape`, displayed in FielDes coloured by `field` (another Shape,
-        e.g. an FEA result) with a colour map; hovering the model shows the
+        e.g. an FEA result; a body gives its true signed distance) with a colour map; hovering the model shows the
         value.  range=(lo, hi) fixes the colour scale (default: the field's
         range on the part).  Anywhere else it is simply `shape`. '''
     if not isinstance(shape, Shape) or not isinstance(field, Shape):
         raise TypeError('colored(shape, field): both must be Shapes')
     out = _ColoredShape(lib.libfive_tree_copy(shape.ptr))
+    out._covers = shape          # (the same surface: handles() counts and pulls the numbers of this)
     out._color_field = field
     out._color_range = tuple(float(v) for v in range) if range is not None else None
     out._color_label = label or ''
@@ -1631,14 +1621,15 @@ def colored(shape, field, range=None, label=None, colormap='turbo'):
     b = getattr(shape, '_bounds', None)
     if b:
         out._bounds = b
-    # (the same geometry: a part drawn from its own triangles, or meshed at its own resolution, is drawn so coloured too)
-    for name in ('_display_mesh', '_render_hint', '_display_field'):
+    from fieldes.stdlib.fields import _DISTANCE_MARKS
+    for name in ('_display_mesh', '_render_hint', '_display_field') + _DISTANCE_MARKS:
         v = getattr(shape, name, None)
         if v is not None:
             setattr(out, name, v)
-    if getattr(shape, '_display_field', None) is not None:
-        out._distance_of = lambda: shape          # (what is meshed is the shape's own field; the distance a field viewer shows is the shape's)
     return out
+
+
+colored._reads_args = ('field',)
 
 
 ################################################################################
@@ -1730,14 +1721,8 @@ class TopologyResult(FieldResult):
             threshold = self.keep_threshold()
         out = self._cut_field(self.density, threshold)
         out._bounds = self.bounds
-        # The field of the cut is a density scaled to about a millimetre at the surface -- measured on his bowl: the length of its gradient is 1 within 5 % at 23 % of the points near the surface, between 0
-        # and 11, and beyond a few millimetres of the surface it says nothing of how far the surface is (the density is 0 or 1 there) -- and not a distance, and no walk along its gradient makes one (the
-        # walk of exact_distance: 10 % within 5 % of 1, mean 4.4).  A blend with a radius, a smoothing, an offset ask for the DISTANCE (fields._dist): the exact one here is the distance to the
-        # surface of the cut itself -- the triangles that the kernel makes of it, planes in every tetrahedron, exact -- (H178 and H179, the user, 2026-11-12: "Fields that make a body should ALWAYS
-        # be true distance fields"), made when it is asked for, never for drawing
         from fieldes.stdlib.transforms import _lazy_once
         out._distance_of = _lazy_once(lambda: self._surface_distance(out, threshold))
-        # (smooth(), H178: the SURFACE of the design smoothed and its exact distance taken, kept for each radius and number of steps)
         smoothed = {}
 
         def smooth_distance(radius, steps=1):
@@ -1765,9 +1750,6 @@ class TopologyResult(FieldResult):
         lib.libfive_tetfea_surface_copy(ptr, verts, tris)
         give_back = 0.0
         if smooth is not None and getattr(lib, 'libfive_mesh_smooth', None) is not None:
-            # smooth(radius, steps) of the optimized part (H178, the user, 2026-11-14: "The smoothing still separated different parts at even small radii like 3 mm and DID NOT ACTUALLY SMOOTH IT IN GENERAL"):
-            # the surface itself is smoothed -- a filter on the triangles that does not eat what is thin, as far as the radius says (the passes: see below) -- and the volume it takes is given back.  The distance
-            # field of the smoothed surface is the result (a field average of the distance was a diffusion in space: it took half of the material of his part and left it in four pieces)
             radius, steps = smooth
             reach = float(radius) * math.sqrt(max(1, int(steps)))
             lengths = []
@@ -1791,12 +1773,6 @@ class TopologyResult(FieldResult):
                     qx, qy, qz = uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx
                     area += 0.5 * math.sqrt(qx * qx + qy * qy + qz * qz)
                 return vol, area
-            # (H178, his picture of 2026-11-14: radius 10 looked like radius 1.  Taubin's pair of steps with the weights (0.5, -0.53) took (reach / edge)^2 pairs, at most 60: a pair of steps is not a diffusion --
-            # the shrink step and the swell step cancel for everything but the shortest waves, so what it takes away goes as the FOURTH power of the wave number, and a bump of the size of the radius needs
-            # (radius / edge)^4 pairs, not the square: on his bowl (edge 1.55 mm) radius 10 got 42 pairs, and 1 got one.  With the swell step a little larger than the shrink step the low waves GROW with the
-            # pairs (+40 % of the volume after 1000), so the steps are exactly balanced (0.7, -0.7): no growth, and the passes can go as far as the radius says.  They take a little volume (-4 % at 200 pairs,
-            # -14 % at 4000 on his bowl), which is given back as an offset of the distance field below: measured on his bowl, the roughness (angle between neighbouring triangles) falls from 11.75 deg raw
-            # to 4.9 at 42 pairs, 3.75 at 1000, 3.46 at 4000, and the part stays one piece to 30000 pairs.  1.34 (radius / edge)^4 pairs damp a wave four radii long to a third)
             pairs = int(min(6000, max(1, round(1.34 * (reach / edge) ** 4)))) if edge > 0 else 1
             volume0, _ = volume_and_area()
             lib.libfive_mesh_smooth(verts, n_v, tris, n_t, pairs, 0.7, -0.7)
@@ -1814,9 +1790,8 @@ class TopologyResult(FieldResult):
         if give_back:
             distance = distance - give_back          # (the volume the smoothing took, given back: the surface moved out by it -- an offset of a distance field is a distance field)
         if self.domain is not None:
-            # (the part's own field: the combination of the exact distances of its bodies -- `_dist(self.domain)` -- made every evaluation of this distance several times dearer in the window, where the
-            # numbers of the part are variables (measured on his bowl, H188); the part only holds the design in, and the field of it that the cut was made with did that too)
             distance = distance.max(self.domain)
+            distance._combined_distance = True
         distance._bounds = self.bounds
         distance._distance_of = lambda: distance
         if smooth is None:
@@ -2018,11 +1993,10 @@ def _condition_places(supports, loads):
 
 
 def _in_millimetres(part, lo, hi, h):
-    ''' The distance of a part as a field in MILLIMETRES.  H159 (the user's report, 2026-11-08, "Grow topology optimization seemingly broken ... incredibly slow ... grows to over 200% volume at the first optimization
-        step"): the field of a part that is placed with `scale=` -- a box with scale=(8.39, 8.39, 8.39) -- has the values of the unscaled box, a distance divided by the scale, and `_dist` gave it as it is, so a skin of 180 mm
-        round his rifle was one of 1500 mm: 591 of 600 random points of the render box lay inside the design space (measured on his file), the mesh had 828,618 elements outside the part against 1,163 inside it, and
+    ''' The distance of a part as a field in MILLIMETRES.  the field of a part that is placed with `scale=` -- a box with scale=(8.39, 8.39, 8.39) -- has the values of the unscaled box, a distance divided by the scale, and `_dist` gave it as it is, so a skin of 180 mm
+        round a test rifle was one of 1500 mm: 591 of 600 random points of the render box lay inside the design space, the mesh had 828,618 elements outside the part against 1,163 inside it, and
         the empty skin alone held 13 times the volume of the part at the first iteration.  A field whose gradient at the surface is about 1 is a distance (as it was); any other is replaced by the exact distance to the mesh
-        of its surface (importing.tessellate: a quarter of an element between samples, at least 400 along its longest side), which is in millimetres whatever the placement.  An imported part has its own exact distance already '''
+        of its surface (tessellation.tessellate: a quarter of an element between samples, at least 400 along its longest side), which is in millimetres whatever the placement.  An imported part has its own exact distance already '''
     from fieldes.stdlib.fields import evaluate, _dist
     raw = _dist(part)
     if getattr(part, '_distance_of', None) is not None or getattr(part, '_tessellated_import', False):
@@ -2056,7 +2030,7 @@ def _in_millimetres(part, lo, hi, h):
         g = math.sqrt(sum(((v[2 * i] - v[2 * i + 1]) / (2.0 * delta)) ** 2 for i in range(3)))
         if 0.8 <= g <= 1.25:
             return raw
-        from fieldes.stdlib.importing import tessellate
+        from fieldes.stdlib.tessellation import tessellate
         res = 1.0 / max(0.25 * h, size / 400.0)
         return tessellate(part, bounds=(tuple(float(c) for c in lo), tuple(float(c) for c in hi)), resolution=res)
     except Exception as e:
@@ -2356,7 +2330,7 @@ def topology_optimization(analysis, conditions=(), iterations=None, filter_radiu
         return _thermal.topology_optimization_thermal(analysis, conditions, iterations=iterations, filter_radius=filter_radius, keep=keep, avoid=avoid,
                                                       grow=grow, grow_limit=grow_limit, extrude=extrude, penalty=penalty, sharpness=sharpness,
                                                       symmetry=symmetry, tolerance=tolerance, cache=cache)
-    iterations = 20 if iterations is None else iterations         # (H185, the user, 2026-11-12: "The default iteration count of any optimization (topology and parametric) should be 20, not 100")
+    iterations = 20 if iterations is None else iterations
     from fieldes.stdlib import optimization_measures as measures
     max_iterations = 20000      # (the equation solver's own limit, never reached by a problem that has a solution: not an argument -- it stops by itself when the residual is below `tolerance`)
     if getattr(lib, 'libfive_tetfea_optimize', None) is None or getattr(lib, 'libfive_tetfea_opt_measure', None) is None:
@@ -2462,7 +2436,7 @@ def topology_optimization(analysis, conditions=(), iterations=None, filter_radiu
     # costs is what its material costs, not what a shell of some thickness round the whole part would
     skin = 3.0 * element_size                   # (the skin round the part that the design may put material into at once)
     reach = 4.0 * element_size                  # (how far past the material the next design space goes)
-    metric = _in_millimetres(part, lo, hi, element_size) if free else None        # (the distance of the part in mm: see _in_millimetres, H159)
+    metric = _in_millimetres(part, lo, hi, element_size) if free else None
     hole = _hole_of_places(all_supports, all_loads, part, element_size, metric) if free else None
     zone, behind = hole if hole is not None else (None, None)
     clear = None if zone is None else -zone                     # (the hole the mesh has: the wall itself, over the face)
@@ -2524,8 +2498,6 @@ def topology_optimization(analysis, conditions=(), iterations=None, filter_radiu
         if limit is not None:
             bound = metric - limit
             region = bound if region is None else region.max(bound)
-        # H160 (the user, 2026-11-09, "NOT FUCKING BANDAIDING A CUTOFF CODE AFTER, BUT FUCKING FIXING IT"): no box is cut from the part here any more.  The density is void (0) outside the elements of the design -- the kernel's
-        # design field is defined on the tetrahedra and nowhere else (TetLocator::locateInside, MeshFieldOracle) --, so a part that reaches the edge of its design space ends there by its own field and nothing has to cut it
         return region
 
     def design_surface(ptr, level=0.2):
@@ -2834,7 +2806,7 @@ TopologyResult.fields = property(lambda self: OrderedDict([('shape', self.shape(
 
 # It is given the result of an analysis (a simulation) and writes `constraints=` as a placeholder: what the design is for is the user's
 from fieldes.kinds import takes as _declare
-topology_optimization._takes = _declare({'simulation', 'conditions'}, [{'simulation'}])       # (the analysis, and the optimization conditions that are selected with it: the user, 2026-11-04, of the tour: nobody is to type them -- select them and open the menu)
+topology_optimization._takes = _declare({'simulation', 'conditions'}, [{'simulation'}])
 topology_optimization._required = ('conditions',)
 
 # The analyses that can be given the mesh of a body in place of the body (the menus read it: menu_catalog._part_kinds)

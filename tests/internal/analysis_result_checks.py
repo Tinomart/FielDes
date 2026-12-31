@@ -122,7 +122,7 @@ def conditions():
     fld = rb.AnalysisResult(s, rb._kind_of_field(s, 'displacement'), field=Shape.X())
     check('a chain such as 10 < r < 90 of a field is refused and points to keep_between', raises(lambda: (10 < fld < 90), TypeError, 'keep_between'))
     check('`and` between two conditions of a field is refused too: the first would be dropped without a word', raises(lambda: (fld <= 90 and fld >= 10), TypeError, 'keep_between'))
-    check('... on the numbers of an analysis it is just true or false (H91): the peak is 87.5', bool(10 < b < 90) and not bool(b > 90) and bool(b <= 90))
+    check('... on the numbers of an analysis it is just true or false: the peak is 87.5', bool(10 < b < 90) and not bool(b > 90) and bool(b <= 90))
     other = rb.main_result(Static())
     two = keep_below(b + other, 5)
     check('a condition may be made of the results of several analyses (load cases): each name says which analysis it is read in', len(two.analyses) == 2 and '__a0' in two.text and '__a1' in two.text, two.text)
@@ -225,7 +225,7 @@ def menu():
         return ' '.join(mc.call(json.dumps(r)).split())
     names = ('keep_below', 'keep_above', 'keep_between', 'minimize', 'maximize', 'optimization_condition')
     entries = {n: (g, o) for n, g, _t, o in mc.OPERATIONS if n in names}
-    check('menu: the analysis result is no entry of any menu (the user, 2026-11-02: a class internal to the simulations, not something to create)', 'analysis_result' not in {n for n, _g, _t, _o in mc.OPERATIONS})
+    check('menu: the analysis result is no entry of any menu', 'analysis_result' not in {n for n, _g, _t, _o in mc.OPERATIONS})
     check('menu: the six optimization condition entries are in the group of the simulations', set(entries) == set(names) and all(g == 'Simulations' for g, _o in entries.values()))
     catalog = json.loads(mc.catalog())['operations']
     mine = {o['name']: o for o in catalog if o['name'] in names}
@@ -261,7 +261,7 @@ def tree_rows():
     names = ('keep_below', 'keep_above', 'keep_between', 'minimize', 'maximize', 'optimization_condition')
     check('they say what they make: every optimization condition a condition', all(getattr(rb, n)._makes == 'conditions' for n in names))
     check('every optimization condition is offered for an analysis result', all(getattr(rb, n)._takes[0][0] >= {'result'} for n in names))
-    check('the function analysis_result is gone: a result is an entry of its analysis (H91)', not hasattr(rb, 'analysis_result') and 'analysis_result' not in rb.__all__)
+    check('the function analysis_result is gone: a result is an entry of its analysis', not hasattr(rb, 'analysis_result') and 'analysis_result' not in rb.__all__)
     check('keep_below ... maximize say which input takes the result', all(getattr(rb, n)._slots[0].param == 'result' for n in names[:5]))
     role = fea._slot_of(c)
     check('an optimization condition has the role of the conditions of a topology optimization: the tree lets it be dropped there (F35b)', role == 'conditions', role)
@@ -270,7 +270,6 @@ def tree_rows():
 
 
 def numbers_are_results():
-    # The numbers an analysis gives are analysis results, as its fields are (the user, 2026-11-03, H91): `stress.compliance`, no function that takes the analysis
     s, m = Static(), Modal()
     c = s.compliance
     check('a number an analysis gives is an analysis result of its analysis', isinstance(c, rb.AnalysisResult) and isinstance(c, Shape) and c.analysis is s and c.name == 'compliance', repr(c))

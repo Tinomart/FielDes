@@ -142,7 +142,6 @@ inline double shownValue(const QString& label, double v)
     return c.known ? v * c.scale + c.offset : v;
 }
 
-/*  A number typed in the unit shown, as the program keeps it (the inverse of shownValue: H191, the ends of a legend are typed in the unit its numbers are shown in)  */
 inline double storedValue(const QString& label, double shown)
 {
     const Conversion c = ofLabel(label);
@@ -197,7 +196,7 @@ public:
         const auto m = number.match(text);
         if (!m.hasMatch()) return value();
         bool ok = false;
-        const double shown = locale().toDouble(m.captured(0), &ok);
+        const double shown = locale().toDouble(QString(m.captured(0)).replace(',', '.'), &ok);
         const double scale = lengthScale();
         return ok && scale > 0 ? shown / scale : value();
     }

@@ -11,10 +11,6 @@ import ctypes
 
 from fieldes.i18n import tr as _tr
 
-# H198 (the user, 2026-11-13: "Make element shown by default for every analysis. Remove the threshold at which they are not shown, elements should always be shown"): there is no limit on
-# the number of elements handed to the viewer any more -- every result with elements has them to show, and the Elements view is on by default.  (It was 8 million tetrahedra, and the card said
-# that none were shown over it: H186.)
-
 
 def elements_note(count):
     ''' What the card says of a result that has elements it does not show: nothing, ever (no result is too large to show its elements) '''

@@ -98,7 +98,7 @@ def _read_vars():
 
 
 class frozen_vars:
-    ''' While one key is made, the numbers of the script's var()s are read once, not once for each shape in it: a statement that names 642 points read the 1926 numbers 642 times, 5.4 s (H72).
+    ''' While one key is made, the numbers of the script's var()s are read once, not once for each shape in it: a statement that names 642 points read the 1926 numbers 642 times, 5.4 s.
         Nothing changes them while one key is made '''
 
     def __enter__(self):

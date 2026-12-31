@@ -9,6 +9,7 @@ of the License, or (at your option) any later version.
 #include <algorithm>
 #include <cmath>
 
+#include <QBoxLayout>
 #include <QAction>
 #include <QApplication>
 #include <QEvent>
@@ -45,8 +46,6 @@ QList<QPointer<PopOut>>& registry()
 // (a scripted test never changes the user's settings)
 bool automated() { return qEnvironmentVariableIsSet("FIELDES_AUTOMATION"); }
 
-// ... except a test window that has settings of its own (FIELDES_SETTINGS_DIR: an .ini file of the test, nothing of the user's is read or written): the place a window was kept at is part of what
-// the pop-out does, and the test of a place that is out of sight (H196) needs it kept and read back
 bool settingsAreOwn() { return !automated() || qEnvironmentVariableIsSet("FIELDES_SETTINGS_DIR"); }
 
 // The window has some of its title bar and body on a screen: at least a 120 x 40 piece of it (its frame, where it will be) is on one of them
@@ -89,6 +88,23 @@ QIcon glyph(bool floating, const QColor& ink)
 
 }   // namespace
 
+namespace {
+
+QBoxLayout* rowHolding(QLayout* layout, const QWidget* w)
+{
+    if (!layout) return nullptr;
+    for (int i = 0; i < layout->count(); ++i)
+    {
+        QLayoutItem* item = layout->itemAt(i);
+        if (item->widget() == w) return qobject_cast<QBoxLayout*>(layout);
+        QLayout* inner = item->layout() ? item->layout() : (item->widget() ? item->widget()->layout() : nullptr);
+        if (QBoxLayout* found = rowHolding(inner, w)) return found;
+    }
+    return nullptr;
+}
+
+}   // namespace
+
 PopOut* PopOut::attach(QWidget* target, const QString& title, const QString& key, QWidget* nextTo)
 {
     return new PopOut(target, title, key, nextTo);
@@ -109,6 +125,9 @@ PopOut::PopOut(QWidget* target, const QString& title, const QString& key, QWidge
     connect(m_button, &QToolButton::clicked, this, [this] { toggle(); });
     m_button->installEventFilter(this);                      // (the ink comes forward under the mouse)
     target->installEventFilter(this);
+    if (m_nextTo)
+        if (QBoxLayout* row = rowHolding(target->layout(), m_nextTo))
+            row->insertSpacing(row->indexOf(m_nextTo), m_button->width() + 4);
     refreshButton();
     placeButton();
     m_button->show();
@@ -294,9 +313,6 @@ void PopOut::floatOut()
         const QByteArray saved = QSettings().value("popout/" + m_key + "/geometry").toByteArray();
         if (!saved.isEmpty()) restored = m_window->restoreGeometry(saved);
     }
-    // H196 (the user, 2026-11-13: "Putting the Legend into its own window can sometimes make it disappear for good (closing and reopening does not fix"): the place the window was kept at may
-    // be on no screen any more -- it was dragged out of sight, or a screen was taken away --, and every window pulled out was put there again, out of sight, from the settings.  A window that is not
-    // on a screen by a hand's breadth is put where the element was, and the place that was kept is forgotten
     if (restored && !onScreen(m_window))
     {
         restored = false;

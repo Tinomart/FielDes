@@ -22,6 +22,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <cstring>
 
 #include <QApplication>
+#include <QDoubleSpinBox>
+#include <QKeyEvent>
+#include <QLocale>
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -199,6 +202,25 @@ int runCommandLine(int argc, char** argv)
 
 }   // anonymous namespace
 
+namespace {
+class PointForComma : public QObject
+{
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* object, QEvent* event) override
+    {
+        if (event->type() != QEvent::KeyPress || !qobject_cast<QDoubleSpinBox*>(object)) return false;
+        auto key = static_cast<QKeyEvent*>(event);
+        if (key->text() != ",") return false;
+        Qt::KeyboardModifiers held = key->modifiers();
+        held.setFlag(Qt::KeypadModifier, false);
+        QKeyEvent point(QEvent::KeyPress, Qt::Key_Period, held, ".");
+        QCoreApplication::sendEvent(object, &point);
+        return true;
+    }
+};
+}   // namespace
+
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
@@ -212,11 +234,9 @@ int main(int argc, char** argv)
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, qEnvironmentVariable("FIELDES_SETTINGS_DIR"));
     }
     if (isCommandLine(argc, argv)) return runCommandLine(argc, argv);
+    if (qEnvironmentVariableIsSet("FIELDES_LOG_FILE") && !std::freopen(qgetenv("FIELDES_LOG_FILE").constData(), "a", stderr))
+        qWarning("the log file could not be opened");
 #ifdef _WIN32
-    // H230 (the user, 2026-11-16: "Night mode makes the text less sharp. the black seems to seep into the letters and make them appear lighter and inconsistent"): measured in the window, the text is drawn with
-    // the same soft grey smoothing in both colour sets -- more than half of its pixels are edge pixels -- and a light letter on a dark ground carries about half the light of the same letter dark on light
-    // (the edge pixels are blended in plain pixel values), so the softness shows most at night.  With Qt's FreeType font engine in place of its default one on Windows (DirectWrite) the letters are crisp in
-    // both sets, and he judged it fixed.  Qt reads the choice from this variable when the application is made; one set by whoever starts the program is left as it is.  (Linux already uses FreeType.)
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "windows:fontengine=freetype");
 #endif
@@ -236,9 +256,9 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationName("FielDes");
     QCoreApplication::setApplicationVersion(FIELDES_VERSION);
 
+    QLocale::setDefault(QLocale::c());
     App a(argc, argv);
-    // With FIELDES_TIMING a clock ticks on the window's thread and says so whenever it did not tick for a while: the window was busy with something and did not answer.  The lag and the freezes the user
-    // feels are these -- a run of the script shows in the log by its own clocks, not by how long the window stopped (H90, "it lags at the beginning heavily and then ... it freezes for like 30 seconds")
+    a.installEventFilter(new PointForComma(&a));
     QTimer stallClock;
     QElapsedTimer sinceTick;
     if (qEnvironmentVariableIsSet("FIELDES_TIMING"))

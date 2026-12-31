@@ -25,7 +25,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
-#include <QDesktopServices>
+#include "fieldes/filememory.hpp"
+#include "fieldes/outside.hpp"
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
@@ -175,6 +176,9 @@ QString appStyleSheet()
         "QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: %3; }"
         "QComboBox QAbstractItemView { background: %2; color: #eee8d5; border: 1px solid rgba(147, 161, 161, 100);"
         "  selection-background-color: %3; selection-color: white; outline: none; }"
+        // (the lists of the file window an input opens: they take the cream text of this style, and must not stay white under it -- the names could barely be read)
+        "QFileDialog QAbstractItemView { background: %2; color: #eee8d5; border: 1px solid rgba(147, 161, 161, 90); selection-background-color: %3; selection-color: white; }"
+        "QFileDialog QHeaderView::section { background: %1; color: #eee8d5; border: none; border-right: 1px solid rgba(147, 161, 161, 70); padding: 3px 7px; }"
         "QPushButton { background: rgba(147, 161, 161, 40); color: #eee8d5; border: 1px solid rgba(147, 161, 161, 90); border-radius: 5px;"
         "  padding: 5px 14px; }"
         "QPushButton:hover { border-color: %3; background: rgba(147, 161, 161, 70); }"
@@ -186,10 +190,9 @@ QString appStyleSheet()
         "QPushButton#appRun[running=\"true\"] { background: #cb4b16; }"
         "QPushButton#appRun[running=\"true\"]:hover { background: #e0582a; }"
         "QPushButton#appRun:disabled { background: rgba(147, 161, 161, 50); color: #93a1a1; }"
+        // (the box itself is the theme's one tick box, see RoundedTicks in theme.cpp)
         "QCheckBox { spacing: 8px; }"
-        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid rgba(147, 161, 161, 130); border-radius: 4px; background: %2; }"
-        "QCheckBox::indicator:hover { border-color: %3; }"
-        "QCheckBox::indicator:checked { background: %3; border-color: #5fb0ee; }"
+        "QCheckBox::indicator { width: 16px; height: 16px; }"
         "QPlainTextEdit { background: %2; color: #eee8d5; border: 1px solid rgba(147, 161, 161, 70); border-radius: 6px; padding: 4px;"
         "  selection-background-color: %3; selection-color: white; }"
         "QProgressBar { background: rgba(147, 161, 161, 50); border: none; border-radius: 3px; }"
@@ -316,7 +319,7 @@ AppWindow::AppWindow(const QString& path, const QStringList& presets, bool run)
     auto open = file->addAction(T("Open app..."));
     open->setShortcut(QKeySequence::Open);
     connect(open, &QAction::triggered, this, &AppWindow::onOpen);
-    auto reload = file->addAction(T("Read the app again"));
+    auto reload = file->addAction(T("Reload app"));
     reload->setShortcut(Qt::Key_F5);
     connect(reload, &QAction::triggered, this, [this] { if (!m_running && !m_path.isEmpty()) openApp(m_path, true); });
     file->addSeparator();
@@ -570,14 +573,19 @@ void AppWindow::buildForm(bool again)
             auto button = new QPushButton(f.kind == "file" ? T("Browse...") : f.kind == "save_as" ? T("Save as...") : T("Choose..."), row);
             const QString filter = spec["filter"].toString();
             const QString kind = f.kind;
-            connect(button, &QPushButton::clicked, this, [this, edit, kind, filter] {
+            connect(button, &QPushButton::clicked, this, [this, edit, kind, filter, def] {
                 const QString current = edit->text().trimmed();
-                const QString start = current.isEmpty() ? m_documents : current;
+                // (an empty field, or one that still holds the script's default: where a choice of this kind was made last -- a "Save as" input with a default name opened in Documents every time)
+                const char* memory = kind == "file" ? "app-file" : kind == "save_as" ? "app-save-as" : "app-folder";
+                QString start = current;
+                if (current.isEmpty()) start = FileMemory::start(memory, m_documents);
+                else if (current == def && kind == "save_as") start = FileMemory::startNamed(memory, QFileInfo(current).absolutePath(), QFileInfo(current).fileName());
+                else if (current == def) start = FileMemory::start(memory, current);
                 QString chosen;
                 if (kind == "file") chosen = QFileDialog::getOpenFileName(this, T("Choose a file"), start, fileFilter(filter));
                 else if (kind == "save_as") chosen = QFileDialog::getSaveFileName(this, T("Save as"), start, fileFilter(filter));
                 else chosen = QFileDialog::getExistingDirectory(this, T("Choose a folder"), QFileInfo(start).isDir() ? start : m_documents);
-                if (!chosen.isEmpty()) edit->setText(QDir::toNativeSeparators(chosen));
+                if (!chosen.isEmpty()) edit->setText(QDir::toNativeSeparators(FileMemory::remember(memory, chosen)));
             });
             auto line = new QHBoxLayout();
             line->addWidget(edit, 1);
@@ -936,15 +944,9 @@ void AppWindow::showOutputs()
         if (exists)
         {
             auto openBtn = new QPushButton(T("Open"), row);
-            connect(openBtn, &QPushButton::clicked, this, [path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
+            connect(openBtn, &QPushButton::clicked, this, [path] { openOutsideProgram(QUrl::fromLocalFile(path)); });
             auto showBtn = new QPushButton(T("Show in folder"), row);
-            connect(showBtn, &QPushButton::clicked, this, [path] {
-#ifdef Q_OS_WIN
-                QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(path)});
-#else
-                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
-#endif
-            });
+            connect(showBtn, &QPushButton::clicked, this, [path] { showFileInFolder(path); });
             rl->addWidget(openBtn);
             rl->addWidget(showBtn);
         }
@@ -1000,9 +1002,10 @@ void AppWindow::onWatchTriggered()
 void AppWindow::onOpen()
 {
     if (m_running) return;
-    const QString f = QFileDialog::getOpenFileName(this, T("Open app"), QFileInfo(m_path).absolutePath(),
+    const QString f = QFileDialog::getOpenFileName(this, T("Open app"), FileMemory::start("open-app", QFileInfo(m_path).absolutePath()),
                                                    T("FielDes apps") + " (*.fieldesapp);;" + T("FielDes scripts") + " (*.py)");
     if (f.isEmpty()) return;
+    FileMemory::remember("open-app", f);
     // (a new app is a new process: this window keeps its interpreter, which has the app it was started with)
     QProcess::startDetached(QCoreApplication::applicationFilePath(), {f});
 }
@@ -1136,6 +1139,11 @@ void AppWindow::ensureViewport()
             if (line >= 0) m_selected.insert(line);
             applySelection();
             if (!m_openFields.isEmpty()) { m_openFields.clear(); m_view->setOpenFields(m_openFields); }
+        });
+        connect(m_view, &View::dotClicked, this, [this](int line) {
+            m_selected.clear();
+            if (line >= 0) m_selected.insert(line);
+            applySelection();
         });
         connect(m_view, &View::fieldViewersChanged, this, [this] { m_openFields = m_view->openFieldKeys(); });
         connect(m_view, &View::shapeToggled, this, [this](int line) {
@@ -1394,6 +1402,14 @@ void AppWindow::registerAutomation()
         if (auto f = field(key)) f->set(QJsonValue(args.section(' ', 1))); else std::cerr << "automation: no input " << key.toStdString() << "\n";
     });
     a->add("apprun", [this](const QString&) { onRun(); });
+    a->add("appopen", [this](const QString&) { onOpen(); });
+    a->add("appbrowse", [this](const QString& args) {
+        const QString key = args.trimmed();
+        if (auto f = field(key))
+            if (f->editor)
+                if (auto b = f->editor->parentWidget()->findChild<QPushButton*>()) { b->click(); return; }
+        std::cerr << "automation: no button for the input " << key.toStdString() << "\n";
+    });
     a->add("appstop", [this](const QString&) { onStop(); });
     a->add("appwatch", [this](const QString& args) { m_watchBox->setChecked(args.trimmed() == "on"); });
     // appwait <seconds>: until the app is not running and the interpreter is ready

@@ -69,9 +69,33 @@ def _body_of(x, what):
 # ---------------------------------------------------------------------------
 # Meshes
 
-def _surface_arrays(shape, bounds, resolution):
-    from fieldes.stdlib.fields import _shape_bounds, render_mesh
-    lo, hi = _shape_bounds(shape, bounds)
+def _export_box(shape, bounds):
+    ''' The box a mesh of `shape` is made in: the bounds given or carried, else its extent -- but where the search of the extent gives up, the region of the view, which holds what is shown '''
+    from fieldes.stdlib.fields import _shape_bounds
+    if bounds is not None or getattr(shape, '_bounds', None):
+        return _shape_bounds(shape, bounds)
+    view = None
+    try:
+        import _fieldes_host as host
+        view = getattr(host, '__bounds', None)
+    except ImportError:
+        pass
+    if view is None:
+        return _shape_bounds(shape, None)
+    try:
+        found = _shape_bounds(shape, None)
+    except ValueError:
+        found = None
+    span = max(view[1][i] - view[0][i] for i in range(3))
+    if found is None or max(found[1][i] - found[0][i] for i in range(3)) > 2.0 * span:
+        print('export: the extent of a body could not be measured; the region of the view is meshed')
+        return tuple(float(v) for v in view[0]), tuple(float(v) for v in view[1])
+    return found
+
+
+def _surface_region(shape, bounds, resolution):
+    ''' The region (lo, hi) and the samples per mm that a mesh of `shape` is made with '''
+    lo, hi = _export_box(shape, bounds)
     if resolution is None:
         # (the scene's resolution is normed by the size of the part -- ten samples across it for every unit --: the same number of samples across the part as the viewport has)
         from fieldes.view import resolution_per_mm
@@ -83,6 +107,59 @@ def _surface_arrays(shape, bounds, resolution):
         # (the extent of a body is the box its faces lie on: a region that ends exactly on a face has no face inside it -- one cell more all round)
         pad = max(1.0 / resolution, 0.005 * max(h - l for l, h in zip(lo, hi)))
         lo, hi = tuple(l - pad for l in lo), tuple(h + pad for h in hi)
+    return lo, hi, resolution
+
+
+_ONE_FILE_FORMATS = ('.stl', '.ply', '.3mf', '.glb', '.off', '.dxf', '.fbx')
+
+
+def _export_key(bodies, bounds, resolution, ext, name, ascii, unit):
+    ''' What the file would be made of, as a key; None when one of the bodies has none '''
+    from fieldes.stdlib.content_cache import frozen_vars, shape_key
+    try:
+        regions = [_surface_region(body, bounds, resolution) for body in bodies]
+        with frozen_vars():                         # (the numbers of the var()s are read once for all the bodies)
+            made_of = [(shape_key(body), tuple(float(v) for v in lo), tuple(float(v) for v in hi), float(res))
+                       for body, (lo, hi, res) in zip(bodies, regions)]
+    except Exception:
+        return None
+    return (tuple(made_of), ext, name, bool(ascii), units.export_unit() if unit is None else unit)
+
+
+def _file_state(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+view_cuts = 0
+_cut_files = {}                 # file -> the region of the view cut what it holds
+
+
+def _note_view_cut(xyz, bounds, lo, hi, resolution):
+    global view_cuts
+    if bounds is not None:
+        return                  # (a region the script gives is in its text)
+    try:
+        import _fieldes_host as host
+        view = getattr(host, '__bounds', None)
+    except ImportError:
+        view = None
+    if view is None or any(abs(lo[a] - view[0][a]) > 1e-6 or abs(hi[a] - view[1][a]) > 1e-6 for a in range(3)):
+        return                  # (not meshed over the region of the view)
+    pad = 1.5 / max(float(resolution), 1e-6)
+    for a in range(3):
+        across = xyz[a::3]
+        if across and (min(across) <= lo[a] + pad or max(across) >= hi[a] - pad):
+            view_cuts += 1
+            return
+
+
+def _surface_arrays(shape, bounds, resolution):
+    from fieldes.stdlib.fields import render_mesh
+    lo, hi, resolution = _surface_region(shape, bounds, resolution)
     region = libfive_region_t(*[libfive_interval_t(a, b) for a, b in zip(lo, hi)])
     mesh_p = render_mesh(shape, region, resolution)
     if not mesh_p:
@@ -98,6 +175,7 @@ def _surface_arrays(shape, bounds, resolution):
         tri.frombytes(ctypes.string_at(ctypes.cast(mesh.tris, ctypes.c_void_p).value, nt * 12))
     finally:
         lib.libfive_mesh_delete(mesh_p)
+    _note_view_cut(xyz, bounds, lo, hi, resolution)
     return xyz, tri
 
 
@@ -130,9 +208,22 @@ def export_mesh(part, path, bounds=None, resolution=None, name=None, ascii=False
     if ext not in meshfiles.MESH_WRITE_FORMATS:
         raise ValueError('export_mesh({!r}): the mesh formats are {}'.format(path, ', '.join(meshfiles.MESH_WRITE_FORMATS)))
     parts = list(part) if isinstance(part, (list, tuple)) else [part]
+    bodies = [_body_of(p, 'export_mesh') for p in parts]
+    from fieldes.stdlib.content_cache import cache_for
+    written = cache_for('export_mesh', 64)          # file -> (what it was made of, the size and time it had when written)
+    target = os.path.abspath(path)
+    key = _export_key(bodies, bounds, resolution, ext, name, ascii, unit) if ext in _ONE_FILE_FORMATS else None
+    global view_cuts
+    if key is not None:
+        hit, kept = written.get(target)
+        if hit and kept == (key, _file_state(target)):
+            print('export_mesh: unchanged, the file is left as it is: {}'.format(path))
+            if _cut_files.get(target):
+                view_cuts += 1
+            return path
     xyz, tri = array('f'), array('I')
-    for p in parts:
-        body = _body_of(p, 'export_mesh')
+    cuts = view_cuts
+    for body in bodies:
         x, t = _surface_arrays(body, bounds, resolution)
         base = len(xyz) // 3
         xyz.extend(x)
@@ -140,6 +231,9 @@ def export_mesh(part, path, bounds=None, resolution=None, name=None, ascii=False
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
     meshfiles.write_mesh(path, xyz, tri, name=name, ascii=ascii, unit=unit)
+    _cut_files[target] = view_cuts != cuts
+    if key is not None:
+        written.put(target, (key, _file_state(target)))
     return path
 
 
@@ -661,8 +755,6 @@ def _install_key_results():
                 try:
                     rows = key_results(self)
                     history = list(getattr(self, 'residual_history', None) or [])         # (a static analysis: the residual of its solve after every iteration, for the curve on the result card)
-                    # (an optimisation: what it made best at every iteration, and what that is, for the curve the card keeps after the run has ended -- the user, 2026-11-15: "Once the optimization is over the
-                    # optimization curve disappears. That should be shows in the legend, just like the convergence is shown for the static analysis")
                     objective, objective_label = [], ''
                     if isinstance(self, (fea.TopologyResult, fluid.FlowTopologyResult)) and getattr(self, 'goal', None) != 'satisfy':
                         objective = [float(v) for v in (getattr(self, 'history', None) or [])]
@@ -908,3 +1000,6 @@ def export_field(field, path, bounds=None, resolution=None, name='field'):
             f.write(' '.join('%.7g' % v for v in values))
             f.write('\n</DataArray>\n</PointData>\n</Piece>\n</ImageData>\n</VTKFile>\n')
     return path
+
+
+export_field._reads_field = True

@@ -1,6 +1,6 @@
 # Custom blocks: your own functions, kept in a folder, there in every script.
 #
-# Every function in a .py file of the blocks folder is a block.  The folder is empty to begin with: Settings > Show the blocks folder opens it, and File > Save as custom block puts the script you
+# Every function in a .py file of the blocks folder is a block.  The folder is empty to begin with: Settings > Blocks folder opens it, and File > Save as block puts the script you
 # are working on there as a function.  There is nothing to import: a block is used like sphere() or lattice(), with call tips, completion (Ctrl+Space) and the right-click menus (Operations >
 # Custom blocks).  Ctrl+click a block's name to read it; edit it, save the file, and the scripts that use it run again.
 #

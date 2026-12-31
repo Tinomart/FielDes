@@ -118,10 +118,131 @@ struct KeyMode
     bool ok = true;                                     // (a key to keep: false when the tree has none)
 };
 
+// A key to keep says what a node IS, not how it is written: a model made draggable is moved by 0, turned by 0 degrees and scaled by 1 with variables, and it is the same shape -- what was kept under
+// the key it had before (its mesh) is what is read.  So a node is also known by the constant it is, or by the node it is a shift of
+struct Form
+{
+    bool constant = false;
+    float value = 0;            // (what a constant is)
+    Hash base;                  // (what is moved by `offset`: a node whose own offset is 0)
+    float offset = 0;
+};
+
+Hash constantHash(float value)
+{
+    Hash h;
+    add(h, uint64_t(1));
+    uint32_t bits;
+    const float v = std::isnan(value) ? std::numeric_limits<float>::quiet_NaN() : value;
+    std::memcpy(&bits, &v, sizeof(bits));
+    add(h, uint64_t(bits));
+    return h;
+}
+
+Form constantForm(float value)
+{
+    Form f;
+    f.constant = true;
+    f.value = value;
+    f.base = constantHash(value);
+    return f;
+}
+
+bool sameHash(const Hash& p, const Hash& q) { return p.a == q.a && p.b == q.b; }
+
+// A remap that only shifts the axes: what it is asked of, and by how much
+struct Shift
+{
+    Hash target;
+    Form form;
+    float by[3];
+};
+
+// `of`, moved by `by` (of + by): the hash of the result, and its form
+Hash shifted(const Form& of, float by, Form& out)
+{
+    out = Form();
+    out.base = of.base;
+    out.offset = of.offset + by;
+    if (out.offset == 0) return out.base;
+    Hash h;
+    add(h, uint64_t(12));
+    add(h, out.base);
+    uint32_t bits;
+    std::memcpy(&bits, &out.offset, sizeof(bits));
+    add(h, uint64_t(bits));
+    return h;
+}
+
+// What a unary or binary operation on the nodes is when it can be said without it: true, with the hash and the form of the result
+bool fold(Opcode::Opcode op, const Hash& a, const Form& A, const Hash* b, const Form* B, Hash& h, Form& out)
+{
+    auto constant = [&](float v) { out = constantForm(v); h = out.base; return true; };
+    auto as = [&](const Hash& k, const Form& F) { h = k; out = F; return true; };
+    if (!B)
+    {
+        if (!A.constant) return false;
+        const float x = A.value;
+        switch (op)
+        {
+            case Opcode::OP_NEG:    return constant(-x);
+            case Opcode::OP_SIN:    return constant(std::sin(x));
+            case Opcode::OP_COS:    return constant(std::cos(x));
+            case Opcode::OP_SQUARE: return constant(x * x);
+            case Opcode::OP_SQRT:   return constant(std::sqrt(x));
+            case Opcode::OP_ABS:    return constant(std::fabs(x));
+            default:                return false;
+        }
+    }
+    if (A.constant && B->constant)
+    {
+        const float x = A.value, y = B->value;
+        switch (op)
+        {
+            case Opcode::OP_ADD: return constant(x + y);
+            case Opcode::OP_SUB: return constant(x - y);
+            case Opcode::OP_MUL: return constant(x * y);
+            case Opcode::OP_DIV: return constant(x / y);
+            case Opcode::OP_MIN: return constant(std::fmin(x, y));
+            case Opcode::OP_MAX: return constant(std::fmax(x, y));
+            default:             return false;
+        }
+    }
+    switch (op)
+    {
+        case Opcode::OP_ADD:
+            if (A.constant) { h = shifted(*B, A.value, out); return true; }
+            if (B->constant) { h = shifted(A, B->value, out); return true; }
+            return false;
+        case Opcode::OP_SUB:
+            if (B->constant) { h = shifted(A, -B->value, out); return true; }
+            return false;
+        case Opcode::OP_MUL:
+            if (A.constant && A.value == 1) return as(*b, *B);
+            if (B->constant && B->value == 1) return as(a, A);
+            if ((A.constant && A.value == 0) || (B->constant && B->value == 0)) return constant(0);
+            return false;
+        case Opcode::OP_DIV:
+            if (B->constant && B->value == 1) return as(a, A);
+            return false;
+        default:
+            return false;
+    }
+}
+
 Hash keyOf(const Tree& root, KeyMode& mode)
 {
     // (a heap-allocated walk: trees can be too deep to recurse on)
     std::unordered_map<const TreeData*, Hash> memo;
+    std::unordered_map<const TreeData*, Form> forms;          // (of a key to keep only)
+    std::map<std::pair<uint64_t, uint64_t>, Shift> shifts;     // (of a key to keep only: by the hash of each remap that only shifts)
+    const bool keep = mode.vars != nullptr;
+    Hash axis[3];                                              // (what X, Y and Z are known by: a remap that puts them back is no remap)
+    for (int i = 0; i < 3; ++i)
+    {
+        add(axis[i], uint64_t(2));
+        add(axis[i], uint64_t(i == 0 ? Opcode::VAR_X : i == 1 ? Opcode::VAR_Y : Opcode::VAR_Z));
+    }
     std::vector<std::pair<const TreeData*, bool>> stack;
     stack.push_back({root.get(), false});
     while (!stack.empty())
@@ -238,6 +359,71 @@ Hash keyOf(const Tree& root, KeyMode& mode)
         else
         {
             add(h, uint64_t(10));
+        }
+        if (keep)
+        {
+            Form form;
+            form.base = h;
+            if (auto c = std::get_if<TreeConstant>(d)) form = constantForm(c->value);
+            else if (auto o = std::get_if<TreeNonaryOp>(d))
+            {
+                const auto v = o->op == Opcode::VAR_FREE ? mode.vars->find(d) : mode.vars->end();
+                if (v != mode.vars->end()) { form = constantForm(v->second); h = form.base; }
+            }
+            else if (auto u = std::get_if<TreeUnaryOp>(d))
+            {
+                Hash folded;
+                Form f;
+                if (fold(u->op, memo.at(kid[0]), forms.at(kid[0]), nullptr, nullptr, folded, f)) { h = folded; form = f; }
+            }
+            else if (auto b = std::get_if<TreeBinaryOp>(d))
+            {
+                Hash folded;
+                Form f;
+                if (fold(b->op, memo.at(kid[0]), forms.at(kid[0]), &memo.at(kid[1]), &forms.at(kid[1]), folded, f)) { h = folded; form = f; }
+            }
+            else if (std::get_if<TreeRemap>(d))
+            {
+                Shift s{memo.at(kid[3]), forms.at(kid[3]), {0, 0, 0}};
+                bool shift = true;
+                for (int i = 0; i < 3; ++i)
+                {
+                    const Form& f = forms.at(kid[i]);
+                    shift = shift && !f.constant && sameHash(f.base, axis[i]);
+                    s.by[i] = f.offset;
+                }
+                if (shift)
+                {
+                    const auto inner = shifts.find(std::make_pair(s.target.a, s.target.b));
+                    if (inner != shifts.end())
+                    {
+                        for (int i = 0; i < 3; ++i) s.by[i] += inner->second.by[i];
+                        s.target = inner->second.target;
+                        s.form = inner->second.form;
+                    }
+                    if (s.by[0] == 0 && s.by[1] == 0 && s.by[2] == 0)
+                    {
+                        h = s.target;
+                        form = s.form;
+                    }
+                    else
+                    {
+                        h = Hash();
+                        add(h, uint64_t(8));
+                        for (int i = 0; i < 3; ++i)
+                        {
+                            Form of, moved;
+                            of.base = axis[i];
+                            add(h, shifted(of, s.by[i], moved));
+                        }
+                        add(h, s.target);
+                        form = Form();
+                        form.base = h;
+                        shifts.emplace(std::make_pair(h.a, h.b), s);
+                    }
+                }
+            }
+            forms.emplace(d, form);
         }
         memo.emplace(d, h);
     }

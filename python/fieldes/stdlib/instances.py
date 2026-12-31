@@ -3,8 +3,7 @@ Linked copies: `instance(shape)`.
 
 A linked copy IS another shape -- the same field, so the same surfaces, sizes, colours and every other property -- and it follows it: change the original
 (its numbers, its definition, anything it is made of) and the copy changes with it.  What a copy has of its own is where it is, how it is turned and how big it is: its POSITION, its ROTATION and its SCALE
-are its own, not the original's -- moving, turning or scaling the original does not move, turn or scale the copy, and the other way round (the user, 2026-11-12: "all of the gizmo operations are completely
-independent for clones") -- with its gizmo, which drags the `position=`, `rotation=` and `scale=` of the copy's call.  A body of points is placed by its points, so its copy is the body in a frame of its own: the points
+are its own, not the original's -- moving, turning or scaling the original does not move, turn or scale the copy, and the other way round -- with its gizmo, which drags the `position=`, `rotation=` and `scale=` of the copy's call.  A body of points is placed by its points, so its copy is the body in a frame of its own: the points
 moved together move the original and leave the copy where it is.  A copy of a profile or a line is placed through the images of its points, moved and turned; a copy written without `scale=` (a script of an earlier
 version) is scaled as its original is.  Its surfaces CAN be dragged, as the original's can,
 and they are linked: both are pulled by the numbers of the original's `handles(...)`, so dragging a surface of the copy moves the original's and every other copy's, and the
@@ -38,15 +37,15 @@ __all__ = ['instance']
 
 # What belongs to the original's own statements, not to what the original IS: its gizmo (the copy has its own), its lock, what it was placed from, the pivot of the faces
 # that were dragged, whether it is kept in the render cache
-_NOT_TAKEN = ('ptr', '_gizmo', '_gizmo_centre', '_gizmo_centre_live', '_handle_numbers', '_locked', '_placed_from', '_placed_parts', '_pivot_shape', '_render_cache', '_literal_seen', '_outline_mode', '_display')
+_NOT_TAKEN = ('ptr', '_gizmo', '_gizmo_centre', '_gizmo_centre_live', '_handle_numbers', '_locked', '_placed_from', '_placed_parts', '_pivot_shape', '_pivot_at', '_middle_shape', '_pulled_middle','_render_cache', '_literal_seen', '_outline_mode', '_display')
 
 # What a body of points has of its own that its copy has not: the control points and the way to make the body again through other points, and what the viewport draws natively from its points -- the copy is meshed from its field
-_BODY_OWN = ('_ctrls', '_remake', '_remake_mapped', '_morph_faces', '_morph_tape', '_morph_inputs', '_morph_controls', '_morph_vstart', '_morph_vctrl', '_morph_vweight', '_morph_tris', '_editable', '_placement_args')
+_BODY_OWN = ('_ctrls', '_remake', '_remake_mapped', '_morph_faces', '_morph_tape', '_morph_inputs', '_morph_controls', '_morph_vstart', '_morph_vctrl', '_morph_vweight', '_morph_tris', '_morph_placed', '_drawn_mapped', '_drawn_points', '_editable', '_placement_args', '_mesh_corners', '_mesh_faces', '_mesh_dots', '_mesh_frame')
 
 
 def instance(shape, position=None, rotation=None, scale=None, alpha=None, origin=None):
     ''' A linked copy of `shape`: the very same shape -- its surfaces, sizes, colours and properties are the original's, and change with it -- with a place of its own: its `position=`, `rotation=` and `scale=`, the
-        numbers of its gizmo, are the copy's, not the original's (the user, 2026-11-12, H174: "all of the gizmo operations are completely independent for clones"): moving, turning or scaling the original does not
+        numbers of its gizmo, are the copy's, not the original's: moving, turning or scaling the original does not
         move, turn or scale the copy, and the other way round.  A copy that says no `scale=` (a script written before) is scaled as its original is, as it was.  The numbers its surfaces are pulled by are the
         original's, so dragging a surface of the copy or of the original moves both.  FielDes writes it with Ctrl+D, holding the original as a reference (`# shadow: original`: the original keeps its own row in the model tree,
         locked or not).  A copy that has a shape of its own is a copy of the statements instead (Shift+D) '''
@@ -125,20 +124,15 @@ def _placed_part(part, stages):
     made._no_handles = True
     made._outline_gizmo = False
     made._no_gizmo = True
-    # (the line and its dots are ITEMS of what the copy displays, one after the other, as the images of a symmetry bring them (symmetries._carried_images): the viewport asks each item for its own display, and
-    # a line that carried its dots in `_image_dots` answered with a list inside the list, which it does not draw -- seen in a window on his file: nothing was drawn)
     return [made] + shown
 
 
 def _carry_parts(copy, original):
-    ''' H174 (the user, 2026-11-14, his file StillFucked.py: "The clones body DOES NOT clone properly with every single part of it intact ... path extrude already HAVING LOGIC TO THIS PROPERLY when mirrored"): the copy
+    ''' The copy
         of a model that is made of other models -- a path_extrude of a profile and a line, a body of points -- carries its PARTS as an image of it in a symmetry does: the lines and the outlines it is made from through its
         own place, and a dot for each of their points, so that what the original is made of is seen where the copy is, and a dot pressed and dragged moves the original's point.  They are no models and have no rows:
         the copy draws them with itself.  An original that has a place of its own (position=, rotation=, scale=) is not looked into: its parts are where it was made '''
     try:
-        # The placements the copy went through, the first one first: `instance` makes the first, and the `place` under it -- which is what FielDes writes for a copy (`copy = instance(...)`, then
-        # `copy = place(copy, ...)`, the numbers of its gizmo) -- the second.  The copy of his file was the `place`, which the first version did not look at: nothing of the parts was drawn (found 2026-11-14 in a
-        # window on his StillFucked.py: no line and no dots at the clone)
         links, node = [], copy
         while True:
             parts_of = getattr(node, '_placed_parts', None)
@@ -161,9 +155,6 @@ def _carry_parts(copy, original):
         stages = []
         middle = _middle_of_points(original)
         if middle is not None:
-            # (H174, his picture of 2026-11-14: the points of a clone appeared beside it.  The copy of a body of points is the body in ITS OWN frame -- its field moved by minus the middle of the points, `_linked_copy` --
-            # so its points are drawn in that frame too, moved by minus the middle, and then placed as the copy is.  Without this each point was off by the middle of the body: nothing where the body is centred on the origin,
-            # which is the only body the first checks used)
             stages.append(((0, 0, 0), tuple(m * -1.0 for m in middle), (0, 0, 0), (1, 1, 1)))
         for parts_of, args in links:
             about = tuple(parts_of[1])
@@ -181,10 +172,6 @@ def _carry_parts(copy, original):
         remake = getattr(original, '_remake_mapped', None)
         points = getattr(original, 'points', None)
         if middle is not None and callable(remake) and points and all(hasattr(p, 'xyz') for p in points):
-            # (a body of points is drawn natively from the numbers of its points, nothing meshed from its field -- and so is its copy, as the image of it in a symmetry is: its dots, in the order of the points,
-            # and its surface made from the control points of the original's taken through the map of the copy's placements, `remake_mapped`.  It follows a point that is dragged as the original does, in
-            # real time, and is meshed as the original is: H174, the user, 2026-11-14, "The duplicate also doesnt sweep in real time, like the mirrors do and meshes differently ... Objects that dont mesh
-            # directly from the field should obviously clone the sweep, just like it works for mirroring")
             for p in points:
                 extras.extend(_placed_part(p, stages))
         else:
@@ -229,7 +216,7 @@ def _native_body(remake, stages, dots, plain):
 
 def _middle_of_points(shape):
     ''' The middle of the box of the points a body of points is made of, as three expressions of the numbers of its points (a number where a coordinate is one): the frame the body is moved in when its points are moved
-        together -- `position=` of a body is that middle, H151 -- or None for what is not a body of points '''
+        together -- `position=` of a body is that middle, -- or None for what is not a body of points '''
     ctrls = getattr(shape, '_ctrls', None)
     if not ctrls or not callable(getattr(shape, '_remake', None)):
         return None
@@ -269,7 +256,7 @@ def _linked_copy(shape, own_scale):
             for name in ('_bounds', '_bounds_loose'):
                 source.__dict__.pop(name, None)
             for name, value in base.__dict__.items():
-                if name not in ('ptr', '_bounds', '_bounds_loose') and name not in source.__dict__:
+                if name not in ('ptr', '_bounds', '_bounds_loose', '_held_box') and name not in source.__dict__:        # (_held_box says where the UNSCALED shape is: the scale placed its own)
                     source.__dict__[name] = value
             # The box of the scaled shape, from the box the part had before: the app sizes the render of a shape from it, and a shape that does not know its box (the search for it
             # fails for a part that has var()s: the gizmo's scale is some) is meshed at the scene's plain resolution -- a small circle or a small body is a few cells wide there, and
@@ -284,20 +271,14 @@ def _linked_copy(shape, own_scale):
                         source._bounds_loose = True
     middle = _middle_of_points(source)
     if middle is not None:
-        # A body of points is placed by its points: its own `position=` is the middle of them, and moving the body moves them all.  A copy made of the same points would move with it.  The copy is the body in ITS OWN frame
-        # instead -- the field moved by minus the middle of the points, an expression of their numbers, so that the points moved together leave it where it was -- and is placed by the numbers of its own gizmo.  What
-        # the viewport draws natively from the points is the original's: the copy is meshed from its field (H174, the user, 2026-11-12: "that copy moves together with the original, meaning they are always on top of each other")
         from fieldes.stdlib.transforms import move
         out = move(source, tuple(m * -1.0 for m in middle))
         for name, value in source.__dict__.items():
-            if name in _NOT_TAKEN or name in _BODY_OWN or name in ('_bounds', '_bounds_loose') or name in out.__dict__:
+            if name in _NOT_TAKEN or name in _BODY_OWN or name in ('_bounds', '_bounds_loose', '_held_box') or name in out.__dict__:
                 continue
             out.__dict__[name] = value
         out._no_gizmo = False           # (the numbers of its gizmo are its own: the points are not what moves it)
         out._editable = False
-        # (its box: the body's box less the middle of the points, the numbers they have in the script being run.  A move by an expression leaves the copy with no box, and a place under the copy -- FielDes writes
-        # one for every copy that is moved -- takes the middle of the copy from its box: where the box could not be found (the search fails for a part with var()s, as it does in the window) the middle was (0, 0, 0)
-        # and the moved copy stood too far by the middle of the body.  H174, his picture of 2026-11-14)
         box = getattr(source, '_bounds', None)
         if box:
             try:

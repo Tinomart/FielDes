@@ -17,7 +17,7 @@
 # card lists what was added and cut and the places that still break a rule and need a support.  The mill's and the mould's results are models of the tree as well: click the eye of `mill` or
 # `mould` to look at them.
 #
-# About four minutes the first time: the optimization takes about a minute, the printer about 20 seconds, the mill about a minute and the mould about two. Run the script again and the optimization is read back from the cache, which leaves about three minutes for the three processes.
+# About four minutes the first time: the optimization takes about a minute, the printer about 20 seconds, the mill about a minute and the mould about two. Run again and the optimization is read back from the cache, which leaves about three minutes for the three processes.
 from fieldes import *
 
 parts = import_model("step/PivotBearingSupportBracket.STEP")

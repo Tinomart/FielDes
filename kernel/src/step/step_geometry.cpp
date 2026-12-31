@@ -477,19 +477,6 @@ bool arcOnCircle(const Vec3& p0, const Vec3& p1, const Vec3& p2, double w1, cons
     return true;
 }
 
-// SolveSpace's STEP exporter (confirmed against a real user-provided
-// file, 2026-09-24) writes EVERY surface as a B_SPLINE_SURFACE, even
-// trivially analytic ones -- a flat quad becomes a degree-(1,1)
-// bilinear patch, and a cylindrical wall becomes a degree-(2,1) patch
-// where the degree-2 direction is a single rational-quadratic-Bezier
-// arc (the standard exact NURBS representation of a circular arc: the
-// classic "weights (1, cos(theta/2), 1)" construction). Both are
-// genuinely analytic surfaces wearing a B-spline entity type, not
-// approximations -- detecting them here (instead of leaving every such
-// face to fall back to the Oracle) is what makes files from this (and
-// likely other, similarly-simplified) exporters usable for real CSG
-// reconstruction at all.
-
 // Degree-(1,1), 2x2-control-point bilinear patch whose 4 corners are
 // coplanar -> exact PLANE. ctrl is row-major (nCtrlU outer, nCtrlV
 // inner): ctrl[0]=(u0,v0), ctrl[1]=(u0,v1), ctrl[2]=(u1,v0), ctrl[3]=(u1,v1).
@@ -981,21 +968,6 @@ Surface resolveSurface(const Document& doc, int id)
     if (auto* wargs = surfKnotArgs) {
         bool flat = !e->find("B_SPLINE_SURFACE") && wargs->size() >= (surfForm.empty() ? 13u : 4u);
         const ValueList* bargs = flat ? wargs : e->find("B_SPLINE_SURFACE");
-        // CONFIRMED BUG this fixes (found on a real user-provided
-        // SolveSpace export, 2026-09-24): the complex-entity aspect form
-        // doesn't always carry a leading name string the way the flat
-        // form does -- e.g. B_SPLINE_SURFACE(1,1,((...)),...) with NO
-        // name argument at all, degree first. Blindly assuming index 0
-        // is a name (skip to index 1 for degreeU) silently misread
-        // every field one slot early for this file: degreeV's value
-        // landed in degreeU, the control-point list landed in degreeV
-        // (as a non-number, .asNumber() defaulting to 0), and 'form'
-        // landed where the control list was expected (as a non-list,
-        // .asList() defaulting to empty) -- degreeV=0 and nCtrlU=0
-        // silently failed the validity check below, leaving surface.kind
-        // Unsupported for literally every face in the file (21/21
-        // skipped, "no importable solids found"), with no error pointing
-        // at the real cause. Detect the offset instead of assuming it.
         int nameOffset = (bargs && !bargs->empty() && (*bargs)[0].isString()) ? 1 : 0;
         if (bargs && bargs->size() >= static_cast<size_t>(3 + nameOffset)) {
             s.degreeU = static_cast<int>((*bargs)[nameOffset + 0].asNumber());

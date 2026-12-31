@@ -203,7 +203,7 @@ THROUGH = {
 }
 
 # (modules whose functions never take a shape that could be excluded)
-NO_BODY_MODULES = ['text', 'importing', 'tessellated_import', 'mesh_import', 'regression', 'surfaces']
+NO_BODY_MODULES = ['text', 'importing', 'tessellation', 'tessellated_import', 'mesh_import', 'regression', 'surfaces']
 NO_BODY = {
     'shapes': ['circle', 'ring', 'polygon', 'rectangle', 'rounded_rectangle', 'triangle', 'box', 'rounded_box', 'sphere', 'half_space',
                'cylinder', 'cone', 'pyramid', 'prism', 'torus', 'emptiness'],

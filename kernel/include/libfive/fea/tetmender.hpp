@@ -45,7 +45,6 @@ struct MendOptions
     // surface that has such a node is flipped or taken into a neighbour -- so the faces on the plane stay as they are, and the mirror image continues the mesh
     std::vector<std::pair<int, double>> holdPlanes;
     double holdTolerance = 0.0;
-    // H225: how far a collapse may leave the skin from the exact surface, as a fraction of the local element size (kSurfaceTolerance, tetmesh.hpp; the choice surface_fit changes it)
     double surfaceTolerance = 0.06;
 };
 

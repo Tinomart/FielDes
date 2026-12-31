@@ -1,5 +1,5 @@
 '''
-Checks of the image of a morph body in a symmetry (H70, 2026-11-02): symmetries._outline_image takes the surface of the body through the map of the image (morph.remake_mapped) instead of making the body again
+Checks of the image of a morph body in a symmetry: symmetries._outline_image takes the surface of the body through the map of the image (morph.remake_mapped) instead of making the body again
 through the images of its points.  The two must be the same surface.  Library checks, no window; the times printed are for information only (the window is the measure).
 Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''

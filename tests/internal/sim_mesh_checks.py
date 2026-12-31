@@ -1,6 +1,5 @@
 '''
-Checks of a mesh as the part of an analysis (the user, 2026-11-03: "The user should be able to provide a mesh (result of the meshing operations) as an input for simulations. Right
-now the meshing that FielDes uses for Simulations is very one dimensional and since there are already these meshing tools, why not give the user more freedom?").  The static, the
+Checks of a mesh as the part of an analysis.  The static, the
 modal and the thermal analysis are given the result of mesh_tet4 in place of the body; the answers are compared with those of the same body meshed by the analysis itself, and the
 refusals (a size beside a mesh, hexahedra, a surface mesh) are read.  Library checks, no window.  Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''
@@ -119,7 +118,6 @@ def fluid():
 
 
 def example_39():
-    # examples/39_mesh_controls_the_simulation.py: a plate with a hole meshed coarse, uniform and graded, the same static analysis on each (H106)
     import os
     import runpy
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'examples', '39_mesh_controls_the_simulation.py')

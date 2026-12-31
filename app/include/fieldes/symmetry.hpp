@@ -109,6 +109,7 @@ protected:
     QWidget* m_body;
     QToolButton* m_kind[4];
     QToolButton* m_count[8];
+    QToolButton* m_axis[3];
     QSpinBox* m_copies = nullptr;           // (Turn: how many copies, up to 24)
     QLabel* m_countLabel = nullptr;
     QLabel* m_angleLabel = nullptr;

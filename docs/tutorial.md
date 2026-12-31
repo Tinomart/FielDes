@@ -191,13 +191,13 @@ def perforate(body, hole_radius=2.0, spacing=10.0):
     return difference(body, holes)
 ```
 
-**Settings → Show the blocks folder** opens the folder; save the file and the scripts that use it run again. Models made by a block
+**Settings → Blocks folder** opens the folder; save the file and the scripts that use it run again. Models made by a block
 carry a small **f** in the tree. See [Custom blocks](blocks.md).
 
 ## 7. Real parts and real analysis
 
 - **File → Import model…** (`Ctrl+I`) brings in a STEP file (every solid becomes a field; an assembly arrives assembled) or a
-  mesh (STL, OBJ, PLY, 3MF, glTF). The script gets the import line, and each part gets a row in the tree.
+  mesh (STL, OBJ, PLY, 3MF, glTF, FBX, OFF, DXF). The script gets the import line, and each part gets a row in the tree.
   See [Importing STEP files](step-import.md).
 - **Analysis** is script too: `static_analysis(part, supports=[fixed(region)], loads=[force(region, (0, 0, -200))], material=aluminium)` --
   every kind of condition is an input of its own, and every condition a model of its own, with its own eye in the tree. Supports and loads are *regions* — shapes you place — not

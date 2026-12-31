@@ -857,7 +857,27 @@ bool Script::foldRange(int blockNum, int* endOut) const
                     last = statementEnd(n);
                     n = document()->findBlockByNumber(last).next();
                 }
-                if (last > end) end = last;
+                if (last > end)
+                {
+                    const auto picksFromImport = [&]() {
+                        static const QRegularExpression pick(R"(^[A-Za-z_]\w*\s*=\s*([A-Za-z_]\w*)\s*(\[[^\]]*\]\s*)+(#.*)?$)");
+                        static const QRegularExpression importCall(R"(\bimport_\w+\s*\()");
+                        const auto m = pick.match(t);
+                        if (!m.hasMatch()) return false;
+                        for (QTextBlock p = b.previous(); p.isValid(); p = p.previous())
+                        {
+                            if (assignedName(p.text()) == m.captured(1)) return importCall.match(p.text()).hasMatch();
+                        }
+                        return false;
+                    };
+                    bool onlyNotes = end < 0 && picksFromImport();
+                    for (QTextBlock s = b.next(); onlyNotes && s.isValid() && s.blockNumber() <= last; s = s.next())
+                    {
+                        const QString line = s.text().trimmed();
+                        onlyNotes = line.isEmpty() || line.startsWith('#');
+                    }
+                    if (!onlyNotes) end = last;
+                }
             }
         }
     }
@@ -973,9 +993,6 @@ void Script::unfoldAll()
     for (const int line : opened) emit(foldToggled(line, false));
 }
 
-// What the program keeps for itself in the script -- the list of faces of a morph shape, between `# fieldes-internal: begin` and `# fieldes-internal: end` -- is not shown (the user, 2026-11-02,
-// task H67: "I SAID INTERNAL ... YOU DO NOT FUCKING EXPOSE THIS TO THE FUCKING USER").  It is in the text, which is the document, and out of sight: the lines are hidden as a fold hides its body,
-// and nothing that opens folds opens them.  A region that is not closed hides nothing
 const QSet<int>& Script::internalBlocks() const
 {
     if (m_internalValid) return m_internal;
@@ -1764,9 +1781,6 @@ void Script::triggerCompletion()
     const QString prefix = textUnderCursorForCompletion(&owner);
 
     QStringList words;
-    // The rest of Python (H206, the user, 2026-11-14: "it should obviously do auto completes for everything python realted in real time, not just parts internal to FielDes"): after `import` and `from`, the modules
-    // that can be imported NOW (what `pip install` has just put on the path too), the names in a module, and after a dot what a module or an object offers -- asked of the library at the moment of typing.  What
-    // the script imports says what `np` is.  Nothing found (a variable of the script, a shape): the words that were offered before
     const QString lineBefore = textCursor().block().text().left(textCursor().positionInBlock());
     static const QRegularExpression importing(R"(^\s*(import|from)\s)");
     bool fromPython = false;
@@ -1941,7 +1955,6 @@ QString Script::ownerBefore(const QString& line, int wordStart, int blockNumber)
         while (start > 0 && isIdentChar(line[start - 1])) --start;
         return start < end ? line.mid(start, end - start) : QString("*");
     }
-    // "element=": the keyword of a call is defined as a parameter of the function the call is of (H216, the user, 2026-11-14: "stepping into the argument with ctrl click in the editor ... did not work")
     if (blockNumber >= 0 && wordStart >= 0 && wordStart < line.size() && isIdentChar(line[wordStart]) && !line[wordStart].isDigit())
     {
         int end = wordStart;
@@ -2209,6 +2222,50 @@ bool Script::nextHole()
     return false;
 }
 
+bool Script::fillPlaceholder(QKeyEvent* e)
+{
+    const QString typed = e->text();
+    if (typed.size() != 1 || !typed[0].isPrint() || typed[0].isSpace() || (e->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) || !m_support) return false;
+    QTextCursor c = textCursor();
+    if (c.hasSelection())
+    {
+        if (c.selectedText() != "...") return false;
+    }
+    else
+    {
+        // (the cursor against the dots of an argument: what is typed there is what goes there)
+        const QString line = c.block().text();
+        const int col = c.positionInBlock();
+        int at = -1;
+        for (int s = std::max(0, col - 3); s <= col && s + 3 <= line.size(); ++s)
+            if (line.mid(s, 3) == "...") { at = s; break; }
+        if (at < 0 || inStringOrComment(line, at)) return false;
+        const QString before = line.left(at).trimmed();
+        if (!before.isEmpty() && !before.endsWith('=') && !before.endsWith('(') && !before.endsWith(',')) return false;
+        c.setPosition(c.block().position() + at);
+        c.setPosition(c.block().position() + at + 3, QTextCursor::KeepAnchor);
+    }
+    QTextCursor start = c;
+    start.setPosition(c.selectionStart());
+    QJsonObject request;
+    request["source"] = toPlainText();
+    request["line"] = start.blockNumber();
+    request["col"] = start.positionInBlock();
+    const QString kind = m_support("placeholder_kind", QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
+    const QChar ch = typed[0];
+    QString open, close;
+    if (kind == "str" && ch != '"' && ch != '\'') { open = "\""; close = "\""; }
+    else if (kind == "list" && ch != '[') { open = "["; close = "]"; }
+    else if (kind == "tuple" && ch != '(') { open = "("; close = ")"; }
+    // (the dots are what is typed over, with or without marks round it)
+    setTextCursor(c);
+    if (open.isEmpty()) return false;
+    c.insertText(open + typed + close);
+    c.movePosition(QTextCursor::Left);
+    setTextCursor(c);
+    return true;
+}
+
 void Script::keyPressEvent(QKeyEvent* e)
 {
     // Keys that the completion popup handles itself
@@ -2246,6 +2303,8 @@ void Script::keyPressEvent(QKeyEvent* e)
         return;
     }
 
+    if (fillPlaceholder(e)) return;
+
     // Auto-close brackets (and step over an existing closing bracket)
     const QString typed = e->text();
     if (typed.size() == 1 && !ctrl && !(e->modifiers() & Qt::AltModifier))
@@ -2256,7 +2315,8 @@ void Script::keyPressEvent(QKeyEvent* e)
         const int col = c.positionInBlock();
         const QChar next = col < line.size() ? line[col] : QChar(' ');
         static const QString opens = "([{", closes = ")]}";
-        if (closes.contains(ch) && next == ch && !c.hasSelection())
+        // (the closing mark of a text is stepped over as a closing bracket is: a placeholder of a text is written with both)
+        if ((closes.contains(ch) || (ch == '"' && inStringOrComment(line, col))) && next == ch && !c.hasSelection())
         {
             c.movePosition(QTextCursor::Right);
             setTextCursor(c);

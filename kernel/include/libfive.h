@@ -439,19 +439,10 @@ typedef struct libfive_tetmesh_ libfive_tetmesh;
 libfive_tetmesh* libfive_tetmesh_new(libfive_tree shape, libfive_region3 region, float h);
 /*  The same without the clean-up of the edges and rims (see libfive_tetmesh_snap): for a mesh that is refined after it and cleaned up then  */
 libfive_tetmesh* libfive_tetmesh_new_plain(libfive_tree shape, libfive_region3 region, float h);
-/*  H226: the same for a shape that is symmetric about a plane through the middle of its region, as the mirror image of a half that is mended (mend != 0) before it is mirrored, so that the mesh is symmetric; libfive_tetmesh_mirrored
- *  is the number of planes it was mirrored about, 0 when the shape has none and the mesh is the one of libfive_tetmesh_new (not mended)  */
 libfive_tetmesh* libfive_tetmesh_new_symmetric(libfive_tree shape, libfive_region3 region, float h, int mend);
 int libfive_tetmesh_mirrored(libfive_tetmesh* m);
-/*  H226: the planes through the middle of the region that the shape is symmetric about, the same decision meshShape makes: the axes (0 x, 1 y, 2 z) and the places of at most three planes (out_axis: 3 ints, out_at: 3
- *  doubles), only the axes of the bit set `axes` (1 x, 2 y, 4 z) looked at; returns how many  */
 int libfive_tetmesh_find_mirrors(libfive_tree shape, libfive_region3 region, float h, int axes, int* out_axis, double* out_at);
-/*  H225: the choice between fewer odd elements and more surface conformity (the argument surface_fit of the meshing and analysis functions): the limits that every mesh made after this call starts from --
- *  the poorest mean ratio and the smallest dihedral angle (degrees) that a move of a node onto an edge may leave a tetrahedron, how far the skin may stand off the exact surface as a fraction of the
- *  element size, and the mean ratio under which the mender takes a tetrahedron for poor and swaps, collapses or splits it (see MeshLimits in tetmesh.hpp).  The default, 'balanced', is 0.15, 10, 0.06
- *  and 0.6; the python side sets them around a meshing call and puts the default back  */
 void libfive_tetmesh_set_limits(double floor_ratio, double sliver_angle, double surface_tolerance, double mender_poor);
-/*  H226: the planes a part that is symmetric about them is meshed as the mirror image of a half about, as a bit set (1 x, 2 y, 4 z): 7, every plane, is the default; 0 meshes the part whole  */
 void libfive_tetmesh_set_symmetry(int axes);
 const char* libfive_tetmesh_last_message(void);
 /*  vertices, tetrahedra, boundary triangles  */
@@ -471,15 +462,8 @@ void libfive_tetmesh_delete(libfive_tetmesh* m);
  *  read with the calls above (and deleted), null when it cannot be made.  `stats` (swaps, flips, splits, nodes moved) is filled when it is not null  */
 libfive_tetmesh* libfive_tetmesh_mend(libfive_tree shape, int64_t node_count, const double* positions, int64_t tet_count, const int32_t* tets,
                                       int rounds, int sweeps, double split_badness, int surface, int64_t* stats4);
-/*  H223: the clean-up of the surface of a mesh made elsewhere or refined after libfive_tetmesh_new (the graded mesh of mesh_tet4), the one meshShape does on its own mesh: the edges and corners of the body that
- *  the lattice cut across put back, then the nodes on the rim of a flat face put on it, kept when no tetrahedron round a node is inside out or poorer than a mean ratio of `rim_floor` (0.3; 0.1 for a graded mesh).
- *  Returns a mesh to be read with the calls above (and deleted), null when it cannot be made; `stats` (nodes put on an edge, nodes put on a rim) is filled when it is not null  */
 libfive_tetmesh* libfive_tetmesh_snap(libfive_tree shape, int64_t node_count, const double* positions, int64_t tet_count, const int32_t* tets,
                                       double rim_floor, int64_t* stats2);
-/*  H193: the vertices of the lattice of a mesh at spacing h that lie near the surface of a shape (see SurfaceProbe in tetmesh.hpp): within `reach` of the spacing of it, either side, the field taken as a
- *  distance -- a sample of them, to look at how thick the material is there.  Returns null (libfive_tetmesh_last_message says why) or a handle for the calls below, to be deleted.  `max_return` of them at
- *  most come back as samples (x y z and the field's value, 4 doubles each, every stride-th one).  libfive_probe_counts: lattice vertices, vertices inside, vertices near the surface, samples, stride;
- *  libfive_probe_spacing: the spacing the lattice was fitted to  */
 typedef struct libfive_probe_ libfive_probe;
 libfive_probe* libfive_tetmesh_probe(libfive_tree shape, libfive_region3 region, float h, double reach, int64_t max_return);
 void libfive_probe_counts(libfive_probe* m, int64_t* out5);
@@ -503,9 +487,6 @@ int libfive_tetfea_set_mesh(libfive_tetfea* f, int64_t node_count, const double*
 /*  A support: the directions x, y, z (non-zero: held) of the part inside `region` are held at the displacement dx, dy, dz (mm: 0 does not let the part move there, another
  *  number imposes a displacement; a static analysis solves for the rest of the part)  */
 void libfive_tetfea_add_support(libfive_tetfea* f, libfive_tree region, int x, int y, int z, double dx, double dy, double dz);
-/*  A rotation restraint (H192): the mean turn of the nodes inside `region` about x, y, z (non-zero: restrained) is held at the angle ax, ay, az (radians; 0 does not let the
- *  region turn).  The turn of a set of nodes is their mean rotation about an axis through their centre; a static analysis on linear tetrahedra holds it with a stiff spring, the other
- *  analyses refuse it  */
 void libfive_tetfea_add_turn(libfive_tetfea* f, libfive_tree region, int x, int y, int z, double ax, double ay, double az);
 void libfive_tetfea_add_force(libfive_tetfea* f, libfive_tree region, float fx, float fy, float fz);
 void libfive_tetfea_set_gravity(libfive_tetfea* f, float gx, float gy, float gz, float density);
@@ -807,8 +788,6 @@ int libfive_tetflow_inlet_seeds(libfive_tetflow* f, int n, double* out);
  *  the domain's extent along that axis; or (set_symmetry_auto) about every plane the whole problem is symmetric about  */
 void libfive_tetflow_add_mirror(libfive_tetflow* f, int axis, double at, int at_centre);
 void libfive_tetflow_set_symmetry_auto(libfive_tetflow* f, int on);
-/*  The planes the MESH of the flow may be mirrored about, said by whoever already knows them, so that the mesh makes no search of its own (the user, 2026-11-15, capitals: "IT SHOULDNT REDETECT THE SYMMETRY"): `count` planes,
- *  plane k perpendicular to axis axes[k] (0, 1, 2) at the coordinate at[k]; count 0: none, and no search.  Call it before the flow is prepared; not called, the mesh looks for the planes in the field  */
 void libfive_tetflow_set_mesh_mirrors(libfive_tetflow* f, int count, const int* axes, const double* at);
 /*  After libfive_tetflow_optimize_density: 0 if the design was not kept symmetric about a plane perpendicular to the axis, 1 if it was (asked for), 2 if it
  *  was found to be symmetric and kept so; *at is the plane's coordinate  */
@@ -1229,11 +1208,11 @@ libfive_tree libfive_mesh_patch(const float* xyz, uint32_t vertex_count, const u
 libfive_tree libfive_mesh_from_arrays(const float* xyz, uint32_t vertex_count,
                                       const uint32_t* tri, uint32_t tri_count,
                                       float scale, libfive_mesh_import_info* info);
+libfive_tree libfive_mesh_from_arrays_later(const float* xyz, uint32_t vertex_count,
+                                            const uint32_t* tri, uint32_t tri_count);
 const char* libfive_import_mesh_last_message(void);
+void libfive_forget_kept_meshes(void);
 
-/*  SMOOTHING THE SURFACE OF A MESH (H178): the vertices `xyz` (3 * vertex_count floats, moved in place) of the triangles `tri` (3 * tri_count vertex numbers), `pairs` times Taubin's two steps -- each vertex
- *  to the mean of its neighbours by `lambda`, then by `mu` (< -lambda: the volume stays).  The vertices on an edge that one triangle only has, or more than two, are held.  1 when done, 0 when the
- *  mesh is not one (bad numbers).  */
 int libfive_mesh_smooth(float* xyz, uint32_t vertex_count, const uint32_t* tri, uint32_t tri_count,
                         int32_t pairs, float lambda, float mu);
 
@@ -1246,6 +1225,11 @@ int libfive_mesh_smooth(float* xyz, uint32_t vertex_count, const uint32_t* tri, 
 typedef struct libfive_cc_levels_s libfive_cc_levels_t;
 libfive_cc_levels_t* libfive_cc_levels(int32_t vertex_count, int32_t quad_count, const int32_t* quads, const int32_t* kind,
                                        int32_t crease_count, const int32_t* creases, int32_t level);
+/*  THE LEVELS WITH CREASES THAT FADE OUT (morph.py _subdiv_topology).  As libfive_cc_levels, with `creases` the creases sharp all along and `plain` the same without those that fade; `share` is one number for each vertex of the first mesh, 1 where it
+ *  is all corner and 0 where it is none, and the first `held` vertices keep theirs while it is smoothed over the mesh.  Each vertex is the blend of the two surfaces by a smooth step of its share from 0.3 (all `plain`) to 0.9 (all `creases`).  */
+libfive_cc_levels_t* libfive_cc_levels_faded(int32_t vertex_count, int32_t quad_count, const int32_t* quads, const int32_t* kind,
+                                             int32_t crease_count, const int32_t* creases, int32_t plain_count, const int32_t* plain,
+                                             int32_t held, const double* share, int32_t level);
 void libfive_cc_sizes(const libfive_cc_levels_t* levels, int32_t* vertex_count, int32_t* weight_count, int32_t* quad_count);
 void libfive_cc_copy(const libfive_cc_levels_t* levels, int32_t* row_start, int32_t* column, double* weight, int32_t* quads,
                      int32_t* parent, double* corner);
@@ -1260,6 +1244,12 @@ void libfive_cc_free(libfive_cc_levels_t* levels);
 libfive_cc_levels_t* libfive_cc_controls(int32_t vertex_count, const int32_t* l_start, const int32_t* l_column, const double* l_weight,
                                          const int32_t* near_start, const int32_t* near_column, const int32_t* sharp,
                                          int32_t reach, int32_t halo, int32_t cluster);
+
+/*  The places of `point_count` vertices (three floats each into `out`), each the sum of weight[k] times the control point column[k] (three
+ *  doubles each in `controls`) for k from start[i] up to start[i + 1] -- the rows of a level of libfive_cc_levels applied to the control
+ *  points of a body.  False where a row names a control point that does not exist.  */
+bool libfive_weighted_points(const double* controls, int32_t control_count, int32_t point_count, const int32_t* start,
+                             const int32_t* column, const double* weight, float* out);
 
 /*  Executes the remapping operation returning a tree
  *  q(x, y, z) = p(x'(x, y, z), y'(x, y, z), z'(x, y, z)) */

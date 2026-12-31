@@ -117,9 +117,6 @@ class _Surface:
 
     def both(self, points):
         ''' [(value, gradient)] at the points, the gradient by central differences '''
-        # (a forward difference: four reads of the field for a point, not seven -- the field of an imported part costs some 45 microseconds a read, and the search is made of such reads (window t2,
-        # 2026-10-28: 3.6 s for a click near a corner of the bracket, 96 % of it in the kernel).  Exact on a flat face, and on a curved one a bias of h / 2 R of a direction, far below what the faces
-        # are told apart by)
         h = self.step
         batch = []
         for p in points:
@@ -201,9 +198,6 @@ class _Surface:
             centre = tuple(sum(p[a] for p, _ in kept) / len(kept) for a in range(3))
             faces.append((normal, centre, len(kept)))
         faces.sort(key=lambda f: -f[2])
-        # (the samples that lie within a step of an edge have a gradient that is smeared across it, between the normals of the two faces; a few of them are within 25 degrees of one another and make a
-        # "face" of three or four samples, which turns an edge into a corner for the search -- the slanted edge at one corner of a pyramid was not found for it (H112, measured: 4 smeared samples
-        # against 44 and 42 of the real faces).  A face with fewer than a seventh of the samples of the biggest one is no face)
         if faces:
             faces = [f for f in faces if f[2] >= max(3.0, 0.15 * faces[0][2])]
         return faces
@@ -501,8 +495,7 @@ def _straight_edges_at(surface, corner, size, known=()):
 
 
 def connected_edges(values, near, scale, size, limit=400, seconds=20.0):
-    ''' H97 (the user, 2026-11-03: "A line along connected edges operation.  It is the same thing as the current line along the edge ... except that it doesnt stop at any node that splits into multiple
-        edges and creates edges in all possible directions, meaning every edge connected to the edge that would be created is also created"): every straight edge that is joined to the edge nearest
+    ''' A line along connected edges, which does not stop at a corner where the edges split: every straight edge that is joined to the edge nearest
         `near`, through its corners and the corners of those, in every direction: [(p0, p1), ...], the picked edge first.  `values(points)` is the field at many points, `scale` the neighbourhood that is
         looked in (as for `find_feature`), `size` the size of the body.  An empty list when there is no straight edge near `near`.  It stops after `limit` edges or `seconds` -- what was found by then
         is returned: a body with very many edges does not make the call run for ever.  An edge that is not a straight line (a circle, a curve along a surface) is not followed '''
@@ -605,13 +598,40 @@ def _clean(p):
     return tuple(round(float(c), 6) + 0.0 for c in p)
 
 
+def _box_for_size(shape, bounds):
+    ''' The box round `shape` that says how BIG it is, for the neighbourhood searched round a click: the bounds given or carried, else the boxes that what it was made of carries (made_from), else its
+    extent searched.   Each model it was made of is looked at once and none is searched: walked afresh for every use, the shared
+    parts of a body were walked again and again, and searched, 89 s for one line of the user's '''
+    from fieldes.shape import Shape
+    from fieldes.stdlib.fields import _shape_bounds
+    if bounds is not None:
+        return _shape_bounds(shape, bounds)
+    box = getattr(shape, '_bounds', None)
+    if box:
+        return box
+    boxes, seen, todo = [], set(), [shape]
+    while todo and len(seen) < 5000:
+        one = todo.pop()
+        if id(one) in seen:
+            continue
+        seen.add(id(one))
+        carried = getattr(one, '_bounds', None)
+        if carried:
+            boxes.append(carried)
+        else:
+            todo.extend(p for p in getattr(one, '_made_from', None) or () if isinstance(p, Shape))
+    if boxes:
+        return (tuple(min(b[0][i] for b in boxes) for i in range(3)), tuple(max(b[1][i] for b in boxes) for i in range(3)))
+    return _shape_bounds(shape, None)
+
+
 def _prepare(shape, near, scale, bounds, name):
-    from fieldes.stdlib.fields import _s, _shape_bounds, _eval_many
+    from fieldes.stdlib.fields import _s, _eval_many
     shape = _s(shape)
     near = tuple(float(c) for c in near)
     if len(near) != 3:
         raise ValueError('%s: near is a place (x, y, z)' % name)
-    lo, hi = _shape_bounds(shape, bounds)
+    lo, hi = _box_for_size(shape, bounds)
     size = max(hi[i] - lo[i] for i in range(3)) or 1.0
     if scale is None:
         scale = 0.03 * size             # (about the neighbourhood of a click on a body that fills the view)
@@ -663,8 +683,6 @@ def _find_circle(surface, near, r):
         accuracy of the points, and a point on the far side must be on it '''
     first = _find(surface, near, r)
     if first is None or first['kind'] != 'edge' or first['direction'] is None:
-        # (at some places round a rim the samples on the curved side make a third face, and three faces make a corner, which has no direction: the rim is looked at again from a little nearer and a little
-        # further -- measured 2026-11-02 on cylinder(10, 20) with a scale of 3: 7 of 16 places round its rim found no circle, SN1)
         tried = [first]
         for wider in (0.6, 1.6, 0.35, 2.4):
             first = _find(surface, near, wider * r)
@@ -765,7 +783,7 @@ def _find_rounded(surface, near, r, kind):
 def _wider(find, scale, size, given):
     ''' `find(scale)` with the neighbourhood three times as wide each time it finds nothing, up to 0.4 of the body -- when the caller did not ask for a neighbourhood of its own (`given`): a place
         written in a call is where a feature was when it was made, and a face of the body that was pulled by its handle has carried the feature away from it, so the feature nearest the place is
-        found again where it went (the user, 2026-10-28: "When handle dragging a part, where you added a point, it throws an error. Most optimally the point should move together with the drag").
+        found again where it went.
         A neighbourhood that was asked for is looked at as asked '''
     found = find(scale)
     if found is not None or given:
@@ -781,7 +799,7 @@ def _wider(find, scale, size, given):
 
 def _found_on(out, shape):
     ''' A feature that is found on a body is locked to it: it is where the faces of the body meet, so it is not something to drag -- no gizmo in the model tree, no handles, nothing that takes it off its
-        corner by hand (the user, 2026-10-28: "you should not be able to grab a point and move it around, when it is locked to a corner. Same goes for the edge").  `_on` is the body it is on: what a snap
+        corner by hand.  `_on` is the body it is on: what a snap
         -- the S key -- sorts the features by '''
     try:
         out._on = shape
@@ -825,8 +843,7 @@ _LAST_WRITES = []
 def _write_place(name, old, new, reach):
     ''' The place a call writes is where the feature was when the call was made.  A feature that is more than `reach` from it -- a face of the body was pulled by its handle and took it along -- is
         written again as the place it is at now, by the editor when the run is over (host.__resync, as the numbers of a dragged shape are): so the script says where the feature is, whatever is added
-        above the call, and a file that is saved and opened again finds it where it is (the user, 2026-10-28: "when I added an edge at the same side, it literally broke the point to not be at the corner
-        anymore").  Written only where the call stands in the script as `name(body, (x, y, z))` with three plain numbers, once for every change (what an undo took back is not written again), and
+        above the call, and a file that is saved and opened again finds it where it is.  Written only where the call stands in the script as `name(body, (x, y, z))` with three plain numbers, once for every change (what an undo took back is not written again), and
         never where there is no editor to say it to '''
     if _norm(_sub(new, old)) <= reach:
         return
@@ -880,11 +897,6 @@ def _write_place(name, old, new, reach):
         return
 
 
-# A feature that was made on a body is where the body WAS when it was made: the place written in the call is a place of the world, and a body that is moved, turned or pulled by a handle has left it.
-# So each run remembers where the feature was found and how its body was placed, and the next run carries the feature by the change of the placement -- exactly, however far the body went -- and looks for it
-# there: a face that was pulled has moved it only a little from that place, and the nearest corner, edge or circle is found there (the user, 2026-10-28: "the point is not displaced correctly together with the
-# body").  The memory is of this run of the program and is kept by the call (where it stands in the script, and the place it writes): a call that is edited, or that the S key gives a new place, is a new one and
-# starts from what it writes, so nothing is moved twice
 _followed = {}
 
 
@@ -914,9 +926,6 @@ def _matrix_of(shape):
         return ident
 
 
-# The calls of edge_at that found their edge at least once in this session: an edge that is lost AFTER that was lost by an edit (the model tree removes it), one that never was found is left as it is -- the
-# user, 2026-11-03, of the message that said an edge was removed the moment he made the lines along connected edges of a pyramid: "That doesnt make sense, that the popup happens on creation"
-# (the unit of the memory is the STATEMENT -- its function and where it stands in the script -- and not the place it writes: the program rewrites that place while the edge follows a drag (`_write_place`), and a run with a place that no run found before is not 'never found': the user, 2026-11-04, H113, his file edge_notdeleted..py: "I JUST PLACED THE EDGE, DRAGGED THE HANDLES, IT GOT LOST BUT NOT DLETED")
 _EVER_FOUND = {}
 _TARGETS = ['', {}]
 
@@ -936,8 +945,7 @@ def _targets_of(source):
 
 def _statement(name):
     ''' What a call is from one edit of the script to the next: its function and the name its statement gives the result (`edge_1` of `edge_1 = edge_at(...)`), and where there is none its line.  Not the line
-        alone: the first drag of a handle writes a `handles(...)` line above the call and moves it down, and a call that had found its edge was a call that never had (measured in the library, H113: the same
-        lost edge, two lines further down, was not sent to the tree and stayed in the script) '''
+        alone: the first drag of a handle writes a `handles(...)` line above the call and moves it down, and a call that had found its edge was a call that never had '''
     frame = _script_frame()
     if frame is None:
         return (name, ('', 0))
@@ -971,8 +979,6 @@ def _found_before(near):
         if found is None:
             return False
         here = tuple(float(c) for c in near)
-        # (the written place is the one it had when this statement found its edge: a drag takes the edge along, run after run, and the place is rewritten only at the release, so the point it was last found at
-        # is far from the written place and the edge, lost by the next jump, did not count as found before -- measured in a window, H114: a slow drag lost five of eight edges and they stayed in the script)
         if len(found) > 2 and found[2] is not None and _norm(_sub(here, found[2])) <= 1e-6:
             return True
         return _norm(_sub(here, found[0])) <= found[1]
@@ -1113,9 +1119,6 @@ def _plane_set(surface, point, r, count):
                     det = abs(_dot(top[i][0], _cross(top[j][0], top[k][0])))
                     if det >= _COPLANAR and (best is None or det > best[0]):
                         best = (det, (i, j, k))
-        # (ALL the faces round the corner, not three: a corner where four faces meet -- the tip of a pyramid -- has no three that stay a corner when one of the four is pulled: the others
-        # make two corners, and the one that is nearest where it was is the corner then.  The user, 2026-10-28: "dragging the sides of a pyramid shape sometimes teleport the point at the corner
-        # to a different corner of the shape")
         return None if best is None else [(f[0], f[1]) for f in top]
     pair = None
     biggest = max((f[2] for f in top), default=1)
@@ -1133,7 +1136,7 @@ def _plane_set(surface, point, r, count):
 
 def _push(surface, values, c, n, size):
     ''' Where the face through `c` whose outward normal is `n` is now: the place nearest `c` where the field crosses zero, going outward, on the line c + t n -- within half the body, and when there is
-        none, within twice the body: a face that was pulled by its handle all the way across (the user, 2026-10-28, a pyramid half a millimetre wide whose side was pulled by more than a millimetre) --
+        none, within twice the body: a face that was pulled by its handle all the way across --
         (the place, the unit normal of the surface there), or None.  A face that was pulled by its handle is found at its new place, one that was not where it was '''
     for reach in (0.5, 2.0):
         hit = _push_within(surface, values, c, n, size, reach)
@@ -1272,9 +1275,6 @@ def _meeting(surface, planes, count, at):
     if not planes or at is None:
         return planes
     if len(planes) == count:
-        # (no choice to make: the faces ARE the ones that meet there.  A face that is round -- the side of a cylinder, a sphere -- is not a plane, and the plane through its samples is off the edge by the sag of
-        # the face over the samples: more than a thousandth of the body for a small radius, and a feature whose faces were dropped for it had no terms -- one point of a circle, all of the curve where a cylinder
-        # meets a sphere: it did not follow, the user, 2026-10-28)
         return planes
     on = [p for p in planes if abs(_dot(p[0], _sub(at, p[1]))) <= 2e-3 * surface.size]
     if len(on) < count:
@@ -1301,7 +1301,7 @@ def _live_terms(shape, surface, planes, count, direction=None, at=None):
         number of the script, to first order: [(the number (the var of the script), (dx, dy, dz) for one unit of it, its value now)], or None.  Each face is a plane through the place that was found
         on it, and a number that moves a face moves it by the change of the field there over its gradient; the corner is where the moved planes meet.  The faces of a pyramid, a box, a prism move
         so with their handles, exactly.  A number that turns a face -- its direction is not what it was -- is left out: the place does not move in a straight line with it.  The viewport adds the
-        terms to the place while a surface is pulled, so that the point follows the drag in real time (the user, 2026-10-28: "the points and edges follow the drag and move in real time"); the script
+        terms to the place while a surface is pulled, so that the point follows the drag in real time; the script
         runs once the mouse is let go, and says where the feature is for good '''
     try:
         import _fieldes_host as host
@@ -1371,9 +1371,7 @@ def _live_point(place, terms):
 
 def _faces_across(surface, at, direction, rho):
     ''' The two faces that meet at `at`, read ACROSS the edge: [(unit normal, a place on the face)] or None.  A ring of places round the edge, `rho` from it in the plane square to `direction`, is carried onto
-        the surface, and the normals found there fall in two groups -- one for each face --, each with its mean place.  (The faces found by sampling all round the place, `Surface.faces`, are a mixture at
-        most places of a curved edge -- the sphere's face at the curve where a cylinder meets it came out 50 degrees off -- and the places they are read from lie on the edge itself, where the field is the blend of
-        both: a number that moves one face turns the gradient there by a whole radian.  The user, 2026-10-28: "does not follow AT ALL") '''
+        the surface, and the normals found there fall in two groups -- one for each face --, each with its mean place.  '''
     t = _unit(direction)
     ref = (1.0, 0.0, 0.0) if abs(t[0]) < 0.9 else (0.0, 1.0, 0.0)
     u = _unit(_cross(t, ref))
@@ -1469,12 +1467,15 @@ def _live_terms_each(shape, surface, items):
 def _edge_curve(shape, surface, places, tangents, closed, r, given):
     ''' The curve of an edge that is not a line: a spline through `places` (closed or not), each point locked to the body, and -- when the call was not given a neighbourhood of its own -- moving with the
         numbers of the script as the ends of the line of `edge_at` do (`_live_terms_each`: the faces of the edge at each place, and how they move with each number), so that the curve follows a handle of
-        the body in real time (the user, 2026-10-28: "when scaling the cylinder, after letting go of the handle, the edge does adjust correctly, but it is not in real time") '''
+        the body in real time '''
     from fieldes.stdlib.curves import spline
     lives = [None] * len(places)
     if not given:
-        items = [(_faces_across(surface, p, t, 1.5 * r), t, p) for p, t in zip(places, tangents)]
-        lives = _live_terms_each(shape, surface, items)
+        every = max(1, len(places) // 16)
+        picked = list(range(0, len(places), every))
+        items = [(_faces_across(surface, places[i], tangents[i], 1.5 * r), tangents[i], places[i]) for i in picked]
+        found_terms = _live_terms_each(shape, surface, items)
+        lives = [found_terms[min(range(len(picked)), key=lambda k: abs(picked[k] - i))] for i in range(len(places))]
     return _found_on(spline([_found_on(_live_point(p, terms), shape) for p, terms in zip(places, lives)], closed=closed), shape)
 
 
@@ -1507,8 +1508,11 @@ def _trace_edge(shape, surface, found, r, size, bounds):
     if across is None:
         return None
     body = _s(shape)
-    lo, hi = _shape_bounds(body, bounds)
     c0 = tuple(found['point'])
+    if bounds is not None or getattr(body, '_bounds', None):
+        lo, hi = _shape_bounds(body, bounds)
+    else:
+        lo, hi = tuple(c - 2.0 * size for c in c0), tuple(c + 2.0 * size for c in c0)
     spacing = min(0.08 * size, 3.0 * r)
     result = None
     for _ in range(4):
@@ -1529,7 +1533,7 @@ def _trace_edge(shape, surface, found, r, size, bounds):
             continue
         result = (line, closed)
         turn = _turn_of(line, closed)
-        if turn <= 0.5:
+        if turn <= 0.5 or len(line) >= 64:
             break
         spacing = max(spacing * 0.3 / turn, 0.002 * size)
     if result is None:
@@ -1544,8 +1548,7 @@ def _trace_edge(shape, surface, found, r, size, bounds):
 
 def _influenced(out, influence):
     ''' A point that is found on a body says its influence too -- `corner_at(part, near, influence=var(1))` --: the radius of a field that is made of it (`radial_field`, `distance_to_point`), and the ring of
-        its gizmo drags it.  The point is locked to its body, so it has no arrows and no rings: the gizmo it has is that ring (the numbers of a move, a turn and a scale are plain numbers: nothing to drag) --
-        the user, 2026-10-28: "EVERY POINT AUTOMATICALLY CHANGES INFLUENCE" '''
+        its gizmo drags it.  The point is locked to its body, so it has no arrows and no rings: the gizmo it has is that ring (the numbers of a move, a turn and a scale are plain numbers: nothing to drag) -- '''
     if influence is None:
         return out
     out._influence = influence
@@ -1706,6 +1709,11 @@ def _edge_at(shape, near, scale=None, bounds=None):
     r = max(min(scale, 0.2 * size), 2e-3 * size)
 
     def look(place):
+        if not given:
+            for s in (scale / 16.0, scale / 5.0):
+                found = find_feature(values, place, s, size, 'edge')
+                if found is not None:
+                    return found
         return _wider(lambda s: find_feature(values, place, s, size, 'edge'), scale, size, given)
 
     # (the two faces the edge was made of, found again where they are now, and the line they make walked to its corners: see corner_at)
@@ -1719,16 +1727,11 @@ def _edge_at(shape, near, scale=None, bounds=None):
             candidate = {'kind': 'edge', 'point': followed['point'], 'direction': followed['direction']}
             candidate['straight'] = _straight(surface, candidate)
             if candidate['straight'] is not None and not given and not _on_an_edge(values, candidate['straight'], r, size):
-                # (the two faces of the edge are still there but the line they make is no edge of the body any more: it is lost, and the lines below say so -- the user, 2026-11-04, H114, picture 98: two of the lines of the stretched pyramid lay on its front face)
                 candidate['straight'] = None
                 rejected = True
             if candidate['straight'] is not None:
                 found, planes = candidate, followed['planes']
 
-    # (a straight edge that was followed before and whose faces cannot be found again now, or whose line is no edge of the body any more: only the narrow neighbourhood of where the numbers carried it is
-    # looked at, and only an edge that runs the way the old one did is taken.  The search that widens takes the nearest edge, which is another line's -- measured in a window and in the library, H114, the
-    # user, 2026-11-04, "Dragging the pyramid made edges get lost, but not deleted": the two slanted edges of the pulled face went to the base edges of the pyramid and lay on the lines of those; the line
-    # that finds nothing is lost, and the tree removes it)
     narrowed = old is not None and len(old['found']) == 2 and not given
     if found is None and narrowed:
         if not rejected:
@@ -1761,6 +1764,8 @@ def _edge_at(shape, near, scale=None, bounds=None):
         traced = None
         if circle is None:
             traced = _trace_edge(shape, surface, found, r, size, bounds)
+            if traced is None:
+                traced = _trace_edge(shape, surface, found, max(scale / 3.0, 2e-3 * size), size, bounds)
             if traced is None:
                 if not given:
                     # (an error here would stop the whole script for as long as the edge cannot be followed -- a statement after it never runs: no new model, no handles --: a short line at the place, and a note, as
@@ -1816,11 +1821,11 @@ def _edge_at(shape, near, scale=None, bounds=None):
 
 def _lost_line(shape, a, b, why, after_found=False):
     """ The short line that stands for an edge that was not found (the body was changed or dragged so that no edge is there any more): it says so in `_lost` -- the viewport draws a line that says it in the
-        warning colour, orange as a placeholder is, and the note in the output names the edge (the user, 2026-10-29: "a warning pop up, like the placeholder and ask for a manual reposition") """
+        warning colour, orange as a placeholder is, and the note in the output names the edge """
     from fieldes.stdlib.points import point
     from fieldes.stdlib.curves import polyline
     out = _found_on(polyline([_found_on(point(*_clean(a)), shape), _found_on(point(*_clean(b)), shape)]), shape)
-    out._lost = why + ': the line stays where it was last found (right-click: Curve along the edge, picks it again)'
+    out._lost = why + ': the line stays where it was last found (right-click: Edge curve, picks it again)'
     out._lost_after_found = bool(after_found)      # (found before and lost by an edit: the model tree removes such an edge; an edge that never was found is left as it is)
     return out
 
@@ -1830,17 +1835,27 @@ def edge_at(shape, near, scale=None, bounds=None):
         hole, the base of a cone) a closed curve that says its circle; for any other edge a curve through places that are followed along the surface where the two faces meet (the way the frame of a
         lattice follows the creases of a body), closed when it comes round to where it began and open when it ends at a corner.  The line follows its body and the two faces of the edge, as the corner
         of `corner_at` follows its three: a face that is pulled by its handle takes it along.
-        In the window a lost edge does not stay: about a second after the edit that lost it is done (never while a mouse button is down) the model tree removes the edge from the script, with the routine that deletes a model -- what was made of it has `...` where it was, so the script has no error --, and a message says so (it has "Don't show this again", and Settings > Tell me when an edge is removed turns it on again); Undo brings the edge back.  An edge that something else of the script still uses is not removed.  What follows is what the library itself does, for a script that is run without the window. An edge counts as lost by an edit when the same statement found its edge earlier in this session, at about the place the call writes now.  The statement is its function and the name it gives its result (`edge_1` of `edge_1 = edge_at(...)`), not the line it stands on, because the first selection of a shape writes a `handles(...)` line above it; and the place is where the edge was last found, because the program rewrites it while the edge follows a drag (the user, 2026-11-04: the edge was lost by dragging the handles and stayed in the script).
+        In the window a lost edge does not stay: about a second after the edit that lost it is done (never while a mouse button is down) the model tree removes the edge from the script, with the routine that deletes a model -- what was made of it has `...` where it was, so the script has no error --, and a message says so (it has "Don't show this again", and Settings > Edge removal notice turns it on again); Undo brings the edge back.  An edge that something else of the script still uses is not removed.  What follows is what the library itself does, for a script that is run without the window. An edge counts as lost by an edit when the same statement found its edge earlier in this session, at about the place the call writes now.  The statement is its function and the name it gives its result (`edge_1` of `edge_1 = edge_at(...)`), not the line it stands on, because the first selection of a shape writes a `handles(...)` line above it; and the place is where the edge was last found, because the program rewrites it while the edge follows a drag.
         An edge that is not found -- the body was changed or dragged so that no edge is there any more, or the search met a state it could not work in -- never stops the script: the line is a short
         one at the place, and a note in the output says why (the statements after it still run: a new model is made, with its handles).  Only a `scale` that is given says "error", for an edge that is
         not there: ValueError.  See `_edge_at` for the details and the module and `corner_at` '''
+    from fieldes.stdlib.content_cache import cache_for, shape_key
     try:
-        return _edge_at(shape, near, scale, bounds)
+        key = (shape_key(shape), tuple(float(c) for c in near), None if scale is None else float(scale), repr(bounds))
+    except Exception:
+        key = None
+    if key is not None:
+        hit, kept = cache_for('edge_at', 64).get(key)
+        if hit:
+            return kept
+    try:
+        out = _edge_at(shape, near, scale, bounds)
+        if key is not None and getattr(out, '_lost', None) is None:
+            cache_for('edge_at', 64).put(key, out)
+        return out
     except (KeyboardInterrupt, SystemExit, MemoryError):
         raise
     except Exception as reason:
-        # (a place that is no place, or a scale that was given, is an error of the one who wrote the call; anything else is a state of the search, and a script that stops at its line shows nothing of
-        # what comes after it -- the user, 2026-10-29, the flicker and the missing handles of a new model "probably when it cannot find the edge anymore after editing and dragging")
         try:
             at = tuple(float(c) for c in near)
             if len(at) != 3 or scale is not None:
@@ -1959,7 +1974,6 @@ def face_center(face):
 edge_at._makes_no_gizmo = True
 edge_at._makes_outline_gizmo = True
 
-# (and a point that is found on a body is locked to it: the tree writes no gizmo into the call when it is selected -- nothing to grab and move it off its corner, the user, 2026-10-28)
 corner_at._makes_no_gizmo = True
 edge_point_at._makes_no_gizmo = True
 circle_center_at._makes_no_gizmo = True

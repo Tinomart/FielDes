@@ -9,7 +9,7 @@ def check(label, ok, extra=''):
         bad.append(label)
 
 def core(text):
-    ' The text of a call without the arguments that are written with their defaults (H201: every function is written with every argument; these checks are about the edges and the placeholder) '
+    ' The text of a call without the arguments that are written with their defaults '
     return re.sub(r' \w+=None,', '', text)
 
 def inside(s, p):
@@ -23,7 +23,6 @@ def menu(name, **kw):
 # ---- what the menu writes
 for name in ('fillet', 'chamfer'):
     one = ' '.join(menu(name, body='edge_1', body_info={'type': 'curve'}, others=[]).split())
-    # (H201: written with every argument of the function, the placeholder for the number first: `fillet( edge_1, radius=..., bounds=None, origin=None, )`)
     check(name + ': the edge alone -> ' + one, one.startswith('%s( edge_1, %s=..., ' % (name, 'radius' if name == 'fillet' else 'size')) and 'bounds=None' in one, one)
     two = ' '.join(menu(name, body='box_1', body_info={'type': 'solid'}, others=[{'name': 'edge_1', 'type': 'curve'}]).split())
     check(name + ': body then edge -> the edge alone', two == one, two)

@@ -121,7 +121,6 @@ def _support_text(item):
     held = ''.join(a for a, on in zip('xyz', item.axes) if on)
     moved = ', '.join('{} {:g} mm'.format(a, d) for a, d, on in zip('xyz', item.displacement, item.axes) if on and d != 0)
     text = _tr('Fixed') if len(held) == 3 else _tr('Sliding (fixed in {})').format(held or _tr('nothing'))
-    # (H192: the turning of the region it restrains -- about which axes, and, when it turns the region, by how much)
     kept = ''.join(a for a, r, on in zip('xyz', item.rotation or (0, 0, 0), item.turns) if on and r == 0)
     turn_to = ', '.join('{} {:g}°'.format(a, r) for a, r, on in zip('xyz', item.rotation or (0, 0, 0), item.turns) if on and r != 0)
     return text + (_tr(', displaced {}').format(moved) if moved else '') + (_tr(', not turning about {}').format(kept) if kept else '') + (_tr(', turned {}').format(turn_to) if turn_to else '')
@@ -228,10 +227,6 @@ def _draw(items, part):
         lo, hi = (-50.0, -50.0, -50.0), (50.0, 50.0, 50.0)
     size = max(hi[i] - lo[i] for i in range(3)) or 1.0
     lift = 0.002 * size             # the symbols stand this far off the surface
-    # (H197, the user, 2026-11-13: "boundary conditions visuals do not reflect their acutal region (they show as larger than the surface or body they are created from)": a place counts as inside a region
-    # within this of it, and the tint reached that far past the region -- it was 1.2 % of the part, 1.2 mm on a part of 100 mm, on top of the layer a selected surface has of its own (measured on a box
-    # 100 x 40 x 20 with its top face selected: the tint went 1.8 mm down the side face).  The tolerance is only for a body that touches the part exactly (a plate against it): a fifth of a per cent.
-    # Put back at his word 2026-11-15 ("restore the newer display code, there was a fix for its bounds in there that actually worked"): the old release (1.2.1) draws the same picture with either value)
     tol = 0.002 * size
 
     pieces = []                     # (category, field that is < 0 inside it, tolerance): the tint
@@ -324,9 +319,7 @@ def _draw(items, part):
     # The tint: the part itself, coloured by what each place is -- 0 nothing, else the category of the region it
     # is in (the larger wins: a load is shown over a support)
     out = Shape(lib.libfive_tree_copy(part.ptr))
-    # (H220: the viewer reads private notes of a part when it sets up how it is meshed -- where it came from, its metrics, the box and the resolution it was made for -- and the copy that carries the tint had
-    # none of them: its mesh covered only the middle of the bracket, |x| < 50 of 75, so the pads stood on plates that the tint did not have.  It gets the part's own notes, the colour ones apart)
-    for name in ('_content_key', '_step_metrics', '_step_ref', '_part_name', '_exact_source', '_exact_sources', '_distance_of', '_render_hint', '_feature_size', '_resolution_override', '_placed_from',
+    for name in ('_content_key', '_step_metrics', '_step_ref', '_part_name', '_exact_source', '_exact_sources', '_distance_of', '_mesh_solid', '_loose_distance', '_combined_distance', '_render_hint', '_feature_size', '_resolution_override', '_placed_from',
                  '_own_len', '_kind', 'xyz', 'size'):
         if hasattr(part, name):
             try:

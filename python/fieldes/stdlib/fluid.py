@@ -563,7 +563,6 @@ class FluidResult(FieldResult):
         return s
 
 
-# The numbers a flow analysis gives are analysis results too (H91): `fluid_analysis_1.drag_force` -- see analysis_results.wrap_numbers
 from fieldes.stdlib.analysis_results import rebind as _rebind, wrap_class as _wrap_class
 _wrap_class(FluidResult)
 
@@ -624,8 +623,7 @@ class FluidStep:
 
 
 def _problem(shape, conditions, fluid, element_size, bounds, gravity, stokes, max_iterations, relaxation, what, mesh=None, mirrors=None):
-    ''' `mirrors`: the planes the mesh may be mirrored about, [(axis, at)], when whoever builds the problem already knows them (the optimiser of a flow decided the symmetry of its problem once; the flows round
-        the body it made take its answer, and a flow on a lattice moved against the body, whose region has no plane through its middle, none: [] -- the user, 2026-11-15, capitals: "IT SHOULDNT REDETECT THE SYMMETRY").
+    ''' `mirrors`: the planes the mesh may be mirrored about, [(axis, at)], when whoever builds the problem already knows them.
         None: the mesh looks for the planes in the field, as it always did '''
     if not isinstance(shape, Shape):
         raise TypeError('{}: the fluid domain must be a Shape'.format(what))
@@ -641,7 +639,7 @@ def _problem(shape, conditions, fluid, element_size, bounds, gravity, stokes, ma
     if element_size is None:
         element_size = default_element_size(shape, lo, hi, 40.0, 300000)
     element_size = float(element_size)
-    pad = 0.0                       # (the lattice of the tetrahedra is fitted to the region: its faces on the part's faces exactly, not a hair off them -- H202)
+    pad = 0.0
     region = libfive_region_t()
     for i, axis in enumerate((region.X, region.Y, region.Z)):
         axis.lower, axis.upper = lo[i] - pad, hi[i] + pad
@@ -736,7 +734,7 @@ def fluid_analysis(body, domain, inlets, outlets, boundaries, fluid=water, eleme
         around = _difference(domain, body)
         around._bounds = bounds if bounds is not None else _bounds(domain)
     else:
-        around = domain             # (the user's mesh is of the fluid: the domain with the body cut out, which they made)
+        around = domain
     with _sim_mesh.surface_fit_scope(surface_fit, symmetry):
         result = _fluid_analysis(around, conditions, fluid, element_size, bounds, gravity, stokes, max_iterations, tolerance, relaxation, cache,
                                  time, store_every, mesh, surface_fit, symmetry=symmetry)
@@ -959,9 +957,6 @@ class FlowTopologyResult(FieldResult):
         fluid._fea_mesh = shown['_fea_mesh']
         fluid._fea_elements_note = shown['_fea_elements_note']
         fluid._color_detail = float(self.element_size or 0)
-        # (H228, the user, 2026-11-15, capitals: "WE WERE SO CLEAR THAT THE RENDERING IS WHAT WAS SO SLOW"): the fluid of the result is drawn from the boundary triangles of the real flow's mesh (the exact surface of the
-        # fluid, the body's included), and not meshed from its field.  Its field is the domain minus a level set read from a mesh, and a result is meshed at the scene's resolution as samples per mm over the whole region --
-        # 27 s for one pass of a small problem at 8 per mm, 45 s at the real one, the cost of a lookup in a mesh for every sample on the flat faces of the slab; the triangles are known and need no sampling
         mesh = shown['_fea_mesh']
         if mesh is not None and len(mesh[2]) >= 12:
             import hashlib
@@ -1111,7 +1106,7 @@ def topology_optimization_flow(analysis, conditions=(), iterations=None, filter_
         feels there (1 solid, 0 fluid) '''
     from fieldes.stdlib import optimization_measures as measures
     from fieldes.stdlib.fea import _optimization_analyses
-    iterations = 20 if iterations is None else iterations         # (H185: the default of every optimization is 20)
+    iterations = 20 if iterations is None else iterations
     if getattr(lib, 'libfive_tetflow_optimize_density', None) is None:
         raise FeaError('this FielDes library is too old for the topology optimization of a flow')
     optimization_conditions = conditions                 # (the name `conditions` is the flow's boundary conditions further down)
@@ -1203,8 +1198,6 @@ def topology_optimization_flow(analysis, conditions=(), iterations=None, filter_
         model.element_size = element_size
         model._read_steps()
         result = FlowTopologyResult(model, body, domain, level, levels, drag, lift, (used_flow, used_lift), settings, element_size, (lo, hi), seconds)
-        # The planes the design was kept symmetric about: decided once, by the optimiser, for the problem -- and every later mesh of the problem takes the answer (the user, 2026-11-15, capitals: "IT SHOULDNT
-        # REDETECT THE SYMMETRY. ... iT DETECTS IT ONCE AND THEM MAKES ALL CHANGES SYMETRICAL"): the real flow round the final body is meshed about these planes, with no search of its own
         if symmetric is None:
             symmetric = {}
             probe = getattr(lib, 'libfive_tetflow_mirror', None)

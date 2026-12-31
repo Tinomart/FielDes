@@ -5,7 +5,7 @@ A script and the solvers have ONE set of units and Settings > Units does not cha
 megapascals, masses in kilograms, temperatures in degrees Celsius (so that a script means the same on every machine).  The choice made there is about the
 other side of the numbers:
 
-    shown      the ruler, the key numbers of a result and its colour bars, the value under the cursor, the work plane and the radius of a surface selection
+    shown      the ruler, the key numbers of a result and its colour bars, the value under the cursor, the work plane, the section view and the field viewers, and the radius of a surface selection
     written    export_mesh() and Mesh.export() write their coordinates in the length unit (`scale=` of Mesh.export and `unit=` of export_mesh override it);
                the formats that state their unit (3MF, DXF, FBX) say it
     read       a mesh file that does not say what its numbers mean (STL, OBJ, PLY, OFF) is read in the length unit, unless import_model(..., file_units=...)

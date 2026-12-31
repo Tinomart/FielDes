@@ -1,4 +1,4 @@
-''' H216: ctrl+click on a keyword argument -- the resolver of the editor (python/fieldes/app_support.py find_definition), library only, no window '''
+''' ctrl+click on a keyword argument -- the resolver of the editor (python/fieldes/app_support.py find_definition), library only, no window '''
 import os
 import sys
 

@@ -1,5 +1,5 @@
 '''
-A Cartesian grid fitted to the body (H193: the user, 2026-11-13, "For orientation what a good and thorough meshing suite is use: Salome ... The task is to do it CORRECTLY"): the method of Salome's
+A Cartesian grid fitted to the body: the method of Salome's
 "Body Fitting" (StdMeshers_Cartesian_3D, read in its source), made on the body's field.
 
   1. the grid     cubes of the element size over the box of the body (one cube more all round), a whole number along each axis
@@ -56,8 +56,6 @@ class Fit(object):
         from fieldes.stdlib import meshing as M
         self.M = M
         self.body = body
-        # (H226: the half of a mirrored mesh is fitted to the body cut at its planes -- `body` here -- whose field is ZERO all over a plane inside the body, so a node of the grid on a plane that stands near the surface looks as if it
-        # were on it: the nodes on the planes read their value, and are settled, from `full`, the body itself, along the plane)
         self.full = full
         self.wall_planes = [(int(a), float(at)) for a, at in planes]
         self.plane_nodes = set()
@@ -73,9 +71,6 @@ class Fit(object):
         self.quanta = None if quanta is None else float(quanta)
         if self.quanta is not None:
             edges = False
-        # (H223, his words 2026-11-16 on the default size: "almost half the edges are chamfered instead of clean": the planes of the grid are put ON the flat faces of the body that stand square to an axis -- see _axes --, so a
-        # crease between two of them is an edge of a cell, not a corner that a cell is cut across.  The cells are bricks then, not cubes: along an axis a gap between two such planes is divided into cells of about the
-        # element size, so a cell is 0.6 to 1.5 of it across.  `align=False` is the grid of equal cubes)
         self.coords = self._axes(lo, hi)
         self.n = [len(c) - 1 for c in self.coords]             # (the cells along each axis, one more all round: the surface may lie on the box)
         self.o = [c[0] for c in self.coords]
@@ -227,9 +222,6 @@ class Fit(object):
         if self.wall_planes:
             # (the half of a mirrored mesh: the layer of cells below a plane of the mirror -- the grid has one cell more all round -- is nothing of the half: its nodes on the plane read the body's own field, which is inside)
             cand = [c for c in cand if not any(all(self.pos[g][a] <= at for g in c[0]) for a, at in self.wall_planes)]
-        # (H223: a cell with nothing of the body in it, whose corners that count as inside all lie ON the surface -- the snap takes a node within a tenth of a cube for on it and inside -- and whose middle is outside.  At a
-        # concave edge between two flat faces that lie on planes of the grid, the cell in the empty corner of the L has three such corners: it was made a triangular prism, half of the cube, and its slanted face was the bevel
-        # across the edge: 82 of the 4,811 skin faces of the real bracket at its default size.  It is left out: the faces of the cells beside it are the boundary there, and they meet in the edge)
         suspects = [m for m, (ids, s, _c) in enumerate(cand) if s < 8 and not any(values[g] < -eps for g in ids)] if os.environ.get('FIELDES_CART_EMPTY') != '0' else []       # (FIELDES_CART_EMPTY=0: they are kept, for the probes)
         empty = set()
         if suspects:
@@ -344,8 +336,7 @@ class Fit(object):
         return out
 
     def _edge_pass(self, cells, rounds=4):
-        """ THE EDGE PASS OF THE TETRAHEDRA, for the cut cells (H223, his order of 2026-11-15: "YOU OBVIOUSLY KONW WHAT YOU DID TO MAKE TET MESHING AS GOOD AS IT IS. OBEY MY ORDER AND IMPLEMENT THAT"; the kernel's
-            snapFeatures): the faces of the skin that lean away from the field (their normal against the field's direction in their middle more than 12 degrees) name the nodes to look at.  The faces round such a node that do
+        """ THE EDGE PASS OF THE TETRAHEDRA, for the cut cells: the faces of the skin that lean away from the field (their normal against the field's direction in their middle more than 12 degrees) name the nodes to look at.  The faces round such a node that do
             NOT lean say which planes meet there (their normals, in clusters of 40 degrees, one plane each: the planes of the two sides of an edge); the node is moved to the point of the line where two of them meet that is
             nearest to it, and put back on the surface along the field's own direction; it stays where it is when that point is not on the surface or is farther than 0.6 of a cube.  (The rim of a flat face, the kernel's
             snapRims -- the node moved along the plane of the flat face onto the wall, the field read a quarter, an eighth, a sixteenth of a cube inside the body -- was tried here and made the leaning faces MORE
@@ -355,9 +346,6 @@ class Fit(object):
         M = self.M
         pos = self.pos
         size = self.size
-        # (the gates of the pass as one number, 0 to 1, 0.5 being what the pass has always asked: his words of 2026-11-16, "TET4 IS REALLY GOOD ... is there a reason why the things that makes its edges so clean cant work here":
-        # a cut cell refuses most of the moves onto the crease -- a neighbour under 0.7 of its volume 273 to 398 times, a scaled Jacobian under 0.3 284 to 316 times at 2 mm -- where a tetrahedron stays valid; towards 1 the
-        # gates are looser (a neighbour may lose two thirds of its volume, the Jacobian may fall to 0.12, a crease up to a cube away is reached, eight rounds), towards 0 stricter)
         fit = min(1.0, max(0.0, float(getattr(self, 'edge_fit', 0.5))))
         up, down = max(0.0, (fit - 0.5) * 2.0), max(0.0, (0.5 - fit) * 2.0)
         vol_gate = 0.7 + (0.25 - 0.7) * up + (0.85 - 0.7) * down
@@ -1358,10 +1346,6 @@ class Fit(object):
 
 
 ################################################################################
-# H226 (the user, 2026-11-16: "I meshed the bracket myself from a file and the mesh is just not symmetrical, despite the part being symmetrical"; "THAT APPLIES FOR ALL MESHING CORRECT?"): a body that is symmetric about a plane through the
-# middle of its box is fitted on ONE side of the plane, with the plane a wall, and the cells and nodes are mirrored: the mesh is then exactly symmetric whatever order the passes above went through the cells in (they
-# decide cell by cell, and a mirror reverses the order: a mesh of the whole has no mirror image).  The nodes on the plane are shared, every other node and cell has its image, and a mirrored cell has its nodes
-# renumbered so that it has the handedness the tables of meshing.py ask for
 
 _REVERSED = {'hex8': (0, 3, 2, 1, 4, 7, 6, 5), 'tet4': (0, 2, 1, 3), 'prism6': (0, 2, 1, 3, 5, 4), 'pyra5': (0, 3, 2, 1, 4)}
 

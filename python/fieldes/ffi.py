@@ -292,8 +292,11 @@ lib.libfive_mesh_from_arrays.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.
                                          ctypes.POINTER(libfive_mesh_import_info_t)]
 lib.libfive_mesh_from_arrays.restype = libfive_tree
 
+lib.libfive_mesh_from_arrays_later.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+                                               ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32]
+lib.libfive_mesh_from_arrays_later.restype = libfive_tree
+
 try:
-    # (H178: the surface of a mesh smoothed in place, Taubin's two steps `pairs` times: see libfive.h)
     lib.libfive_mesh_smooth.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
                                         ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32,
                                         ctypes.c_int32, ctypes.c_float, ctypes.c_float]
@@ -314,6 +317,8 @@ try:
     # THE LEVELS OF A CATMULL-CLARK SUBDIVISION as weights (morph.py _subdiv_level): the handle is an integer, the arrays are filled by libfive_cc_copy
     lib.libfive_cc_levels.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32]
     lib.libfive_cc_levels.restype = ctypes.c_void_p
+    lib.libfive_cc_levels_faded.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32]
+    lib.libfive_cc_levels_faded.restype = ctypes.c_void_p
     lib.libfive_cc_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]
     lib.libfive_cc_sizes.restype = None
     lib.libfive_cc_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
@@ -324,6 +329,9 @@ try:
     lib.libfive_cc_controls.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
     lib.libfive_cc_controls.restype = ctypes.c_void_p
+    # THE PLACES OF THE VERTICES of a level from the control points (morph.py _native_field_numbers)
+    lib.libfive_weighted_points.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.libfive_weighted_points.restype = ctypes.c_bool
 except AttributeError:
     pass    # an older library: the body of points cannot be drawn (it ships with the program)
 
@@ -463,21 +471,21 @@ libfive_tetmesh_p = ctypes.c_void_p
 try:
     lib.libfive_tetmesh_new.argtypes = [libfive_tree, libfive_region_t, ctypes.c_float]
     lib.libfive_tetmesh_new.restype = libfive_tetmesh_p
-    if hasattr(lib, 'libfive_tetmesh_new_plain'):       # (the lattice mesh without the clean-up of its edges and rims: for a mesh that is refined after it, meshing.py _kernel_tets, H223)
+    if hasattr(lib, 'libfive_tetmesh_new_plain'):
         lib.libfive_tetmesh_new_plain.argtypes = [libfive_tree, libfive_region_t, ctypes.c_float]
         lib.libfive_tetmesh_new_plain.restype = libfive_tetmesh_p
-    if hasattr(lib, 'libfive_tetmesh_set_symmetry'):    # (H226: the planes a symmetric part is meshed as the mirror image of a half about: the argument symmetry of the meshing and analysis functions, sim_mesh.py)
+    if hasattr(lib, 'libfive_tetmesh_set_symmetry'):
         lib.libfive_tetmesh_set_symmetry.argtypes = [ctypes.c_int]
         lib.libfive_tetmesh_set_symmetry.restype = None
-    if hasattr(lib, 'libfive_tetmesh_new_symmetric'):   # (H226: a part that is symmetric is meshed as the mirror image of a mended half, so that its mesh is symmetric: meshing.py _kernel_tets)
+    if hasattr(lib, 'libfive_tetmesh_new_symmetric'):
         lib.libfive_tetmesh_new_symmetric.argtypes = [libfive_tree, libfive_region_t, ctypes.c_float, ctypes.c_int]
         lib.libfive_tetmesh_new_symmetric.restype = libfive_tetmesh_p
         lib.libfive_tetmesh_mirrored.argtypes = [libfive_tetmesh_p]
         lib.libfive_tetmesh_mirrored.restype = ctypes.c_int
-    if hasattr(lib, 'libfive_tetmesh_find_mirrors'):    # (H226: the planes a shape is symmetric about, for the grids of cubes: meshing.py _mirror_planes)
+    if hasattr(lib, 'libfive_tetmesh_find_mirrors'):
         lib.libfive_tetmesh_find_mirrors.argtypes = [libfive_tree, libfive_region_t, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double)]
         lib.libfive_tetmesh_find_mirrors.restype = ctypes.c_int
-    if hasattr(lib, 'libfive_tetmesh_set_limits'):      # (H225: the choice between fewer odd elements and more surface conformity, sim_mesh.py surface_fit_scope)
+    if hasattr(lib, 'libfive_tetmesh_set_limits'):
         lib.libfive_tetmesh_set_limits.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double]
         lib.libfive_tetmesh_set_limits.restype = None
     lib.libfive_tetmesh_last_message.argtypes = []
@@ -498,7 +506,7 @@ try:
         lib.libfive_tetmesh_mend.argtypes = [libfive_tree, ctypes.c_int64, ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.POINTER(ctypes.c_int32),
                                              ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
         lib.libfive_tetmesh_mend.restype = libfive_tetmesh_p
-    if hasattr(lib, 'libfive_tetmesh_snap'):        # (the clean-up of the surface, kernel/src/fea/tetmesh.cpp snapSurface: meshing.py _snap, H223)
+    if hasattr(lib, 'libfive_tetmesh_snap'):
         lib.libfive_tetmesh_snap.argtypes = [libfive_tree, ctypes.c_int64, ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_double, ctypes.POINTER(ctypes.c_int64)]
         lib.libfive_tetmesh_snap.restype = libfive_tetmesh_p
     if hasattr(lib, 'libfive_tetmesh_probe'):       # (the lattice vertices near the surface, kernel/src/fea/tetmesh.cpp probeSurface: meshing.py thin_size)
@@ -523,7 +531,7 @@ try:
             _set_mesh.restype = ctypes.c_int
     lib.libfive_tetfea_add_support.argtypes = [libfive_tetfea_p, libfive_tree, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double]
     lib.libfive_tetfea_add_support.restype = None
-    if hasattr(lib, 'libfive_tetfea_add_turn'):         # (H192: a rotation restraint of a support)
+    if hasattr(lib, 'libfive_tetfea_add_turn'):
         lib.libfive_tetfea_add_turn.argtypes = [libfive_tetfea_p, libfive_tree, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double]
         lib.libfive_tetfea_add_turn.restype = None
     lib.libfive_tetfea_add_force.argtypes = [libfive_tetfea_p, libfive_tree, ctypes.c_float, ctypes.c_float,

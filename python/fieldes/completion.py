@@ -137,8 +137,6 @@ def _complete_call_node(call):
             else:
                 added[p.name] = ast.keyword(arg=p.name, value=hole)               # (the name says what goes there)
         else:
-            # (every argument a call was not given is written with its default -- for every function of the library, with no list of names and no flag on a function that asks to be left out: the user,
-            # 2026-11-13, "THE FEATURE ... THAT MAKES EVERY FUNCTION EXPOSE ITS VARIABLES ON CREATION ... SHOULD ALWAYS AUTOMATICALLY HAPPEN ... IT WAS HARD CODED NOT FUNDAMENTAL")
             text = _default_source(p.default)
             if text is None:
                 continue
@@ -329,6 +327,53 @@ def parameter_at(function, index):
             k += 1
         elif p.kind == p.VAR_POSITIONAL:
             return p.name
+    return ''
+
+
+_TEXT_NAMES = {'name', 'label', 'path', 'file', 'filename', 'folder', 'text', 'title'}
+_LIST_NAMES = {'nodes', 'points', 'shapes', 'objects', 'armatures', 'parts', 'props', 'children', 'materials', 'joints', 'models'}
+_VECTOR_NAMES = {'position', 'rotation', 'origin', 'center', 'centre', 'direction', 'normal', 'vector', 'offset', 'axis'}
+
+
+def _kind_of(func, name):
+    ''' 'str', 'list', 'tuple' or '': what the argument `name` of `func` is written as '''
+    sig = _signature(func) if callable(func) else None
+    p = sig.parameters.get(name) if sig is not None else None
+    if p is not None and p.kind == p.VAR_POSITIONAL:
+        return ''
+    if name in getattr(func, '_list_params', {}):
+        return 'list'
+    default = None if p is None or p.default is p.empty else p.default
+    for kind, made in (('str', str), ('list', list), ('tuple', tuple)):
+        if isinstance(default, made):
+            return kind
+    if default is not None:
+        return ''
+    for kind, names in (('str', _TEXT_NAMES), ('list', _LIST_NAMES), ('tuple', _VECTOR_NAMES)):
+        if name in names:
+            return kind
+    return ''
+
+
+def placeholder_kind(arg):
+    ''' {source, line, col} (the 0-based position of a placeholder `...` in the script) -> what is written round what goes there: 'str', 'list', 'tuple' or '' '''
+    r = json.loads(arg)
+    try:
+        tree = ast.parse(r['source'])
+    except SyntaxError:
+        return ''
+    line, col = int(r['line']) + 1, int(r['col'])
+    lines = r['source'].split('\n')
+    if not 0 < line <= len(lines):
+        return ''
+    byte_col = len(lines[line - 1][:col].encode('utf-8'))           # (the syntax tree counts columns in bytes)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in _library():
+            continue
+        named = [(k.arg, k.value) for k in node.keywords if k.arg] + [(parameter_at(node.func.id, i), a) for i, a in enumerate(node.args)]
+        for name, value in named:
+            if isinstance(value, ast.Constant) and value.value is Ellipsis and value.lineno == line and value.col_offset <= byte_col <= value.end_col_offset:
+                return _kind_of(_library()[node.func.id], name)
     return ''
 
 

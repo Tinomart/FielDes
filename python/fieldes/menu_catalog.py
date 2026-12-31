@@ -18,6 +18,7 @@ This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this file,
 You can obtain one at http://mozilla.org/MPL/2.0/.
 '''
+import ast
 import inspect
 import json
 import math
@@ -174,19 +175,10 @@ _LINE_POINTS, _LINE_LIST = _points(('{xm}', '{y}', '{z}'), ('{x}', '{yp}', '{z}'
 _POLYLINE = _LINE_POINTS + '#@@#\npolyline([' + _LINE_LIST + '])'
 _SPLINE = _LINE_POINTS + '#@@#\nspline([' + _LINE_LIST + '])'
 
-# A body made of eight points, the 3D equivalent of a profile (the user, 2026-10-28: "It should have 2 parametric shapes called morph cube and morph body, which are the same: 8 points, just corners
-# for the cube and splines for the morph body"): the eight points are the corners of a box round the click, in the order x changes fastest, then y, then z
-# (a body of points says its influence from the start, influence=var(1): the tree would write it into every point right after the body is made -- a second run of the script that replaces the body once more, H77)
 _MORPH_POINTS, _MORPH_LIST = _points(*[('{xp}' if i & 1 else '{xm}', '{yp}' if i & 2 else '{ym}', '{zp}' if i & 4 else '{zm}') for i in range(8)], influence='1')
-# (H167, the user, 2026-11-09: "The morph body starts without a position when created and it is only written when you click on it in the model tree. The position should just always be there from the get go":
-# the position of a body of points is the middle of its points -- here the click, the middle of the box the eight points are the corners of -- and it is written with the body, as the tree writes it)
-_MORPH_POLYHEDRON = _MORPH_POINTS + '#@@#\nmorph_polyhedron([' + _MORPH_LIST + '], position=({x}, {y}, {z}))'
+_MORPH_POLYHEDRON = _MORPH_POINTS + '#@@#\nmorph_body([' + _MORPH_LIST + '], position=({x}, {y}, {z}), low_poly=True)'
 _MORPH_BODY = _MORPH_POINTS + '#@@#\nmorph_body([' + _MORPH_LIST + '], position=({x}, {y}, {z}))'
 
-# A radial field, or a distance to a point, made from the menu is made of a POINT (the Point class: a model of its own, with its gizmo), written above it -- not of a vector (the user, 2026-10-28:
-# "DO YOU KNOW WHAT THE POINT CLASS IS IN FIELDES?") --, and the point says its INFLUENCE, which is the radius of the field: negative inside it, 0 on it, positive outside, and the ring of the point's gizmo drags it
-# (the user, 2026-10-28: "A RADIUS MEANS EVERYTHING INSIDE THE RADIUS IS NEGATIVE, EVERYTHING OUTSIDE IS POSITIVE"; "IT ALREADY WORKED LIKE THAT IN THE PAST ... HAVING IT CONTROLLABLE TO THE POINT").  The radius it starts with is
-# a half of the span a hundred pixels show: seen at once
 _RADIAL_POINTS, _RADIAL_LIST = _points(('{x}', '{y}', '{z}'), influence='{h}')
 _RADIAL_FIELD = _RADIAL_POINTS + "#@@#\nradial_field(" + _RADIAL_LIST + ", 'z')"
 _DISTANCE_POINTS, _DISTANCE_LIST = _points(('{x}', '{y}', '{z}'), influence='{h}')
@@ -202,10 +194,10 @@ FROM_SELECTION = {
                   'outline (a flat face exactly; a surface that is not flat is projected onto a plane).  With none: four new points to drag.  '
                   'Press its edge and drag to pull a point out of it; double-click a point to make it a corner or a spline point'),
                [({'point', 'points'}, 3, None, 'profile([{names}])'), ({'curve'}, 1, None, 'profile({name})'), ({'surface'}, 1, None, 'profile({name})')]),
-    'morph_polyhedron': (tr('A body made of points with flat faces and a sharp corner at each point (a polyhedron).  With four or more points selected (not all in one plane): made from them, with the '
-                      'faces of their convex hull.  With none: eight new points to drag, the corners of a cube.  Double-click a point to make it a corner or a spline point; '
-                      'press a surface and drag to pull the points near it'),
-                   [({'point', 'points'}, 4, None, 'morph_polyhedron([{names}])')]),
+    'morph_polyhedron': (tr('The morph body in its low poly style (low_poly=True): a body made of points with flat faces and a sharp corner at each point (a polyhedron), every point an edge point that stays one.  '
+                      'With four or more points selected (not all in one plane): made from them, with the faces of their convex hull.  With none: eight new points to drag, the corners of a cube.  '
+                      'Press a surface and drag to pull the points near it'),
+                   [({'point', 'points'}, 4, None, 'morph_body([{names}], low_poly=True)')]),
     'morph_body': (tr('A smooth body made of points: its surface goes through every point and is smooth there, every point a spline point (it is not a polyhedron).  With four or more points selected '
                       '(not all in one plane): made from them -- the faces made of the points say which points are joined, the surface between stays smooth.  With none: eight new points to '
                       'drag, the corners of a cube.  Double-click a point to make it a corner or a spline point; press a surface and drag to pull the points near it'),
@@ -216,8 +208,6 @@ FROM_SELECTION = {
     'spline': (tr('A smooth curve through points.  With points selected: made from them, in the order you selected them.  With none: three new points to '
                   'drag.  Press the curve and drag to pull a point out of it; double-click a point to make it a corner or a spline point'),
                [({'point', 'points'}, 2, None, 'spline([{names}])')]),
-    # (a field of a point is made ON the point that is selected -- its influence is the radius -- and of a new point when none is: the user, 2026-10-28, "you dont create the radial field on a selected point,
-    # but ALWAYS insert your own new point.  That is obviously not what I want")
     'radial_field': (tr('A field: how far every place is from the axis through a point -- its radius is the influence of the point.  With a point selected: made on that point.  With none: '
                         'a new point to drag'),
                      [({'point'}, 1, 1, "radial_field({name}, 'z')")]),
@@ -228,8 +218,6 @@ FROM_SELECTION = {
 
 # (function, group, template)
 PRIMITIVES = [
-    # (every shape is its SIZE and ONE global position -- the middle of a box, a sphere, a torus; the middle of the base of a cylinder, a cone, a pyramid -- the user, 2026-11-03: "EVERYTHING HAS ONE
-    # GLOBLA POSITION. GLOBAL. AND ONE. NO EXCEPTION.")
     ('sphere', '3D', 'sphere({h}, position=({x}, {y}, {z}))'),
     ('box', '3D', 'box({s}, position=({x}, {y}, {z}))'),
     ('rounded_box', '3D', 'rounded_box({s}, {r}, position=({x}, {y}, {z}))'),
@@ -240,11 +228,7 @@ PRIMITIVES = [
     ('prism', '3D', 'prism(({mh}, {mh}), ({h}, {mh}), (0, {h}), {mh}, {h}, position=({x}, {y}, {z}))'),
     ('capsule', '3D', 'capsule({q}, {s}, position=({x}, {y}, {zm}))'),
     ('tube', '3D', 'tube({h}, {q}, {s}, position=({x}, {y}, {zm}))'),
-    # (a threaded cylinder: the same radius and height as the cylinder made the same way, the thread in proportion to the radius.  The user, 2026-10-28: "JUST MAKE IT A CYLINDER THAT IS THREADED THAT IS THE
-    # SAME FUCKING SIZE" -- it was the M8 of a screw table, wider than the cylinder beside it)
     ('threaded_rod', '3D', 'threaded_rod({h}, {s}, position=({x}, {y}, {zm}))'),
-    # (the thread of a standard screw, its sizes fixed, no handles -- the user, 2026-10-28: "I would still want the old thread logic with different set normed is sizes back as "threaded rod normed""
-    # -- so its diameter is the screw nearest to what the other shapes are, see _screw_for, and its length is the size of the click, as the cylinder's height is)
     ('threaded_rod_normed', '3D', "threaded_rod_normed('M{screw}', {s}, position=({x}, {y}, {zm}))"),
     ('morph_polyhedron', '3D', _MORPH_POLYHEDRON),
     ('morph_body', '3D', _MORPH_BODY),
@@ -425,11 +409,6 @@ OPERATIONS = [
     ('texture', 'Texturing', 'texture({body})', 'optional'),
     ('smooth', 'Rounding', 'smooth({body}, {t}, {n})', 'optional'),
     ('round_edges', 'Rounding', 'round_edges({body}, {t})', 'optional'),
-    # One edge of a body, selected with it (the curve `edge_at` makes: a line along a straight edge, a closed curve for a circular one): rounded, or chamfered, exactly that edge (the user, 2026-10-28: "I would want it to
-    # instead work that you select an edge of a body and can put that as an argument for it to work and chamfer/fillet that edge exactly")
-    # (the edge ALONE is the call -- it knows the body it was made on, so a body selected with it is not written: `fillet(edge_1, radius=...)`, the radius a placeholder like every number a menu does not make up; the
-    # user, 2026-10-28: "you just take the edge and that's that" -- after "Selecting fillet or chamfer from the context menu just does absolutely nothing".  A body alone is fillet(body, radius): every concave edge.
-    # See _build_operation)
     ('fillet', 'Rounding', 'fillet({body})', 'optional'),
     ('chamfer', 'Rounding', 'chamfer({body})', 'optional'),
     ('move', 'Moving', 'move({body}, ({dx}, {dy}, {dz}))', False),
@@ -475,8 +454,6 @@ OPERATIONS = [
     ('negate_field', 'Field math', 'negate_field({body})', False),
     ('sqrt_field', 'Field math', 'sqrt_field({body})', False),
     ('square_field', 'Field math', 'square_field({body})', False),
-    # (a field mapped linearly from a range of its values to another -- clamped, so that it holds the end values beyond the range: `ramp(z_field(), (0, 50), (2, 0.5))` is 2 at z = 0 and 0.5 from z = 50 up.  The
-    # two ranges are the numbers of the entry, to change in the script; the user, 2026-10-28: "is there a ramp feature to create ramps from fields like in nTop? ... It should be in the field math section")
     ('ramp', 'Field math', 'ramp({body}, (0, 10), (0, 1))', False),
     # (the value of the field at a point, a plain number: the second model is the point -- a field is read where a point of the model tree is)
     ('evaluate', 'Field math', 'evaluate({body}, {other})', True),
@@ -493,9 +470,7 @@ OPERATIONS = [
     ('voronoi_lattice', 'Non-periodic lattices', 'voronoi_lattice({body})', False),
     ('delaunay_lattice', 'Non-periodic lattices', 'delaunay_lattice({body})', False),
     ('surface_lattice', 'Non-periodic lattices', 'surface_lattice({body}, cell_size={cs}, thickness={ct})', False),
-    # Importing: the surface of any model as the exact distance to its meshed surface (a file is imported from the menu of
-    # empty space, Import model...)
-    ('tessellate', 'Importing', 'tessellate({body})', False),
+    ('tessellate', 'Offsets and walls', 'tessellate({body})', False),
     # Measuring: both are in the first menu of a body (QUICK), not under a group
     ('center', 'Measuring', 'center({body})', False),
     ('bounding_box', 'Measuring', 'bounding_box({body})', False),
@@ -509,14 +484,8 @@ OPERATIONS = [
     ('static_analysis', 'Simulations', 'static_analysis({body})', 'optional'),
     ('modal_analysis', 'Simulations', 'modal_analysis({body})', 'optional'),
     ('topology_optimization', 'Simulations', 'topology_optimization({body})', 'optional'),
-    # What an optimization does with the result of an analysis of any domain (the result itself is a class internal to the simulations and no entry of a menu: the user, 2026-11-02, "IT IS NOT SOMETHING THAT THE USER CAN CREATE") (the user, 2026-11-01: one for every von Mises, deformation, velocity or temperature, and conditions
-    # for the topology optimization made from the context menu, without coding): it is given the result of an analysis, as the optimizations are; it is in the Optimization section of the menu
-    # (the optimization conditions are listed after parametric_optimization, in a submenu of their own)
     ('thermal_analysis', 'Simulations', 'thermal_analysis({body})', 'optional'),
     ('fluid_analysis', 'Simulations', 'fluid_analysis({body})', 'optional'),
-    # Meshing: the body as a mesh of elements for the solver of another program (its own category of the Engineering menu, in two sections, Volume and Surface: see SUBMENUS).  Every kind of element and every
-    # way of meshing is a function of its own with only its own arguments (the user, 2026-11-14: "IF THEY NEED DIFFERENT INPUTS, THEN YOU FUCKING MAKE THEM SEPARATE FUNCITONS"; "Make two sections in meshing
-    # called Volume and surface")
     ('mesh_tet4', 'Simulations', 'mesh_tet4({body})', 'optional'),
     ('mesh_tet10', 'Simulations', 'mesh_tet10({body})', 'optional'),
     ('mesh_hex_quanta', 'Simulations', 'mesh_hex_quanta({body})', 'optional'),
@@ -529,8 +498,6 @@ OPERATIONS = [
     # What works over an analysis of any domain, and so is in no category of the Engineering menu: it is given the result of an analysis (a simulation) and
     # finds the best numbers for the var()s the model is made of
     ('parametric_optimization', 'Simulations', 'parametric_optimization({body})', 'optional'),
-    # The optimization conditions, in a submenu of their own (SUBMENUS): each takes the analysis result that is selected and the numbers it needs are placeholders (the user, 2026-11-03: "make an
-    # own optimization condition section that contains the basic keep below, keep above, keep between, minimize maximize and a generic one that takes everything that makes the most sense")
     ('keep_below', 'Simulations', 'keep_below({body})', False),
     ('keep_above', 'Simulations', 'keep_above({body})', False),
     ('keep_between', 'Simulations', 'keep_between({body})', False),
@@ -552,30 +519,27 @@ SUBMENUS = {name: tr('Optimization condition') for name in ('keep_below', 'keep_
 SUBMENUS.update({name: tr('Volume') for name in ('mesh_tet4', 'mesh_tet10', 'mesh_hex_quanta', 'mesh_hex20_quanta', 'mesh_cartesian', 'mesh_hex_extrusion')})
 SUBMENUS.update({name: tr('Surface') for name in ('mesh_surface_tri', 'mesh_surface_quad')})
 
-# What is the first entry of the Engineering menu, on its own, above the categories of the domains: nothing now.  The optimisations -- topology_optimization, parametric_optimization -- and what they are
-# given -- an analysis result, an optimization condition -- are the category Optimization of the menu, with a picture of their own each (the user, 2026-11-02: "this should be ordered into its own
-# optimization section here, obviously and get different icons, just like I told you everything new gets")
 TOP = ()
 
 # The "Python" menu: the most basic features of the language as blocks of plain code, written at the top level of the script, at the insertion point of the model tree (not
 # made into a model: no `name = ...`, no display line).  The code is edited in the code editor; the tree shows the blocks and what is in them.  A body of `pass` is where the
 # code of the block goes.  (name, label, what it is, the code)
 PYTHON = [
-    ('variable', 'variable', tr('A name for a number, a text or any value: it is used by its name further down'), 'value = 10'),
-    ('if', 'if', tr('Runs the code under it only when the condition is true'), 'if value > 5:\n    pass'),
-    ('if_else', 'if / else', tr('One code when the condition is true, another when it is not'), 'if value > 5:\n    pass\nelse:\n    pass'),
-    ('for_range', 'for loop (a count)', tr('Runs the code under it once for each number 0, 1, 2 ... up to the count'), 'for i in range(5):\n    pass'),
-    ('for_each', 'for loop (a list)', tr('Runs the code under it once for each item of a list'), 'for item in [1, 2, 3]:\n    pass'),
-    ('while', 'while loop', tr('Runs the code under it again and again while the condition is true'), 'count = 0\nwhile count < 5:\n    count += 1'),
-    ('function', 'function (def)', tr('Code with a name that takes values and gives one back: it is called by its name'), 'def my_function(x):\n    return x'),
-    ('class', 'class', tr('A kind of object of your own, with functions of its own'), 'class MyClass:\n    def __init__(self):\n        pass'),
-    ('list', 'list', tr('Several values under one name: values[0] is the first'), 'values = [1, 2, 3]'),
-    ('list_comprehension', 'list from a loop', tr('A list made by a loop, in one line'), 'squares = [i * i for i in range(5)]'),
-    ('dictionary', 'dictionary', tr('Values found by a name: settings["size"]'), 'settings = {"size": 10}'),
-    ('try', 'try / except', tr('Runs the code, and another code when it fails'), 'try:\n    pass\nexcept Exception as error:\n    print(error)'),
-    ('with', 'with (a file)', tr('Opens a file for the code under it, and closes it after'), 'with open("file.txt") as f:\n    text = f.read()'),
-    ('import', 'import', tr('Brings in a module of Python: math, random ...'), 'import math'),
-    ('print', 'print', tr('Writes a value to the message pane of the script'), 'print("hello")'),
+    ('variable', 'variable', tr('A name for a number, a text or any value: it is used by its name further down'), '___ = ...'),
+    ('if', 'if', tr('Runs the code under it only when the condition is true'), 'if ...:\n    ...'),
+    ('if_else', 'if else', tr('One code when the condition is true, another when it is not'), 'if ...:\n    ...\nelse:\n    ...'),
+    ('for_range', 'for range', tr('Runs the code under it once for each number 0, 1, 2 ... up to the count'), 'for ___ in range(...):\n    ...'),
+    ('for_each', 'for each', tr('Runs the code under it once for each item of a list'), 'for ___ in ...:\n    ...'),
+    ('while', 'while loop', tr('Runs the code under it again and again while the condition is true'), 'while ...:\n    ...'),
+    ('function', 'function (def)', tr('Code with a name that takes values and gives one back: it is called by its name'), 'def ___(___):\n    return ...'),
+    ('class', 'class', tr('A kind of object of your own, with functions of its own'), 'class ___:\n    def __init__(self):\n        ...'),
+    ('list', 'list', tr('Several values under one name: values[0] is the first'), '___ = [...]'),
+    ('list_comprehension', 'list comprehension', tr('A list made by a loop, in one line'), '___ = [... for ___ in ...]'),
+    ('dictionary', 'dictionary', tr('Values found by a name: settings["size"]'), '___ = {...: ...}'),
+    ('try', 'try except', tr('Runs the code, and another code when it fails'), 'try:\n    ...\nexcept ... as ___:\n    ...'),
+    ('with', 'with open', tr('Opens a file for the code under it, and closes it after'), 'with open(...) as ___:\n    ...'),
+    ('import', 'import', tr('Brings in a module of Python: math, random ...'), 'import ___'),
+    ('print', 'print', tr('Writes a value to the message pane of the script'), 'print(...)'),
 ]
 
 
@@ -589,9 +553,23 @@ def _blocks():
         return []
 
 
-def catalog():
+LOW_POLY_OF = {'morph_polyhedron': 'morph_body'}
+LOW_POLY_LABELS = {'morph_polyhedron': tr('Morph body (low poly)')}
+
+
+def _in_suite(name, suite):
+    ''' Whether the menus show the entry `name` in the modelling suite `suite` ('smooth', 'low poly' or 'both'; anything else is both) '''
+    if suite == 'smooth':
+        return name not in LOW_POLY_OF
+    if suite == 'low poly':
+        return name not in LOW_POLY_OF.values()
+    return True
+
+
+def catalog(suite='both'):
     ''' The lists as JSON for the menus: {"primitives": [{name, group, type}], "operations": [{name, group, other}]}; the custom
-        blocks are in them too (group "Custom blocks", type "block") '''
+        blocks are in them too (group "Custom blocks", type "block").  `suite` is the preference "modelling suite" (smooth, low poly, both): the entries of one style that the other
+        setting leaves out are not in the lists '''
     from fieldes.kinds import describe, describe_domains, DOMAIN_OF_FUNCTION
     from fieldes import user_primitives
     blocks = _blocks()
@@ -602,12 +580,12 @@ def catalog():
         'domains': describe_domains(),
         'primitives': [dict({'name': n, 'group': g, 'type': GROUP_KINDS.get(g, 'solid'), 'with_bodies': n in BODY_CONDITIONS or n in FROM_SELECTION, 'primitive': n in basic,
                              'from_selection': n in FROM_SELECTION},
-                            **({'label': given[n]} if n in given else {'label': LABELS[n]} if n in LABELS else {}), **({'section': SECTIONS[g]} if g in SECTIONS else {}),
+                            **({'label': given[n]} if n in given else {'label': LABELS[n]} if n in LABELS else {'label': LOW_POLY_LABELS[n]} if n in LOW_POLY_LABELS else {}), **({'section': SECTIONS[g]} if g in SECTIONS else {}),
                             **({'domain': PRIMITIVE_DOMAINS[g]} if g in PRIMITIVE_DOMAINS else {}),
                             **({'doc': FROM_SELECTION[n][0]} if n in FROM_SELECTION else {}),
                             # (a 2D shape that is written with an x and a y only lies in the plane z = 0: the place it is made at is where the ray under the cursor meets that plane)
                             **({'flat': True} if g == '2D' and '{z}' not in t else {}))
-                       for n, g, t in PRIMITIVES]
+                       for n, g, t in PRIMITIVES if _in_suite(n, suite)]
                       + user_primitives.catalog_entries()                # (the primitives of the user's own: a model of a script, kept in a file of theirs)
                       + [{'name': b['name'], 'group': 'Custom blocks', 'type': 'block', 'doc': b['doc']}
                          for b in blocks if b['primitive']],
@@ -930,8 +908,6 @@ def _build_operation(name, v, others):
             v = dict(v)
             if fields:
                 v['ct'] = fields[0]
-            # A cell of any geometry (cell_custom) is the geometry as it was modelled, and the library refuses a thickness for it ("give the geometry the thickness you want"): the call the
-            # menu writes for it has none (the user, 2026-10-27, of the tour's step that fills the block with a true custom cell)
             first = next((o for o in others if o.get('type') == 'cell'), None)
             if first is not None and first.get('cls') == 'ShapeCell':
                 return 'lattice({body}, %s, cell_size={cs})'.format(**v) % cells[0]
@@ -971,9 +947,22 @@ def _build_operation(name, v, others):
     return _place_by_kind(name, v, others)
 
 
+_places = 4          # (the decimals of the numbers of the entry that is being written: call() sets it from the size of what is put down, see _decimals)
+
+
+def _decimals(size):
+    ''' Decimals for the numbers of something of `size`: four, and for one smaller than 0.1 enough to say a thousandth of it -- one unit is a metre in some programs, where four fixed
+        decimals are 0.1 mm and the thickness of a millimetre-sized shape would be written as 0 '''
+    try:
+        size = float(size)
+    except (TypeError, ValueError):
+        return 4
+    return min(10, 3 - int(math.floor(math.log10(size)))) if 0.0 < size < 0.1 else 4
+
+
 def _num(v):
-    ''' A number as it is written in a script: at most four decimals, no trailing zeros '''
-    s = ('%.4f' % v).rstrip('0').rstrip('.')
+    ''' A number as it is written in a script: at most four decimals (more for something small, see _decimals), no trailing zeros '''
+    s = ('%.*f' % (_places, v)).rstrip('0').rstrip('.')
     return '0' if s in ('', '-0') else s
 
 
@@ -1037,8 +1026,6 @@ def _stroke_text(name, places, smooth, r):
     tol = max(1e-4, 1e-3 * step)
     r['_symmetric'] = True
     symmetry_var = (r.get('symmetry') or {}).get('var') or 'symmetry_1'
-    # A stroke with its middle on a plane of the symmetry is its own image: every point has its mirror partner among the points.  The symmetry is applied to every individual point (the user,
-    # 2026-11-02), and an image that lands on a point that is there IS that point: a point that is the image of an earlier one is written as that image, so that the two move together
     links = sym.partner_links(positions, elements, tol)
     if links:
         text = ''
@@ -1144,8 +1131,7 @@ def _default_stroke_template(name, values, r):
 
 def _default_morph_template(name, values, r):
     ''' morph_polyhedron / morph_body with a symmetry on.  When the symmetry takes the eight points onto themselves (the cube is made with its middle on a plane of the symmetry) every point that is
-        the image of another is written as that image -- `symmetry_image(point, symmetry, k)` -- and not as a point of its own on top of it, so that moving one moves the other (the user, 2026-11-02:
-        the symmetry is applied to every individual point, and an image that lands on a point that is there is that point); the images of the body as a whole are not made then.  Any other cube
+        the image of another is written as that image -- `symmetry_image(point, symmetry, k)` -- and not as a point of its own on top of it, so that moving one moves the other; the images of the body as a whole are not made then.  Any other cube
         is mirrored as a whole, as it was '''
     from fieldes import symmetry_creation as sym
     template = _MORPH_POLYHEDRON if name == 'morph_polyhedron' else _MORPH_BODY
@@ -1165,7 +1151,7 @@ def _default_morph_template(name, values, r):
             text += sym.image_statement('{var}_p%d' % (i + 1), '{var}_p%d' % (j + 1), elements[e], symmetry_var)
         else:
             text += _gizmoed_point('{var}_p%d' % (j + 1), x, y, z, '1')
-    return text + '#@@#\n' + '%s([%s], position=({x}, {y}, {z}))' % (name, ', '.join('{var}_p%d' % (k + 1) for k in range(8)))
+    return text + '#@@#\n' + 'morph_body([%s], position=({x}, {y}, {z})%s)' % (', '.join('{var}_p%d' % (k + 1) for k in range(8)), ', low_poly=True' if name == 'morph_polyhedron' else '')
 
 
 def _screw_for(size):
@@ -1223,9 +1209,6 @@ def _images_after(r, head, expression):
             break
     else:
         return ''
-    # (only what is made OF the models selected -- the points a body of points was made through -- has its images in them already.  A symmetry has to be selected to be in use: the window sends it as `body`
-    # for every entry that can be made from the selection, and a morph body made while it was selected was written with no images, the box beside it with them -- H204, the user, 2026-11-14: "when symmetry is
-    # active morph body ... DO NOT AUTOMATICALLY GET MIRRORED ON CREATION LIKE OTHER BODIES")
     if r.get('_from_selection') or r.get('points'):
         return ''
     text = sym.post_for(r.get('var') or (r['name'] + '_1'), expression, r, head)
@@ -1262,6 +1245,8 @@ def call(request):
         {kind: 'primitive' | 'operation', name, x, y, z (the place), scale (mm spanned by about a hundred pixels there), body, other (names
         or expressions of the models), var (the name the model will get), indent (how far the statement is indented) } '''
     r = json.loads(request) if isinstance(request, str) else request
+    global _places
+    _places = _decimals(r.get('scale'))
     if r.get('kind') == 'python':
         # (a block of plain Python: its code as it is -- no model is made of it)
         for n, _label, _doc, code in PYTHON:
@@ -1308,7 +1293,61 @@ def _makes_up_nothing(r):
     return False
 
 
+def _with_alpha(text):
+    ''' The call that a menu entry
+        writes, with `alpha=1` at its end when the function it calls takes the placement arguments (position, rotation, scale, alpha: see fieldes.stdlib.placement) and the call does not give an alpha yet.  One
+        place for every primitive and every operation, so that no kind is left out; a text that is not one plain call (the entries that write statements) is left as it is '''
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return text
+    # (a text of several statements -- a curve and its points -- is judged by its LAST call: the display line after it, a bare name, is skipped)
+    call = None
+    for statement in reversed(tree.body):
+        value = statement.value if isinstance(statement, (ast.Assign, ast.Expr)) else None
+        if isinstance(value, ast.Name):
+            continue
+        if isinstance(value, ast.Call):
+            call = value
+        break
+    if call is None or not isinstance(call.func, ast.Name):
+        return text
+    if any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
+        return text
+    try:
+        import fieldes
+        made = getattr(fieldes, call.func.id, None)
+    except Exception:
+        return text
+    if not (getattr(made, '_placeable', False) or getattr(made, '_takes_alpha', False)):
+        return text
+    lines = text.split('\n')
+
+    def offset(lineno, col):
+        ''' The character place in `text` of a (line, byte column) of the parse '''
+        return sum(len(l) + 1 for l in lines[:lineno - 1]) + len(lines[lineno - 1].encode('utf-8')[:col].decode('utf-8', 'ignore'))
+    given = [k for k in call.keywords if k.arg == 'alpha']
+    if given:
+        # (an `alpha=None` that the default of the signature wrote is the solid look, written as the number it is)
+        value = given[0].value
+        if isinstance(value, ast.Constant) and value.value is None:
+            a, b = offset(value.lineno, value.col_offset), offset(value.end_lineno, value.end_col_offset)
+            return text[:a] + '1' + text[b:]
+        return text
+    end = offset(call.end_lineno, call.end_col_offset)
+    if end < 1 or text[end - 1] != ')':
+        return text
+    inner = text[:end - 1].rstrip()
+    glue = '' if inner.endswith('(') else (' ' if inner.endswith(',') else ', ')
+    return inner + glue + 'alpha=1)' + text[end:]
+
+
 def _call(r):
+    text = _call_text(r)
+    return _with_alpha(text) if r.get('kind') in ('primitive', 'operation') else text
+
+
+def _call_text(r):
     kind, name = r['kind'], r['name']
     values = _apply_params(name, _values(r))
     others = _others(r)

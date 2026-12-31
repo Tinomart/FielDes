@@ -67,6 +67,9 @@ Tree meshTreeFromArrays(const float* xyz, size_t vertex_count,
                         const uint32_t* tri, size_t tri_count, double scale,
                         MeshImportInfo& info, bool& ok, std::string& error);
 
+Tree meshTreeFromArraysLater(const float* xyz, size_t vertex_count,
+                             const uint32_t* tri, size_t tri_count, std::string& error);
+
 /*
  *  The UNSIGNED distance to the triangles with selected[i] != 0 (an open patch has no inside): a tree
  *  that is 0 on the patch and grows away from it.

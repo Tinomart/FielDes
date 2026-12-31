@@ -86,7 +86,9 @@ class SurfaceSelection(Shape):
         value = self.patch - self.whole                 # (<= 0 on the patch)
         shown = colored(self.shape, value, range=(0.0, float(BC_CATEGORIES)),
                         label='bc:{}'.format(SELECTION_CATEGORY), colormap='bc')
-        shown._color_cutoff = 0.0              # (where the value is above this, the surface is not drawn)
+        # (where the value is above this, the surface is not drawn: the samples lie within their cover of the true patch, so a vertex of the patch is at most that far from them.  A cut at exactly zero dropped about
+        # half of the patch's own vertices, and the selected face came out in wedges and stripes)
+        shown._color_cutoff = self.cover
         return shown
 
     def __repr__(self):
@@ -139,7 +141,8 @@ def select_surface(shape, seed, angle=15.0, mode='flat', radius=None, resolution
         mode        'flat' (a face, flat or gently curved) or 'smooth' (round faces: a bend tighter than `angle` per 10 mm
                     stops it, and so does a sharp edge)
         radius     mm: stop this far from the seed (default: no limit)
-        resolution  steps per mm along the surface (default: about 150 along the longest side, at least 0.1): a finer one
+        resolution  steps per mm along the surface (default: about 150 along the longest side, at least 0.1, never more than
+                    600 along the longest side): a finer one
                     follows smaller faces and places the edge of the patch more exactly, and costs more (the walk takes a
                     sample for every step of the surface it reaches)
         bounds      ((x0, y0, z0), (x1, y1, z1)) of the shape, if it cannot be found
@@ -156,7 +159,9 @@ def select_surface(shape, seed, angle=15.0, mode='flat', radius=None, resolution
         raise ValueError('select_surface: angle is between 0 and 90 degrees')
     lo, hi = _shape_bounds(shape, bounds)
     size = max(hi[i] - lo[i] for i in range(3)) or 1.0
-    res = float(resolution) if resolution else max(0.1, 150.0 / size)
+    # (at least 0.1, so that the small faces of a large part are followed -- but never more than 600 steps along the longest side: a 30 m face at a step a centimetre is nine million samples, the walk was cut
+    # short at four million and the patch was only the middle of the face)
+    res = float(resolution) if resolution else min(max(0.1, 150.0 / size), 600.0 / size)
     spacing = 1.0 / res
     field, surface, count, distance, box, used, stopped, sample_xyz, sample_normals = _patch(
         shape, seed, float(angle), mode, float(radius or 0.0), spacing, tuple(lo), tuple(hi), _vars_key())

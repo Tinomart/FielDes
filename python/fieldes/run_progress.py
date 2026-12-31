@@ -74,6 +74,16 @@ def task(name):
         end_to(depth)
 
 
+def _stop_asked():
+    ''' Whether the run that is going was asked to stop (only inside the application) '''
+    try:
+        import _fieldes_host as host
+    except ImportError:
+        return False
+    wanted = getattr(host, 'stop_wanted', None)
+    return bool(wanted is not None and wanted())
+
+
 def counted(items, name='item'):
     ''' Yields items, counting them as the progress of the current step (or
         of the operation it runs in); what runs for one item counts within
@@ -87,6 +97,8 @@ def counted(items, name='item'):
     begin(name)
     try:
         for i, x in enumerate(items):
+            if _stop_asked():
+                raise KeyboardInterrupt
             end_to(depth + 1)
             if n:
                 span(i / n, (i + 1) / n)

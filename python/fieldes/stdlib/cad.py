@@ -429,13 +429,8 @@ _PITCH_PER_RADIUS = 1.25 / 4.0
 def _rod_of(ratio, hand, cx, cy, z0, z1, anchor, radius):
     ''' A rod of the radius `radius` with an ISO thread along the vertical line through (cx, cy), from the height z0 to z1: its numbers are its radius and the heights of its ends, so the handles
         pull the side of the rod and an end each.  The thread is in proportion to the radius -- its pitch is `ratio` radii and its depth is that of the ISO profile, 1.2269 pitches -- so a rod
-        made thinner has a thinner thread, not the same deep thread on a thin core (the user, 2026-10-28: "rescaling should also scale the thread").  `anchor` is where the thread starts, which an
+        made thinner has a thinner thread, not the same deep thread on a thin core.  `anchor` is where the thread starts, which an
         end that is pulled does not move '''
-    # The pitch is a NUMBER, the one this run gives it (`ratio` radii), and the depth is an expression of the radius's var(): while the side is pulled the depth follows the radius and the turns of the
-    # thread stay where they are.  (A pitch that followed the radius moves the turns by the distance from the anchor over the pitch, ~20 turns for a millimetre of the radius at the far end of a rod: a
-    # flank sweeps through any point of the surface twenty times while the radius changes by a millimetre, and the solver that finds the radius to pull a point to the cursor has twenty roots to jump between
-    # -- it hit its 25000 iterations and froze, on a flank; on a crest, where the field does not change along the thread, it was instant: the user, 2026-10-28, "sometimes changing the thread radius with the drag
-    # handles causes huge freezes and lag ... I think this depends on what direction the normal of the surface of the thread is".)  The run that follows the drag gives the thread its new pitch
     pitch = _plain(radius, 'radius') * ratio
     depth = radius * (ratio * 1.2269)                                # (from the crest of the thread to its root: the ISO profile, in proportion to the radius)
     r = ((X() - cx).square() + (Y() - cy).square()).sqrt()
@@ -486,8 +481,6 @@ def _normed_rod_of(spec, hand, cx, cy, z0, z1, anchor):
     half = spec['diameter'] / 2.0
     _bounded(out, (cx - half, cy - half, z0), (cx + half, cy + half, z1))
     out._feature_size = pitch                                         # (one turn of the thread: see _rod_of)
-    # (the handles are the two ends, the top and the bottom, and nothing else: the size of a bolt is not a thing to pull, and without numbers declared here the surface of its side was
-    # dragged by the base of the rod, sideways, with the thread running away under the hand -- the user, 2026-11-03: "It should just have no handle for its sides, only for the top and bottom")
     _parametric(out, [z0, z1], lambda v: _normed_rod_of(spec, hand, cx, cy, v[0], v[1], anchor))
     return out
 

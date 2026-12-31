@@ -149,6 +149,8 @@ struct Face
     // maps to a sign on distance()).
     bool sameSense = true;
 
+    bool wholeSurface = false;
+
     // Axis-aligned bounding box of the face's boundary (built while
     // sampling its loops -- see resolveFace). Solid::evaluate uses this
     // for a cheap per-query-point lower bound, to skip the real

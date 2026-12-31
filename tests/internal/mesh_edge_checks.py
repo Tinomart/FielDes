@@ -1,6 +1,5 @@
 '''
-Checks of the edges and corners of a volume mesh (the user, 2026-11-03: "I have no idea how you made those weird slops near the edges that has nothing to do with the geometry it came
-from").  The lattice of the mesher does not lie on the edges of a body unless the element size fits it, and the nodes stood on the two faces beside an edge with a slope between them: a
+Checks of the edges and corners of a volume mesh.  The lattice of the mesher does not lie on the edges of a body unless the element size fits it, and the nodes stood on the two faces beside an edge with a slope between them: a
 box meshed at 4 mm lost 1.8 % of its volume and 7 % of its surface was slope.  the kernel mesher puts the nodes on the edges and corners now (snapFeatures in kernel/src/fea/tetmesh.cpp, for an analysis and for mesh_tet4 alike).  Library checks, no
 window.  Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''
@@ -124,8 +123,6 @@ def main():
         check('a box meshed at %.1f mm has its volume (%.3f %% off)' % (h, 100 * error), error < volume_limit, error)
         slope = sloped_area(mesh)
         check('... and its surface has no slope the box does not have (%.1f of %.0f mm2)' % (slope, surface), slope < slope_limit, slope)
-        # (the element size is fitted to the body now -- H202 -- so that the lattice lies on the faces and edges of the box at every size and there is nothing cut across to put back: the mesher
-        # says so when it had to find edges, and when it did not the surface has no slope at all.  The slope check above is the requirement; this is the way the mesher tells)
         check('... the edges were found by the mesher and said so, or the lattice lay on them already and the surface has no slope', snapped(mesh) or slope < 1e-6, mesh.notes)
         check('... no tetrahedron is a sliver (worst %.2f)' % worst_tetrahedron(mesh), worst_tetrahedron(mesh) >= 0.15)
     mesh = mesh_tet4(box_body, 4.0)
@@ -146,22 +143,15 @@ def main():
     check('a plate with a hole meshed at 3 mm has its volume (%.2f %% off; it was 2.1 %% before)' % (100 * error), error < 0.005, error)
     check('... no tetrahedron is a sliver (worst %.2f)' % worst_tetrahedron(meshed), worst_tetrahedron(meshed) >= 0.15)
 
-    # --- H223: the nodes of the rim of the hole are spaced evenly along it (the worst triangles of the skin all touch a crease node and 15 % of the crease nodes had two chain edges differing by more than 1.5)
-    # (the bottom rim had a gap of 4.5 mm at 3 mm where the corner was cut off by two triangles, a node standing 1.3 mm up the wall and another on the face outside the hole: the edge was not sharp there)
     for h in (3.0, 2.0):
         meshed = mesh_tet4(plate, h)
         for z, name in ((2.0, 'top'), (-2.0, 'bottom')):
             gaps = rim_chords(meshed, 5.0, z)
             if len(gaps) >= 6:
-                # (measured 2026-11-15 on the final build: 1.22 and 1.22 at 3 mm, 1.52 and 1.86 at 2 mm -- the chain pass spaces the nodes along the rim as far as the lattice lets it, and 17 to 19 nodes on a circle of 31 mm
-                # cannot all be spaced evenly; the bound is the measured worst with room, and a rim that is worse than 2 against an even spacing would be a regression)
                 check('the %s rim of the hole at %.1f mm: %d nodes, the chords between neighbours differ by %.2f at most (the longest over the shortest)' % (name, h, len(gaps), max(gaps) / min(gaps)), max(gaps) / min(gaps) < (1.6 if h >= 3.0 else 2.0), max(gaps) / min(gaps))
             else:
                 check('the %s rim of the hole at %.1f mm has nodes on it (%d found)' % (name, h, len(gaps)), False, len(gaps))
 
-    # --- H223 (his words 2026-11-15, of the edges of the real bracket: "ONE SIDE WAS NOT GOOD ENOUGH", and a picture of a long straight edge with notches, single nodes of it standing off the line): a box turned to a
-    # position the lattice does not fit, so that its edges run slanted across the lattice at every angle.  The edge pass used to refuse a row of nodes along such an edge all together (a tetrahedron under one of them
-    # turned inside out and took back every node of it): the faces of the skin that lean more than 12 degrees from the faces of the box are counted
     turned = rotate(rotate(box(size, position=(0, 0, 0)), axis=(0, 0, 1), angle=17.0), axis=(1, 0, 0), angle=9.0)
     axes = turned_axes(17.0, 9.0)
     for h in (3.0, 2.0):
@@ -172,10 +162,6 @@ def main():
         check('a box turned by 17 and 9 degrees meshed at %.1f mm: %.2f %% of its surface faces lean more than 12 degrees from its faces (limit 0.5 %%)' % (h, 100 * share), share < 0.005, share)
         check('... its volume (%.2f %% off) and no sliver (worst %.2f)' % (100 * error, worst_tetrahedron(meshed)), error < 0.01 and worst_tetrahedron(meshed) >= 0.15, error)
 
-    # --- H223 (found by the NAFEMS LE1 benchmark, 2026-11-15, validation/fino_010_nafems_le1_elliptic_membrane.py): the plate between two ellipses, a quarter of it, at a twentieth of its size (the element sizes 4.25, 3.0 and 2.75 mm
-    # are its 85, 60 and 55 mm, where the stress at the tip of the hole read 14 to 29 % high): the mesh had no node at the corner where the wall of the hole, the plane y = 0 and a face of the plate meet, and the two edges that end
-    # there stopped half an element short of it.  Every one of the two corners at the tip of the hole has a node within a fifth of an element (measured on the build of 2026-11-15 14:51: 0.00 mm at 3.0, 2.75 and 4.0 mm, 0.68 mm =
-    # 0.16 of an element at 4.25 mm, where the corner was 0.45 of an element from the nearest node before)
     a_in, b_in, a_out, b_out, thick = 100.0, 50.0, 162.5, 137.5, 5.0
 
     def elliptic(a, b):

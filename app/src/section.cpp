@@ -45,7 +45,9 @@ of the License, or (at your option) any later version.
 
 #include "libfive/eval/eval_array.hpp"
 
+#include "fieldes/filememory.hpp"
 #include "fieldes/i18n.hpp"
+#include "fieldes/units.hpp"
 #include "fieldes/carddrag.hpp"
 #include "fieldes/section.hpp"
 #include "fieldes/colormap.hpp"
@@ -73,6 +75,48 @@ QVector4D SectionSettings::clipPlane() const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+struct SliceProbe
+{
+    QVector<FieldSource> sources;
+    std::vector<std::unique_ptr<libfive::ArrayEvaluator>> value, colour;
+};
+
+bool FieldSlice::exact(float u, float v, float& distance, float& colour) const
+{
+    const int ua = uAxis(axis), va = vAxis(axis);
+    if (!probe || probe->sources.isEmpty() || !valid() || u < min[ua] || u > max[ua] || v < min[va] || v > max[va]) return false;
+    SliceProbe& pr = *probe;
+    if (pr.value.empty())
+    {
+        for (const auto& src : pr.sources)
+        {
+            pr.value.emplace_back(new libfive::ArrayEvaluator(src.tree, src.vars));
+            pr.colour.emplace_back(src.color.is_valid() ? new libfive::ArrayEvaluator(src.color, src.vars) : nullptr);
+        }
+    }
+    Eigen::Vector3f p;
+    p[axis] = offset;
+    p[ua] = u;
+    p[va] = v;
+    // (as sampleField takes its pixels: the nearest model, and its colouring where the point is inside it)
+    distance = std::numeric_limits<float>::infinity();
+    colour = std::numeric_limits<float>::quiet_NaN();
+    for (size_t k = 0; k < pr.value.size(); ++k)
+    {
+        pr.value[k]->set(p, 0);
+        const float here = pr.value[k]->values(1)(0);
+        if (!(here < distance)) continue;
+        distance = here;
+        colour = std::numeric_limits<float>::quiet_NaN();
+        if (here < 0 && pr.colour[k])
+        {
+            pr.colour[k]->set(p, 0);
+            colour = pr.colour[k]->values(1)(0);
+        }
+    }
+    return true;
+}
 
 float FieldSlice::sample(float u, float v) const
 {
@@ -210,8 +254,6 @@ void autoColorRange(FieldSource& src, QVector3D lo, QVector3D hi, const QVector3
     src.lo = values[size_t(0.01 * double(values.size() - 1))];
     src.hi = values[size_t(0.99 * double(values.size() - 1))];
     if (!(src.hi > src.lo)) src.hi = src.lo + 1.0f;
-    // The value where the field is about is in the range: a point with a radius -- `distance_to_point(p)` with the influence of p -- is negative only in a ball of that radius, a few of the samples
-    // above, which the percentile cuts off: the range then began above zero, and the disc showed no radius (the user, 2026-10-28: "There is no radius created")
     if (anchor)
     {
         e.set(Eigen::Vector3f(anchor->x(), anchor->y(), anchor->z()), 0);
@@ -228,7 +270,7 @@ void autoColorRange(FieldSource& src, QVector3D lo, QVector3D hi, const QVector3
 FieldSlice sampleField(const QVector<FieldSource>& sources,
                        const SectionSettings& s,
                        QVector3D bmin, QVector3D bmax, int longSide, float fade,
-                       const std::atomic<int>* generation, int myGeneration)
+                       const std::atomic<int>* generation, int myGeneration, float levels)
 {
     FieldSlice out;
     out.axis = s.axis;
@@ -275,6 +317,110 @@ FieldSlice sampleField(const QVector<FieldSource>& sources,
     const bool timing = std::getenv("FIELDES_TIMING") != nullptr;
     const auto t_start = std::chrono::steady_clock::now();
     std::atomic<int> built_ms{0};
+    const int cell = 4;
+    const bool linesOnly = levels > 0 && !out.hasColor && out.w > 2 * cell && out.h > 2 * cell;
+    if (linesOnly)
+    {
+        const int pixels = out.w * out.h;
+        float* field = out.values.data();
+        auto evaluateSome = [&](const std::vector<int>& at) {
+            if (at.empty()) return true;
+            for (const auto& src : sources)
+            {
+                const bool done = inChunks(int(at.size()), [&](Chunks& chunks) {
+                    libfive::ArrayEvaluator e(src.tree, src.vars);
+                    int first = 0, last = 0;
+                    while (chunks.next(first, last))
+                    for (int start = first; start < last; start += int(N))
+                    {
+                        if (generation && generation->load() != myGeneration) return false;
+                        const int count = std::min(int(N), last - start);
+                        for (int k = 0; k < count; ++k)
+                        {
+                            const int r = at[size_t(start + k)];
+                            Eigen::Vector3f p;
+                            p[s.axis] = s.offset;
+                            p[ua] = bmin[ua] + (r % out.w + 0.5f) / out.w * du;
+                            p[va] = bmin[va] + (r / out.w + 0.5f) / out.h * dv;
+                            e.set(p, k);
+                        }
+                        const auto vs = e.values(count);
+                        for (int k = 0; k < count; ++k)
+                        {
+                            const int r = at[size_t(start + k)];
+                            field[r] = std::min(field[r], vs(k));
+                        }
+                    }
+                    return true;
+                });
+                if (!done) return false;
+            }
+            return true;
+        };
+        auto steps = [cell](int n) {
+            std::vector<int> v;
+            for (int i = 0; i < n - 1; i += cell) v.push_back(i);
+            v.push_back(n - 1);
+            return v;
+        };
+        const std::vector<int> xs = steps(out.w), ys = steps(out.h);
+        std::vector<int> some;
+        std::vector<char> known(size_t(pixels), 0), wanted(size_t(pixels), 0);
+        for (const int y : ys)
+            for (const int x : xs)
+            {
+                some.push_back(y * out.w + x);
+                known[size_t(y * out.w + x)] = 1;
+            }
+        bool done = evaluateSome(some);
+        // (twice the half diagonal of a cell: a field that is not an exact distance can change faster than the distance)
+        const float reach = float(cell) * std::hypot(du / out.w, dv / out.h);
+        for (size_t j = 0; done && j + 1 < ys.size(); ++j)
+        for (size_t i = 0; i + 1 < xs.size(); ++i)
+        {
+            const float a = field[ys[j] * out.w + xs[i]], b = field[ys[j] * out.w + xs[i + 1]];
+            const float c = field[ys[j + 1] * out.w + xs[i]], d = field[ys[j + 1] * out.w + xs[i + 1]];
+            const float least = std::min(std::min(a, b), std::min(c, d)), most = std::max(std::max(a, b), std::max(c, d));
+            if (std::isfinite(least) && std::isfinite(most) && std::floor((most + reach) / levels) < std::ceil((least - reach) / levels))
+            {
+                continue;
+            }
+            for (int y = ys[j]; y <= ys[j + 1]; ++y)
+                for (int x = xs[i]; x <= xs[i + 1]; ++x) wanted[size_t(y * out.w + x)] = 1;
+        }
+        some.clear();
+        for (int r = 0; r < pixels; ++r)
+        {
+            if (wanted[size_t(r)] && !known[size_t(r)]) some.push_back(r);
+        }
+        for (size_t j = 0; done && j + 1 < ys.size(); ++j)
+        for (size_t i = 0; i + 1 < xs.size(); ++i)
+        {
+            const int x0 = xs[i], x1 = xs[i + 1], y0 = ys[j], y1 = ys[j + 1];
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x)
+                {
+                    const int r = y * out.w + x;
+                    if (wanted[size_t(r)] || known[size_t(r)]) continue;
+                    const float fx = float(x - x0) / float(x1 - x0), fy = float(y - y0) / float(y1 - y0);
+                    const float below = field[y0 * out.w + x0] * (1 - fx) + field[y0 * out.w + x1] * fx;
+                    const float above = field[y1 * out.w + x0] * (1 - fx) + field[y1 * out.w + x1] * fx;
+                    field[r] = below * (1 - fy) + above * fy;
+                }
+        }
+        done = done && evaluateSome(some);
+        if (!done)
+        {
+            out.w = out.h = 0;       // superseded: abandon
+            out.values.clear();
+            return out;
+        }
+        if (timing)
+        {
+            std::fprintf(stderr, "[slice] lines: %zu of %d pixels evaluated\n", some.size() + xs.size() * ys.size(), pixels);
+        }
+    }
+    if (!linesOnly)
     for (const auto& src : sources)
     {
         const int total = out.w * out.h;
@@ -448,6 +594,8 @@ FieldSlice sampleField(const QVector<FieldSource>& sources,
         }
     }
     colorizeField(out, s.range, s.spacing);
+    out.probe = std::make_shared<SliceProbe>();
+    out.probe->sources = sources;
     return out;
 }
 
@@ -477,10 +625,10 @@ void colorizeField(FieldSlice& slice, float range, float spacing)
     slice.image = QImage();
 }
 
-void buildSliceImage(FieldSlice& slice)
+// The image for the 2D view (the viewport colours in its shader); the lines of the plot are measured in `lines` of its pixels
+static void paintSlice(FieldSlice& slice, float lines)
 {
     if (!slice.valid()) return;
-    // The image for the 2D view (the viewport colours in its shader)
     const int w = slice.w, h = slice.h;
     const float pixel = std::max((slice.max - slice.min).length() / std::max(w, h), 1e-9f);
     QImage img(w, h, QImage::Format_RGBA8888);
@@ -496,7 +644,7 @@ void buildSliceImage(FieldSlice& slice)
                 const float c = slice.color.value(j * w + i, std::numeric_limits<float>::quiet_NaN());
                 if (!(v < 0) || !std::isfinite(c))
                 {
-                    img.setPixel(i, j, std::fabs(v) / pixel < 1.2f ? qRgba(20, 20, 20, 255) : qRgba(0, 0, 0, 0));
+                    img.setPixel(i, j, std::fabs(v) / pixel < 1.2f * lines ? qRgba(20, 20, 20, 255) : qRgba(0, 0, 0, 0));
                     continue;
                 }
                 const float span = slice.colorHi - slice.colorLo;
@@ -507,9 +655,9 @@ void buildSliceImage(FieldSlice& slice)
                 };
                 const float gx = 0.5f * (at(i + 1, j) - at(i - 1, j)), gy = 0.5f * (at(i, j + 1) - at(i, j - 1));
                 const float slope = std::max(std::hypot(gx, gy), 1e-12f);
-                if (std::fabs(c - slice.spacing * std::round(c / slice.spacing)) / slope < 0.8f) col = col.darker(135);
-                if (slice.colorLo < 0 && slice.colorHi > 0 && std::fabs(c) / slope < 1.2f) col = QColor(20, 20, 20);
-                if (std::fabs(v) / pixel < 1.2f) col = QColor(20, 20, 20);
+                if (std::fabs(c - slice.spacing * std::round(c / slice.spacing)) / slope < 0.8f * lines) col = col.darker(135);
+                if (slice.colorLo < 0 && slice.colorHi > 0 && std::fabs(c) / slope < 1.2f * lines) col = QColor(20, 20, 20);
+                if (std::fabs(v) / pixel < 1.2f * lines) col = QColor(20, 20, 20);
                 img.setPixel(i, j, col.rgba());
                 continue;
             }
@@ -520,13 +668,13 @@ void buildSliceImage(FieldSlice& slice)
                 const float c = slice.color.value(j * w + i, std::numeric_limits<float>::quiet_NaN());
                 if (!(v < 0) || !std::isfinite(c))
                 {
-                    img.setPixel(i, j, std::fabs(v) / pixel < 1.2f ? qRgba(20, 20, 20, 255)
-                                                                   : qRgba(0, 0, 0, 0));
+                    img.setPixel(i, j, std::fabs(v) / pixel < 1.2f * lines ? qRgba(20, 20, 20, 255)
+                                                                           : qRgba(0, 0, 0, 0));
                     continue;
                 }
                 const float span = slice.colorHi - slice.colorLo;
                 QColor col = colormapColor(slice.colorMap, span > 0 ? (c - slice.colorLo) / span : 0.5f);
-                if (std::fabs(v) / pixel < 1.2f) col = QColor(20, 20, 20);
+                if (std::fabs(v) / pixel < 1.2f * lines) col = QColor(20, 20, 20);
                 img.setPixel(i, j, col.rgba());
                 continue;
             }
@@ -538,11 +686,11 @@ void buildSliceImage(FieldSlice& slice)
             QColor c = fieldColour(v < 0 ? v / slice.rangeIn : v / slice.rangeOut);
             // Distance to the nearest iso-line / to the surface, in pixels
             const float iso = std::fabs(v - slice.spacing * std::round(v / slice.spacing)) / pixel;
-            if (std::fabs(v) / pixel < 1.2f)
+            if (std::fabs(v) / pixel < 1.2f * lines)
             {
                 c = QColor(20, 20, 20);
             }
-            else if (iso < 0.8f)
+            else if (iso < 0.8f * lines)
             {
                 c = c.darker(135);
             }
@@ -552,6 +700,46 @@ void buildSliceImage(FieldSlice& slice)
         }
     }
     slice.image = img;
+}
+
+void buildSliceImage(FieldSlice& slice)
+{
+    paintSlice(slice, 1);
+}
+
+// The plane read k times as finely between its samples (bilinear over the finite ones), for the picture that is saved
+static FieldSlice refinedSlice(const FieldSlice& s, int k)
+{
+    FieldSlice out = s;
+    if (k <= 1 || !s.valid()) return out;
+    const bool coloured = s.hasColor && s.color.size() == s.w * s.h;
+    out.w = s.w * k;
+    out.h = s.h * k;
+    out.values.resize(out.w * out.h);
+    if (coloured) out.color.resize(out.w * out.h);
+    for (int j = 0; j < out.h; ++j)
+    {
+        const float fv = std::max(0.f, std::min(float(s.h - 1), (j + 0.5f) / k - 0.5f));
+        const int j0 = int(fv), j1 = std::min(s.h - 1, j0 + 1);
+        const float tv = fv - j0;
+        for (int i = 0; i < out.w; ++i)
+        {
+            const float fu = std::max(0.f, std::min(float(s.w - 1), (i + 0.5f) / k - 0.5f));
+            const int i0 = int(fu), i1 = std::min(s.w - 1, i0 + 1);
+            const float tu = fu - i0;
+            const int at[4] = {j0 * s.w + i0, j0 * s.w + i1, j1 * s.w + i0, j1 * s.w + i1};
+            const float share[4] = {(1 - tu) * (1 - tv), tu * (1 - tv), (1 - tu) * tv, tu * tv};
+            auto blend = [&](const QVector<float>& values) {
+                float sum = 0, weight = 0;
+                for (int n = 0; n < 4; ++n)
+                    if (std::isfinite(values[at[n]])) { sum += values[at[n]] * share[n]; weight += share[n]; }
+                return weight > 1e-6f ? sum / weight : std::numeric_limits<float>::quiet_NaN();
+            };
+            out.values[j * out.w + i] = blend(s.values);
+            if (coloured) out.color[j * out.w + i] = blend(s.color);
+        }
+    }
+    return out;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -569,9 +757,22 @@ void FieldView::setSlice(const FieldSlice& s)
     update();
 }
 
+static QStringList axisLines(const FieldSlice& s, QFont f, int room)
+{
+    static const char* names = "XYZ";
+    auto part = [&](int a) {
+        return QString("%1 %2 %3 %4").arg(names[a]).arg(Units::lengthText(s.min[a])).arg(QChar(0x2192)).arg(Units::lengthText(s.max[a]));
+    };
+    const QString u = part(FieldSlice::uAxis(s.axis)), v = part(FieldSlice::vAxis(s.axis));
+    const QString both = u + QString("   ") + QChar(0x00b7) + "   " + v;
+    f.setPointSize(8);
+    return QFontMetrics(f).horizontalAdvance(both) <= room ? QStringList{both} : QStringList{u, v};
+}
+
 QRect FieldView::imageRect() const
 {
-    QRect area = rect().adjusted(2, 2, -2, -18);
+    const int below = m_slice.valid() ? 4 + 14 * int(axisLines(m_slice, font(), width() - 4).size()) : 18;
+    QRect area = rect().adjusted(2, 2, -2, -below);
     if (!m_slice.valid() || area.width() < 10 || area.height() < 10) return area;
     const float aspect = float(m_slice.w) / m_slice.h;
     int w = area.width(), h = int(w / aspect);
@@ -601,15 +802,11 @@ void FieldView::paintEvent(QPaintEvent*)
     // Row 0 of the image is the low end of v: flip so +v points up
     p.drawImage(r, m_slice.image.mirrored(false, true));
 
-    static const char* names = "XYZ";
     const int ua = FieldSlice::uAxis(m_slice.axis), va = FieldSlice::vAxis(m_slice.axis);
     p.setPen(kDim);
-    p.drawText(QRect(r.left(), r.bottom() + 2, r.width(), 14), Qt::AlignCenter,
-               QString("%1 %2 %3 %4").arg(names[ua]).arg(m_slice.min[ua], 0, 'g', 4)
-                   .arg(QChar(0x2192)).arg(m_slice.max[ua], 0, 'g', 4) +
-               QString("   ") + QChar(0x00b7) + "   " +
-               QString("%1 %2 %3 %4").arg(names[va]).arg(m_slice.min[va], 0, 'g', 4)
-                   .arg(QChar(0x2192)).arg(m_slice.max[va], 0, 'g', 4));
+    const QStringList extent = axisLines(m_slice, font(), width() - 4);
+    for (int k = 0; k < extent.size(); ++k)
+        p.drawText(QRect(0, r.bottom() + 2 + 14 * k, width(), 14), Qt::AlignCenter, extent[k]);
 
     if (m_hover && r.contains(m_mouse))
     {
@@ -617,10 +814,10 @@ void FieldView::paintEvent(QPaintEvent*)
                                           (m_slice.max[ua] - m_slice.min[ua]);
         const float v = m_slice.max[va] - (m_mouse.y() - r.top() + 0.5f) / r.height() *
                                           (m_slice.max[va] - m_slice.min[va]);
-        const float d = m_slice.sample(u, v);
-        if (std::isfinite(d))
+        float d = 0, at = 0;
+        if (m_slice.exact(u, v, d, at) && std::isfinite(d))
         {
-            const QString txt = QString("d = %1").arg(d, 0, 'g', 4);
+            const QString txt = QString("d = %1 %2").arg(Units::lengthText(d), Units::lengthLabel());
             const QRect box(r.left() + 4, r.top() + 4, p.fontMetrics().horizontalAdvance(txt) + 10, 16);
             p.fillRect(box, QColor(22, 76, 94, 220));
             p.setPen(kText);
@@ -668,31 +865,29 @@ static void paintFieldLegend(QPainter& p, const QRectF& bar, const QRectF& label
     p.setPen(kDim);
     if (hasColor)
     {
-        p.drawText(labels, Qt::AlignLeft | Qt::AlignVCenter, QString::number(lo, 'g', 4));
-        p.drawText(labels, Qt::AlignRight | Qt::AlignVCenter, QString::number(hi, 'g', 4));
-        p.drawText(labels, Qt::AlignHCenter | Qt::AlignVCenter, label.isEmpty() ? QString() : label);
+        p.drawText(labels, Qt::AlignLeft | Qt::AlignVCenter, QString::number(Units::shownValue(label, lo), 'g', 4));
+        p.drawText(labels, Qt::AlignRight | Qt::AlignVCenter, QString::number(Units::shownValue(label, hi), 'g', 4));
+        p.drawText(labels, Qt::AlignHCenter | Qt::AlignVCenter, label.isEmpty() ? QString() : Units::shownLabel(label));
         return;
     }
     if (valid)
     {
-        p.drawText(labels, Qt::AlignLeft | Qt::AlignVCenter, T("%1%2 inside").arg(QChar(0x2212)).arg(in, 0, 'g', 3));
-        p.drawText(labels, Qt::AlignRight | Qt::AlignVCenter, T("+%1 outside").arg(out, 0, 'g', 3));
+        p.drawText(labels, Qt::AlignLeft | Qt::AlignVCenter, T("%1%2 inside").arg(QChar(0x2212)).arg(in * Units::lengthScale(), 0, 'g', 3));
+        p.drawText(labels, Qt::AlignRight | Qt::AlignVCenter, T("+%1 outside").arg(out * Units::lengthScale(), 0, 'g', 3));
     }
-    p.drawText(labels, Qt::AlignHCenter | Qt::AlignVCenter, "surface");
+    p.drawText(labels, Qt::AlignHCenter | Qt::AlignVCenter, T("surface"));
 }
 
 bool FieldView::saveImage(const QString& path) const
 {
-    if (!m_slice.valid() || m_slice.image.isNull()) return false;
-    // (row 0 of the image is the low end of v: flipped so +v points up, as the card draws it)
-    const QImage plot = m_slice.image.mirrored(false, true);
-    // As the card shows it: the plot on the card's dark ground, no transparency (the first file the test saved was a few outlines on nothing, 260 pixels wide), and large enough to look at: a whole
-    // multiple of the plot's pixels that makes its longer side at least 1000
-    const int longer = std::max(1, std::max(plot.width(), plot.height()));
+    if (!m_slice.valid()) return false;
+    const int longer = std::max(1, std::max(m_slice.w, m_slice.h));
     const int factor = std::max(1, (1000 + longer - 1) / longer);
-    const int pw = plot.width() * factor, ph = plot.height() * factor;
-    // And what the colours mean (H187, the user, 2026-11-14: "the exported image should display a legend obviously, otherwise it means nothing"): the plane it is across and where, the extent of
-    // each axis, the colour bar with its numbers -- the card's own, drawn by the same code -- and what the lines are
+    FieldSlice smooth = refinedSlice(m_slice, factor);
+    paintSlice(smooth, float(factor));
+    // (row 0 of the image is the low end of v: flipped so +v points up, as the card draws it)
+    const QImage plot = smooth.image.mirrored(false, true);
+    const int pw = plot.width(), ph = plot.height();
     static const char* names = "XYZ";
     const int ua = FieldSlice::uAxis(m_slice.axis), va = FieldSlice::vAxis(m_slice.axis);
     const int margin = std::max(24, pw / 40);
@@ -702,12 +897,12 @@ bool FieldView::saveImage(const QString& path) const
     const int line = fm.height() + 8;
     const int barH = std::max(16, pw / 60);
     const bool distance = !m_slice.hasColor;
-    const QString title = T("Section across %1 at %2 mm").arg(names[m_slice.axis]).arg(m_slice.offset, 0, 'g', 5);
-    const QString axes = QString("%1 %2 %3 %4").arg(names[ua]).arg(m_slice.min[ua], 0, 'g', 4).arg(QChar(0x2192)).arg(m_slice.max[ua], 0, 'g', 4) + QString("   ") + QChar(0x00b7) + "   "
-                         + QString("%1 %2 %3 %4").arg(names[va]).arg(m_slice.min[va], 0, 'g', 4).arg(QChar(0x2192)).arg(m_slice.max[va], 0, 'g', 4);
+    const QString title = T("Section across %1 at %2 %3").arg(QString(names[m_slice.axis]), Units::lengthText(m_slice.offset, 5), Units::lengthLabel());
+    const QString axes = QString("%1 %2 %3 %4").arg(names[ua]).arg(Units::lengthText(m_slice.min[ua])).arg(QChar(0x2192)).arg(Units::lengthText(m_slice.max[ua])) + QString("   ") + QChar(0x00b7) + "   "
+                         + QString("%1 %2 %3 %4").arg(names[va]).arg(Units::lengthText(m_slice.min[va])).arg(QChar(0x2192)).arg(Units::lengthText(m_slice.max[va]));
     QString note;
-    if (m_slice.hasColor) note = T("Inside: %1").arg(m_slice.colorLabel.isEmpty() ? T("result") : m_slice.colorLabel);
-    else if (m_slice.spacing > 0) note = T("%1 to %2, lines every %3").arg(m_slice.lo, 0, 'g', 3).arg(m_slice.hi, 0, 'g', 3).arg(m_slice.spacing, 0, 'g', 3);
+    if (m_slice.hasColor) note = T("Inside: %1").arg(m_slice.colorLabel.isEmpty() ? T("value") : Units::shownLabel(m_slice.colorLabel));
+    else if (m_slice.spacing > 0) note = T("%1 to %2, lines every %3").arg(Units::lengthText(m_slice.lo, 3), Units::lengthText(m_slice.hi, 3), Units::lengthText(m_slice.spacing, 3));
     const int width = pw + 2 * margin;
     const int height = margin + line + 8 + ph + 10 + line + 12 + barH + line + (note.isEmpty() ? 0 : line) + margin;
     QImage out(width, height, QImage::Format_RGB32);
@@ -741,9 +936,6 @@ bool FieldView::saveImage(const QString& path) const
     return out.save(path);
 }
 
-// H187 (the user, 2026-11-12: "when you right click that 2D image, I want there to be an option to save it as an image")
-// A press and a release of the right button are the plot's too: a press that nobody took goes on to the card and the viewport behind it, which opens a menu of its own -- the entry stood over that one,
-// "awkwardly placed together in the context menu as a different kind of button" (the user, 2026-11-14)
 void FieldView::mousePressEvent(QMouseEvent* e)
 {
     e->accept();
@@ -761,9 +953,10 @@ void FieldView::contextMenuEvent(QContextMenuEvent* e)
     QMenu menu(this);
     menu.addAction(T("Save as image..."), this, [this] {
         const QString start = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
-        const QString path = QFileDialog::getSaveFileName(this, T("Save the 2D view as an image"), QDir(start.isEmpty() ? QDir::homePath() : start).filePath("section.png"),
+        const QString path = QFileDialog::getSaveFileName(this, T("Save the 2D view as an image"), FileMemory::startNamed("section-image", start.isEmpty() ? QDir::homePath() : start, "section.png"),
                                                           T("PNG image (*.png);;JPEG image (*.jpg)"));
         if (path.isEmpty()) return;
+        FileMemory::remember("section-image", path);
         if (!saveImage(path)) QMessageBox::warning(this, T("Save as image"), T("The image could not be saved."));
     });
     menu.exec(e->globalPos());
@@ -771,15 +964,29 @@ void FieldView::contextMenuEvent(QContextMenuEvent* e)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// H191 (the user, 2026-11-14: "The legend you made editable for H191 is NOT COMMUNICATED TO THE USER AT ALL HOW TO EDIT IT ... And with the legend I mean EVERY LEGEND. The legend in the section cut for
-// example does not have editable bounds"): the numbers at the two ends of the bar are boxes with a pencil -- a click types the end -- and under the bar a line says so, with an Auto switch that is
-// lit while the ends are the values' own and gives them back when they were typed
 static const int kLegendLabelTop = 13, kLegendLabelH = 18, kLegendHintTop = 33, kLegendHintH = 14;
 
 FieldLegend::FieldLegend(QWidget* parent) : QWidget(parent)
 {
     setFixedHeight(kLegendHintTop + kLegendHintH + 2);
     setMouseTracking(true);
+    installEventFilter(this);           // (its own width decides how many lines the hint takes)
+}
+
+QString FieldLegend::hintText() const
+{
+    return m_manual ? T("Ends typed by you") : T("Click a number to type the scale");
+}
+
+void FieldLegend::fitHint()
+{
+    QFont f = font();
+    f.setPointSize(7);
+    const QFontMetrics fm(f);
+    const int room = std::max(40, autoPill().left() - 6);
+    const int need = fm.boundingRect(QRect(0, 0, room, 1000), Qt::TextWordWrap, hintText()).height();
+    const int h = kLegendHintTop + std::max(kLegendHintH, need) + 2;
+    if (h != height() || minimumHeight() != h) setFixedHeight(h);
 }
 
 void FieldLegend::setSlice(const FieldSlice& s)
@@ -793,6 +1000,7 @@ void FieldLegend::setSlice(const FieldSlice& s)
     m_lo = s.colorLo;
     m_hi = s.colorHi;
     if (s.hasColor) m_manual = s.colorManual;           // (the distance scale's own: the card sets it, setManual)
+    fitHint();
     update();
 }
 
@@ -800,13 +1008,14 @@ void FieldLegend::setManual(bool manual)
 {
     if (m_manual == manual) return;
     m_manual = manual;
+    fitHint();
     update();
 }
 
 QString FieldLegend::endText(bool high) const
 {
-    if (m_hasColor) return QString::number(high ? m_hi : m_lo, 'g', 4);
-    return high ? T("+%1 outside").arg(m_out, 0, 'g', 3) : T("%1%2 inside").arg(QChar(0x2212)).arg(m_in, 0, 'g', 3);
+    if (m_hasColor) return QString::number(Units::shownValue(m_label, high ? m_hi : m_lo), 'g', 4);
+    return high ? T("+%1 outside").arg(m_out * Units::lengthScale(), 0, 'g', 3) : T("%1%2 inside").arg(QChar(0x2212)).arg(m_in * Units::lengthScale(), 0, 'g', 3);
 }
 
 // The box of a number: its text, a little room round it and the pencil on the side towards the middle
@@ -868,8 +1077,7 @@ void FieldLegend::paintEvent(QPaintEvent*)
     p.setFont(sf);
     p.setPen(kDim);
     const QRect pill = autoPill();
-    p.drawText(QRect(0, kLegendHintTop, pill.left() - 6, kLegendHintH), Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
-               m_manual ? T("Ends typed by you") : T("Click a number to type the scale"));
+    p.drawText(QRect(0, kLegendHintTop, pill.left() - 6, height() - kLegendHintTop), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, hintText());
     p.setPen(QPen(m_manual ? QColor(147, 161, 161, 150) : accent, 1));
     p.setBrush(m_manual ? QBrush(Qt::NoBrush) : QBrush(QColor(38, 139, 210, 90)));
     p.drawRoundedRect(QRectF(pill).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
@@ -928,7 +1136,7 @@ void FieldLegend::startEdit(bool high)
     const int w = std::max(72, int(r.width()));
     m_edit->setGeometry(high ? width() - w : 0, int(r.top()), w, int(r.height()));
     // (the number alone: the distance scale is one number, ± about the surface)
-    m_edit->setText(QString::number(m_hasColor ? (high ? m_hi : m_lo) : (high ? m_out : m_in), 'g', 6));
+    m_edit->setText(QString::number(m_hasColor ? Units::shownValue(m_label, high ? m_hi : m_lo) : (high ? m_out : m_in) * Units::lengthScale(), 'g', 6));
     m_edit->show();
     m_edit->raise();
     m_edit->setFocus();
@@ -946,11 +1154,12 @@ void FieldLegend::commitEdit()
     bool ok = false;
     const double v = text.toDouble(&ok);
     if (!ok || !std::isfinite(v)) return;
-    emit rangeTyped(m_editHigh, float(v));
+    emit rangeTyped(m_editHigh, float(m_hasColor ? Units::storedValue(m_label, v) : v / Units::lengthScale()));
 }
 
 bool FieldLegend::eventFilter(QObject* o, QEvent* e)
 {
+    if (o == this && e->type() == QEvent::Resize) fitHint();
     if (o == m_edit)
     {
         if (e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape)
@@ -1049,10 +1258,10 @@ SectionPanel::SectionPanel(QWidget* parent)
       m_body(new QWidget),
       m_flip(new QToolButton),
       m_offsetSlider(new QSlider(Qt::Horizontal)),
-      m_offsetSpin(new QDoubleSpinBox),
+      m_offsetSpin(new Units::LengthSpinBox),
       m_clip(new QToolButton), m_field(new QToolButton),
       m_opacity(new QSlider(Qt::Horizontal)),
-      m_autoRange(new QToolButton), m_range(new QDoubleSpinBox),
+      m_autoRange(new QToolButton), m_range(new Units::LengthSpinBox),
       m_legend(new FieldLegend), m_info(new QLabel),
       m_show2d(new QToolButton), m_view(new FieldView)
 {
@@ -1105,9 +1314,14 @@ SectionPanel::SectionPanel(QWidget* parent)
     head->addWidget(m_enable);
     head->addWidget(m_close);
 
-    auto label = [](const QString& t) {
+    QFont lf = font();
+    lf.setPointSize(8);
+    const QFontMetrics lm(lf);
+    const int namesWidth = std::max({48, lm.horizontalAdvance(T("Plane")), lm.horizontalAdvance(T("Position")), lm.horizontalAdvance(T("Show")),
+                                     lm.horizontalAdvance(T("Opacity")), lm.horizontalAdvance(T("Colours"))}) + 4;
+    auto label = [namesWidth](const QString& t) {
         auto l = new QLabel(t);
-        l->setFixedWidth(52);
+        l->setFixedWidth(namesWidth);
         return l;
     };
 
@@ -1142,10 +1356,10 @@ SectionPanel::SectionPanel(QWidget* parent)
     m_offsetSlider->setObjectName("sectionOffset");
     m_offsetSlider->setRange(0, 1000);
     m_offsetSlider->setValue(500);
-    m_offsetSpin->setDecimals(3);
+    static_cast<Units::LengthSpinBox*>(m_offsetSpin)->setLengthDecimals(3);
     m_offsetSpin->setRange(-1e6, 1e6);
     m_offsetSpin->setKeyboardTracking(false);
-    m_offsetSpin->setFixedWidth(74);
+    m_offsetSpin->setFixedWidth(90);
     m_offsetSpin->setButtonSymbols(QDoubleSpinBox::NoButtons);
     m_offsetSpin->setToolTip(T("Plane position"));
     auto offsetRow = new QHBoxLayout;
@@ -1193,7 +1407,7 @@ SectionPanel::SectionPanel(QWidget* parent)
     m_autoRange->setChecked(true);
     m_autoRange->setText(T("Auto"));
     m_autoRange->setToolTip(T("Colour scale from the model"));
-    m_range->setDecimals(4);
+    static_cast<Units::LengthSpinBox*>(m_range)->setLengthDecimals(4);
     m_range->setRange(1e-6, 1e6);
     m_range->setValue(1);
     m_range->setEnabled(false);
@@ -1208,7 +1422,7 @@ SectionPanel::SectionPanel(QWidget* parent)
     m_info->setObjectName("SectionInfo");
     m_info->setWordWrap(true);
     m_info->setMinimumHeight(16);
-    m_info->setAlignment(Qt::AlignLeft | Qt::AlignTop);        // (H182, the user, 2026-11-14: the line is anchored at the top with the other elements, not centred in the room a taller card leaves)
+    m_info->setAlignment(Qt::AlignLeft | Qt::AlignTop);
 
     m_show2d->setCheckable(true);
     m_show2d->setText(T("2D view"));
@@ -1292,8 +1506,6 @@ SectionPanel::SectionPanel(QWidget* parent)
         if (!m_slice.hasColor) m_legend->setManual(!b);
         emitChange();
     });
-    // H191 (the user, 2026-11-14: "EVERY LEGEND ... Legend bound should inherently be editable"): the numbers of the card's own legend are typed over like those of the viewport's.  The distance scale is the
-    // one number the card has in its range box (either end sets it); the colours of a model coloured by a field belong to that model's legend, so the typed ends go to the viewport, which keeps them
     connect(m_legend, &FieldLegend::rangeTyped, this, [this](bool high, float v) {
         if (!m_slice.hasColor)
         {
@@ -1329,16 +1541,12 @@ SectionPanel::SectionPanel(QWidget* parent)
     {
         parent->installEventFilter(this);
     }
+    m_legend->installEventFilter(this);
     place();
 }
 
-// H182 (the user, 2026-11-12: "When you click on it, it is not always visible immediately and the user has to manually extend the card"): the card has the room for the plot at once.  The layout has not
-// seen that the plot is shown until it is asked to (the card was sized from the height it had without it), and a card that the user sized keeps its height unless it is made taller here
 void SectionPanel::showPlotFully(bool shown)
 {
-    // And the card is the size it was when the plot is closed again (H182, the user, 2026-11-14: "the card should return to its original size as well after the 2D view has been closed").  A card that
-    // was never sized fits its contents by itself (place()); one that was sized by hand, or grown for the plot, is put back to the height it had when the plot was opened -- unless it was
-    // sized again while the plot was shown, which is the user's
     if (shown)
     {
         m_heightBeforePlot = height();
@@ -1371,6 +1579,18 @@ bool SectionPanel::eventFilter(QObject* obj, QEvent* e)
     if (obj == parentWidget() && e->type() == QEvent::Resize)
     {
         place();
+    }
+    if (obj == m_legend && e->type() == QEvent::Resize)
+    {
+        QTimer::singleShot(0, this, [this] {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+            if (layout()) layout()->activate();
+            if (height() < minimumSizeHint().height())
+            {
+                resize(width(), minimumSizeHint().height());
+                CardController::settle(this);
+            }
+        });
     }
     return QFrame::eventFilter(obj, e);
 }
@@ -1434,6 +1654,29 @@ void SectionPanel::setReadout(const QString& text)
     }
 }
 
+void SectionPanel::refreshUnits()
+{
+    {
+        QSignalBlocker a(m_offsetSpin), b(m_range);
+        static_cast<Units::LengthSpinBox*>(m_offsetSpin)->refreshUnit();
+        static_cast<Units::LengthSpinBox*>(m_range)->refreshUnit();
+    }
+    updateInfo();
+    m_legend->update();
+    m_view->update();
+}
+
+void FieldPanel::refreshUnits()
+{
+    {
+        QSignalBlocker a(m_radiusSpin);
+        static_cast<Units::LengthSpinBox*>(m_radiusSpin)->refreshUnit();
+    }
+    updateInfo();
+    m_legend->update();
+    m_view->update();
+}
+
 void SectionPanel::updateInfo()
 {
     if (!m_readout.isEmpty())
@@ -1443,13 +1686,12 @@ void SectionPanel::updateInfo()
     else if (m_slice.valid() && m_settings.field && m_slice.hasColor)
     {
         m_info->setText(T("Inside: %1")
-                            .arg(m_slice.colorLabel.isEmpty() ? T("result") : m_slice.colorLabel));
+                            .arg(m_slice.colorLabel.isEmpty() ? T("value") : Units::shownLabel(m_slice.colorLabel)));
     }
     else if (m_slice.valid() && m_settings.field)
     {
         m_info->setText(T("%1 to %2, lines every %3")
-                            .arg(m_slice.lo, 0, 'g', 3).arg(m_slice.hi, 0, 'g', 3)
-                            .arg(m_slice.spacing, 0, 'g', 3));
+                            .arg(Units::lengthText(m_slice.lo, 3), Units::lengthText(m_slice.hi, 3), Units::lengthText(m_slice.spacing, 3)));
     }
     else
     {
@@ -1530,7 +1772,7 @@ void SectionPanel::setSlice(FieldSlice s)
 FieldPanel::FieldPanel(QWidget* parent)
     : QFrame(parent),
       m_header(new QToolButton), m_combo(new QComboBox), m_comboRow(new QWidget), m_body(new QWidget),
-      m_radiusSlider(new QSlider(Qt::Horizontal)), m_radiusSpin(new QDoubleSpinBox),
+      m_radiusSlider(new QSlider(Qt::Horizontal)), m_radiusSpin(new Units::LengthSpinBox),
       m_opacity(new QSlider(Qt::Horizontal)),
       m_legend(new FieldLegend), m_info(new QLabel),
       m_show2d(new QToolButton), m_view(new FieldView)
@@ -1574,9 +1816,14 @@ FieldPanel::FieldPanel(QWidget* parent)
     head->addWidget(m_header);
     head->addStretch();
 
-    auto label = [](const QString& t) {
+    QFont nameFont = font();
+    nameFont.setPointSize(8);
+    const QFontMetrics nm(nameFont);
+    const int namesWidth = std::max({48, nm.horizontalAdvance(T("Field")), nm.horizontalAdvance(T("Plane")),
+                                     nm.horizontalAdvance(T("Radius")), nm.horizontalAdvance(T("Opacity"))}) + 4;
+    auto label = [namesWidth](const QString& t) {
         auto l = new QLabel(t);
-        l->setFixedWidth(52);
+        l->setFixedWidth(namesWidth);
         return l;
     };
 
@@ -1617,10 +1864,10 @@ FieldPanel::FieldPanel(QWidget* parent)
     // Radius
     m_radiusSlider->setObjectName("fieldRadius");
     m_radiusSlider->setRange(0, 1000);
-    m_radiusSpin->setDecimals(3);
-    m_radiusSpin->setRange(1e-3, 1e6);
+    static_cast<Units::LengthSpinBox*>(m_radiusSpin)->setLengthDecimals(3);
+    m_radiusSpin->setRange(1e-6, 1e6);
     m_radiusSpin->setKeyboardTracking(false);
-    m_radiusSpin->setFixedWidth(74);
+    m_radiusSpin->setFixedWidth(90);
     m_radiusSpin->setButtonSymbols(QDoubleSpinBox::NoButtons);
     m_radiusSpin->setToolTip(T("Radius of the disc"));
     auto radiusRow = new QHBoxLayout;
@@ -1638,6 +1885,8 @@ FieldPanel::FieldPanel(QWidget* parent)
     m_info->setWordWrap(true);
     m_info->setMinimumHeight(16);
     m_info->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_info->installEventFilter(this);
+    m_legend->installEventFilter(this);
     m_show2d->setCheckable(true);
     m_show2d->setText(T("2D view"));
     m_show2d->setToolTip(T("Flat 2D plot of the disc"));
@@ -1706,7 +1955,6 @@ FieldPanel::FieldPanel(QWidget* parent)
         if (b) m_view->setSlice(m_slice);
         showPlotFully(b);
     });
-    // H191: the ends of the viewer's colours, typed over in its legend (the viewer keeps them until Auto, or until the script runs again)
     connect(m_legend, &FieldLegend::rangeTyped, this, [this](bool high, float v) {
         float lo = m_slice.colorLo, hi = m_slice.colorHi;
         (high ? hi : lo) = v;
@@ -1719,7 +1967,6 @@ FieldPanel::FieldPanel(QWidget* parent)
     place();
 }
 
-// (see SectionPanel::showPlotFully: H182)
 void FieldPanel::showPlotFully(bool shown)
 {
     if (shown)
@@ -1752,6 +1999,19 @@ void FieldPanel::showPlotFully(bool shown)
 bool FieldPanel::eventFilter(QObject* obj, QEvent* e)
 {
     if (obj == parentWidget() && e->type() == QEvent::Resize) place();
+    if (obj == m_info && e->type() == QEvent::Resize) updateInfo();
+    if (obj == m_legend && e->type() == QEvent::Resize)
+    {
+        QTimer::singleShot(0, this, [this] {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+            if (layout()) layout()->activate();
+            if (height() < minimumSizeHint().height())
+            {
+                resize(width(), minimumSizeHint().height());
+                CardController::settle(this);
+            }
+        });
+    }
     return QFrame::eventFilter(obj, e);
 }
 
@@ -1834,6 +2094,13 @@ void FieldPanel::updateInfo()
 {
     if (!m_readout.isEmpty()) m_info->setText(m_readout);
     else m_info->setText(m_name.isEmpty() ? T("Drag the arrows to move the disc") : T("%1: drag the arrows to move the disc").arg(m_name));
+    const int need = std::max(16, m_info->heightForWidth(m_info->width()));
+    if (need == m_info->minimumHeight() || m_collapsed || !m_info->isVisible()) return;
+    m_info->setMinimumHeight(need);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+    if (layout()) layout()->activate();
+    if (!CardController::sized(this)) place();
+    else if (height() < minimumSizeHint().height()) resize(width(), minimumSizeHint().height());
 }
 
 }   // namespace FielDes

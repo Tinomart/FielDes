@@ -307,8 +307,7 @@ def _parameter_line(path, def_line, name):
 
 
 def _keyword_target(here, name, position, text):
-    ''' Where the keyword `name=` of a call is defined: the parameter of the function the call is of (H216, the user, 2026-11-14: "when I tried stepping into the argument with ctrl click in the editor,
-        it did not work").  `position` is "line:column" of the name in the text (counted from 0, in characters); the call that has a keyword there is found in the syntax tree of the text, its function
+    ''' Where the keyword `name=` of a call is defined: the parameter of the function the call is of.  `position` is "line:column" of the name in the text (counted from 0, in characters); the call that has a keyword there is found in the syntax tree of the text, its function
         is followed like any other name (a name, `module.name`, or a method of the library's classes).  (file, line), or None when the name there is not the keyword of a call that can be followed '''
     try:
         line0, col0 = [int(v) for v in position.split(':')]
@@ -551,9 +550,6 @@ _SEARCH = 1.0e6          # half-size of the box searched for a shape's extent
 _BOUNDS_SECONDS = 1.5    # time budget per scene for estimating extents
 
 
-# The numbers of the script's var()s, read ONCE and extended as the script makes more of them -- not read again for every statement and every name in it (H72, the import of a mesh: two thousand points are six thousand
-# numbers, and a key of a statement that read them all was made for each of two thousand statements, 5.4 s for ONE statement of 642 names).  `__vars` only grows while a script runs and the numbers in it only change in
-# place through `retune` (see the host function: it counts them in `__vars_gen`); a program that does not count them is read again each time, as it was
 _vcache = {'entries': None, 'gen': None, 'count': 0, 'trees': [], 'values': [], 'hasher': None, 'arrays': None, 'arrays_at': -1}
 _vlock = __import__('threading').RLock()          # (the script's thread and the render thread both ask for the numbers: the cache is read and extended by one at a time)
 _host_missing = [False]                           # (the application's module _fieldes_host was asked for and is not there: the library runs outside the application)
@@ -708,8 +704,15 @@ def _estimate_bounds(shapes, deadline):
             if hit:
                 boxes.append(kept)
                 continue
+        failed = cache_for('scene_bounds_failed', 256)
+        known, times = failed.get(key) if key is not None else (False, 0)
+        if known and times >= 2:
+            return None
         box = _search_extent(s, deadline)
         if box is None:
+            import time
+            if key is not None and time.time() < deadline:
+                failed.put(key, (times if known else 0) + 1)
             return None
         if key is not None:
             memory.put(key, box)
@@ -726,9 +729,9 @@ _MAX_HANDLES = 6000
 
 
 def menu_catalog(_arg=''):
-    ''' The primitives and operations the viewport's context menus offer, as JSON (see fieldes.menu_catalog) '''
+    ''' The primitives and operations the viewport's context menus offer, as JSON (see fieldes.menu_catalog).  `_arg` is the preference "modelling suite" ('smooth', 'low poly' or 'both'; empty: both), '''
     from fieldes import menu_catalog as catalog
-    return catalog.catalog()
+    return catalog.catalog(_arg or 'both')
 
 
 def menu_call(request):
@@ -740,11 +743,9 @@ def menu_call(request):
 
 def hides_inputs(name):
     ''' '1' when the menu operation `name` makes something that is drawn as a body -- a solid, a 2D shape, a lattice, the result of an analysis -- and so shows the bodies it is made of itself: they are hidden
-        when the operation is made (the user, 2026-10-29: "bodies that an operation is based on and uses in its own visual representation, like an analysis, a union, difference, etc. hide the bodies it
-        was created from automatically").  An empty string for what makes a number, a field, a surface, a point, a curve or the conditions of an analysis: those are drawn beside what they are made of '''
+        when the operation is made.  An empty string for what makes a number, a field, a surface, a point, a curve or the conditions of an analysis: those are drawn beside what they are made of '''
     from fieldes import menu_catalog as catalog
     from fieldes import outline
-    # (an extrusion and a path extrusion leave the profile they are made of shown: the profile is what the shape is edited on, the user, 2026-11-04: "the profile should not get hidden like it does currently.  It is a vital part of editing the profile even after it is created")
     if name in ('extrude', 'path_extrude'):
         return ''
     kind = outline._function_kinds().get(name)
@@ -782,10 +783,6 @@ def preview_mesh(request):
     if not hasattr(shape, 'get_mesh'):
         return ''
     import math
-    # A 2D shape -- slot, ring, rounded_rectangle, profile -- is the prism of its outline: through the whole height of the box that is meshed (the tall slab of the profile, the ring that touches the box at
-    # every size and so is "not shown"), or, where it has a thickness of its own, a band of side walls with no top and no bottom -- a hollow rim.  The click puts a flat, filled plate there (the user,
-    # 2026-11-04: "THE PREVIEW SHOWS WHAT GETS GENERATED WHEN THE USER CLICKS ON IT"; measured in the window: the slot and the rounded_rectangle a rim of 1496 and 520 triangles none of which faces up or down,
-    # the ring nothing, the profile a slab).  So the preview is meshed as that plate: the shape cut to a thin plate, which has its top and its bottom
     plate_z = None
     if any(n == req.get('name') and group == '2D' for n, group, _ in catalog.PRIMITIVES):
         try:
@@ -903,6 +900,12 @@ def forget_literals(_arg=''):
     return '1'
 
 
+def placeholder_kind(request):
+    ''' What is written round what goes into the placeholder at a position of the script (see fieldes.completion): `request` is JSON {source, line, col} '''
+    from fieldes import completion
+    return completion.placeholder_kind(request)
+
+
 def argument_doc(request):
     ''' What the documentation says of the argument whose name is at a position of the script, as JSON (see fieldes.completion) '''
     from fieldes import completion
@@ -916,7 +919,7 @@ def reformat_call(request):
 
 
 def set_blocks_folder(path):
-    ''' The folder of the custom blocks (FIELDES_BLOCKS, or `blocks` next to FielDes: Settings > Show the blocks folder opens it); an empty path is the default one next to FielDes.
+    ''' The folder of the custom blocks (FIELDES_BLOCKS, or `blocks` next to FielDes: Settings > Blocks folder opens it); an empty path is the default one next to FielDes.
         Returns the folder in use '''
     import os
     from fieldes import blocks
@@ -1113,8 +1116,7 @@ def _arg_removals(call, names, var, start_of, end_of):
 
 
 def _morph_faces_after_removal(tree, var, call, names, start_of, end_of, source):
-    ''' The faces of a body of points when points are taken out of its list (the user, 2026-11-02, after deleting the ninth point of a morph polyhedron: "a face is the numbers of three or four different points
-        (0 to 7): (2, 6, 8)"): the faces are the list `body_faces = [...]` above the call; the faces that name the points that go are taken out, the hole each leaves is closed by one face (the four triangles
+    ''' The faces of a body of points when points are taken out of its list: the faces are the list `body_faces = [...]` above the call; the faces that name the points that go are taken out, the hole each leaves is closed by one face (the four triangles
         round a point that was pressed out of a square are the square again), and the numbers of the points that stay are renumbered -- all in the same edit that takes the points out of the list.  A hole
         that is not a closed loop takes the whole statement with it: the faces are the hull's again.  Returns (edits of the whole source as (start, end, text), the first line the edit touches or None) '''
     func = call.func
@@ -1135,8 +1137,6 @@ def _morph_faces_after_removal(tree, var, call, names, start_of, end_of, source)
         return [], None
     from fieldes.stdlib import morph
     from fieldes import runner
-    # (the places of the points as the last run had them: the holes are closed by faces of points that are near each other, not by a fan from whichever point comes first -- H171.  When the place of a point is not
-    # known -- the script has not run -- `where` is None, and only a hole of three or four is closed; any other leaves the faces to be those of the points: the list is None)
     gs = runner.last_globals if isinstance(runner.last_globals, dict) else {}
     where = []
     for e in items:
@@ -1148,9 +1148,6 @@ def _morph_faces_after_removal(tree, var, call, names, start_of, end_of, source)
         where.append(tuple(float(v) for v in place))
     filled = morph._fill_holes(faces, gone, where)
     lines = source.split('\n')
-    # (THE LINES STAY WHERE THEY ARE: the model tree writes the lines from the faces down to the call back one to one, and cuts the lines of the deleted point's own statements at the numbers they had.  Text
-    # that has more or fewer lines than the list it replaces moves everything under it and the cut takes the wrong lines -- the user, 2026-11-03, after deleting a point: the closing bracket of the list and its end mark
-    # gone, the end of the point's statement left behind.  So the list is written again with the number of lines it had, and what is no longer needed is an empty line)
     count = st.value.end_lineno - st.value.lineno + 1
     if filled is None:
         # (the hole is not a closed loop: the faces are the hull's again, which is what a list that is None says)
@@ -1279,15 +1276,60 @@ def blocks_files(_arg=''):
 
 
 def block_save(request):
-    ''' File > Save as custom block, with the name the user typed: `request` is JSON {"source": the script, "name": the name asked for ("" = the one the script suggests), "suggest": true to only say
+    ''' File > Save as block, with the name the user typed: `request` is JSON {"source": the script, "name": the name asked for ("" = the one the script suggests), "suggest": true to only say
         what the name would be}.  The answer is the one of save_as_block; with "suggest" it is {"name"} and nothing is written '''
     import json
     r = json.loads(request)
     return save_as_block(r.get('source', ''), name=r.get('name') or None, suggest=bool(r.get('suggest')))
 
 
+def import_as(request):
+    ''' "Import as" on the row of an import: the call becomes a call of `func`, keeping only the arguments `func` takes -- import_model() takes `threshold`,
+        `auto_exclude`, `fit_tolerance` ... that reconstruct() and tessellate() do not, and renaming the function alone left a line that could not run.
+        `request` is JSON {"source": the script, "call": [line, column, end line, end column] of the call, "func"}; the answer is {"text"}: the call written anew, its
+        arguments as they stand in the script (a raw path stays raw), laid out as it was (one line, or one argument to a line) '''
+    import inspect
+    import json
+    from fieldes import completion
+    r = json.loads(request)
+    lines = r['source'].split('\n')
+    l0, c0, l1, c1 = [int(v) for v in r['call']]
+    if l0 == l1:
+        segment = lines[l0 - 1][c0:c1]
+    else:
+        segment = '\n'.join([lines[l0 - 1][c0:]] + lines[l0:l1 - 1] + [lines[l1 - 1][:c1]])
+    node = ast.parse(segment, mode='eval').body
+    func = r['func']
+    library = completion._library()
+    old = library.get(_short_name(_call_name(node)))
+    new_names = list(inspect.signature(library[func]).parameters)
+    old_names = list(inspect.signature(old).parameters) if callable(old) else []
+
+    def written(value):
+        return ast.get_source_segment(segment, value)
+
+    parts = [written(a) for a in node.args[:1]]
+    named = [(old_names[i], a) for i, a in enumerate(node.args[1:], 1) if i < len(old_names)]
+    named += [(k.arg, k.value) for k in node.keywords]
+    for name, value in named:
+        if name is None:
+            parts.append('**' + written(value))
+            continue
+        if name in ('path', 'source'):
+            name = new_names[0]
+        if name in new_names:
+            parts.append('%s=%s' % (name, written(value)))
+    if '\n' in segment:
+        first = lines[l0 - 1]
+        indent = ' ' * (len(first) - len(first.lstrip()))
+        text = func + '(\n' + ''.join(indent + '    ' + p + ',\n' for p in parts) + indent + ')'
+    else:
+        text = func + '(' + ', '.join(parts) + ')'
+    return json.dumps({'text': text})
+
+
 def import_editable(request):
-    ''' File > Import model of a triangle mesh (the user, 2026-11-02, H64: "a tri mesh should import as a polyhedron"): the statements that make the mesh a body of points -- a point at each vertex, each a model of its
+    ''' Make editable points, on the row of an imported triangle mesh: the statements that make the mesh a body of points -- a point at each vertex, each a model of its
         own with its gizmo, the faces of the mesh as the list `<name>_faces` above the call, the `morph_polyhedron` of the points, and the line that shows it.  `request` is JSON {"path", "name", "file_units"}; the
         answer is {"text", "points"}, or {"reason"} when the mesh cannot be one (it is not closed, or it has more points than a body of points is edited by): the import is then `import_model`, the exact distance
         to its triangles, as before '''
@@ -1305,7 +1347,6 @@ def import_editable(request):
     names = ', '.join('%s_p%d' % (name, k + 1) for k in range(len(verts)))
     from fieldes import profile_edit
     block = profile_edit._faces_block(name + '_faces', faces, '')
-    # (the import sets the resolution: about 200 pieces across the mesh -- the user, 2026-11-02, H72: the render region of a mesh 570 mm long warned "resolution 10 means 5700 voxels across the render region")
     size = max(max(v[a] for v in verts) - min(v[a] for v in verts) for a in range(3)) or 1.0
     res = '%.3g' % min(20.0, max(0.05, 200.0 / size))
     # (the region too, from the size of the mesh and room for a point that is dragged out of it: without view.set_bounds the program runs the whole script a second time to fit the region -- 15 s of the 33 s
@@ -1316,7 +1357,7 @@ def import_editable(request):
 
 
 def save_as_block(source, name=None, suggest=False):
-    ''' File > Save as custom block: the script as a function in a file of the blocks folder (see fieldes.blocks), so that the whole model is one call in any script and an entry of the right-click
+    ''' File > Save as block: the script as a function in a file of the blocks folder (see fieldes.blocks), so that the whole model is one call in any script and an entry of the right-click
         menus.  The statements that make the model are the body; the imports of the library, the settings of the view and the lines that only show a name are not; the model that is shown (the last
         name on a line of its own) is what the function returns.  A block this made earlier is updated, any other file is left alone.  The name of the block -- its file and its function -- is the one the
         user typed (a word of letters, digits and underscores), or the name of the model with _block after it.  JSON: {"path", "name"} or {"error"} '''
@@ -1369,7 +1410,7 @@ def save_as_block(source, name=None, suggest=False):
         name = suggested
     elif name[0].isdigit():
         name = 'm_' + name
-    marker = '# Saved from a script by File > Save as custom block.'
+    marker = '# Saved from a script by File > Save as block.'
     try:
         folder = blocks.folder()
         os.makedirs(folder, exist_ok=True)
@@ -1412,7 +1453,7 @@ _modules = {'at': 0.0, 'key': None, 'names': []}
 
 def _module_names():
     ''' The names of the modules that can be imported NOW -- the standard library, what is on the path (FielDes's folder of packages, an environment in use: `pip install` puts packages there while the program runs)
-        -- read again when the path has changed or a few seconds have passed (H206, the user, 2026-11-14: after `pip install numpy`, `import nump` was not completed to numpy) '''
+        -- read again when the path has changed or a few seconds have passed '''
     import pkgutil
     import sys
     import time
@@ -1501,8 +1542,7 @@ def _owner_object(owner, imports, namespace):
 
 
 def complete_python(request):
-    ''' The words that complete what is typed, for every kind of Python the editor and the console take (H206, the user, 2026-11-14: "it should obviously do auto completes for everything python realted in real time, not
-        just parts internal to FielDes"): `request` is JSON {"before": the line up to the cursor, "source": the text of the script (its imports say what `np` is), "console": true for the console}; the answer is
+    ''' The words that complete what is typed, for every kind of Python the editor and the console take: `request` is JSON {"before": the line up to the cursor, "source": the text of the script (its imports say what `np` is), "console": true for the console}; the answer is
         a JSON list of words.  After `import` and `from`: the modules that can be imported now, and the submodules of a package; after `from m import`: the names in m; after `owner.`: what the object offers; in the console
         a plain name: what the console has assigned, the library's names and the built-ins '''
     import ast
@@ -1572,7 +1612,7 @@ _console = {'base': None, 'mine': {}, 'live': None}      # (the names of the lib
 
 
 class _Live(object):
-    ''' What a console command prints, kept whole and handed out in pieces WHILE it runs (H205, the user, 2026-11-14: "I want the fieldes console to display things in real time like other consoles"): the window asks
+    ''' What a console command prints, kept whole and handed out in pieces WHILE it runs: the window asks
         for what is new every fraction of a second (terminal_poll), and what it has not asked for comes with the answer.  Only COMPLETE lines go out while the command runs; the end of a line that is not
         finished waits for its newline (or for the answer) '''
     encoding = 'utf-8'
@@ -1645,8 +1685,6 @@ def terminal_exec(request):
 
 
 def _terminal_run(code, out, json, ast, contextlib, traceback, pyenv, runner):
-    # `pip install ...` and `env use ...` are lines of the console that are not Python: the Python environment of FielDes (install packages, switch environments), see pyenv.py.  What pip prints goes to `out` line by
-    # line as it prints it (H205)
     pyenv.activate()
     answer = pyenv.command(code, out.write)
     if answer is not None:
@@ -1738,12 +1776,11 @@ def _near_polyline(point, points, tol):
 
 
 def connected_edges(request):
-    ''' The edges that a right-click on a body offers under "Lines along connected edges" (H97): every straight edge of the body that is joined to the edge nearest the place it was made, through
+    ''' The edges that a right-click on a body offers under "Connected edge lines": every straight edge of the body that is joined to the edge nearest the place it was made, through
         its corners, in every direction (see fieldes.stdlib.features.connected_edges), as JSON {"edges": [[[x, y, z], [x, y, z], [x, y, z]], ...], "existing": how many were left out}: the two ends and
         the place that the statement `edge_at(body, place)` is written with -- the picked edge first.  An edge is written once, and only when the statement finds it: the place is on the edge itself
         (the corners are found to a few percent of the body at an apex, so the middle of the chord is off the edge), the statement is tried here, an edge that cannot be found is left out (it
-        would be a dud from the start), an edge that is found twice with ends that differ is one edge, and an edge that the script has already (`existing`: the places of its edge_at statements of
-        this body -- the user, 2026-11-03: "The user cannot create the same edge linked to a body twice ... it does not create overlapping edge curves") is not made again.  `request` is JSON
+        would be a dud from the start), an edge that is found twice with ends that differ is one edge, and an edge that the script has already is not made again.  `request` is JSON
         {"var": the name of the body in the script that ran last, "point": [x, y, z] where the click was, "reach": the mm that about thirty pixels span there (optional), "existing": [[x, y, z], ...]
         (optional)}.  An empty answer ({}) when the body is not one a variable holds or the search fails '''
     import json
@@ -1817,8 +1854,6 @@ def edge_exists(request):
         reach = float(r['reach']) if r.get('reach') else 0.03 * size
         here = _edge_line_of(values, click, size, reach)
         if here is None:
-            # A CURVED edge (the user, 2026-11-03: "The user cannot create the same edge linked to a body twice ... it does not create overlapping edge curves"; a curve along the cut of a sphere through a cylinder, pressed at
-            # three places, was written three times): it is the edge of a statement when the place of the edge under the click lies on the curve that statement traces.  A statement that is a straight line is not looked at
             from fieldes.stdlib import features
             found = features.find_feature(values, click, reach, size, 'edge')
             if found is None or found.get('point') is None:
@@ -1948,7 +1983,6 @@ def origin_placement(request):
             s = (1.0, 1.0, 1.0) if s is None else (tuple(float(value_of(s)) for _ in range(3)) if not isinstance(s, (tuple, list)) else _numbers(s, (1.0, 1.0, 1.0)))
             c = tuple(float(v) for v in parts[1])
             if frame != 'origin' and written:
-                # (a model made where its parts put it has ONE position, global: where its pivot is -- it is moved by that less the pivot, H93)
                 m = tuple(m[i] - c[i] for i in range(3))
         else:
             m, r, s, c = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), tuple(float(v) for v in _pivot(body))
@@ -2009,6 +2043,18 @@ def _no_handles_by_kind(shape):
         return bool(getattr(shape, '_locks', None) or getattr(shape, '_kind', None) in ('point', 'field', 'const') or getattr(shape, '_editable', False))
     except Exception:
         return True
+
+
+def _mesh_part(shape):
+    ''' Whether the shape (a shape under a gizmo: the one it was made from) is a part that was tessellated from a STEP file, whose faces are those of the solid it was meshed from
+        (see handles._rebuilt_solid) '''
+    try:
+        from fieldes.shape import Shape
+        while getattr(shape, '_gizmo', None) is not None and isinstance(getattr(shape, '_placed_from', None), Shape):
+            shape = shape._placed_from
+        return callable(getattr(shape, '_mesh_solid', None))
+    except Exception:
+        return False
 
 
 def _handle_count(shape):
@@ -2349,9 +2395,16 @@ def _keyword_span(kw):
     return [kw.lineno, _char_col(kw.lineno, kw.col_offset), kw.end_lineno, _char_col(kw.end_lineno, kw.end_col_offset)]
 
 
+def _is_place(callee):
+    ''' Whether `callee` is the library's `place`.  What a script calls is `place` put under the body law (see fieldes.stdlib.body_law), a wrapper of it, so the
+        function under the wrappers is what is compared '''
+    from fieldes.stdlib.placement import place
+    return callable(callee) and inspect.unwrap(callee) is inspect.unwrap(place)
+
+
 def _is_placeable(callee):
-    ''' Whether calls of this function take the placement arguments (see fieldes.stdlib.placement) '''
-    return bool(getattr(callee, '_placeable', False))
+    ''' Whether calls of this function take the placement arguments (see fieldes.stdlib.placement): a function that was given them, and `place` itself, whose own arguments they are '''
+    return _is_place(callee) or bool(getattr(callee, '_placeable', False))
 
 
 def _placement_args(call, first, src):
@@ -2384,7 +2437,17 @@ def _placement_of(value, gs, src):
         return out
     out['placeable'] = True
     out['frame'] = getattr(callee, '_placement_frame', None)           # ('origin': made in its own frame, its position is where that frame is; else: where its pivot is)
-    out['args'], out['has_numbers'] = _placement_args(value, len(value.args), src)
+    # (of `place` itself the first argument is what is placed, and the placement may follow it by position: a model that is `x = place(y, ...)` is placed by that call's own numbers, not by a second place() written under it)
+    out['args'], out['has_numbers'] = _placement_args(value, 1 if _is_place(callee) else len(value.args), src)
+    if not _is_place(callee):
+        try:
+            names = [p.name for p in inspect.signature(callee).parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        except (TypeError, ValueError):
+            names = []
+        for i, a in enumerate(value.args):
+            if i < len(names) and names[i] in PLACEMENT_ARGS and not isinstance(a, ast.Starred) and names[i] not in out['args']:
+                out['args'][names[i]] = {'span': _span(a), 'arg_span': _span(a), 'text': _short(src.segment(a), 80)}
+                out['has_numbers'] = out['has_numbers'] or (names[i] != 'alpha' and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'var' for n in ast.walk(a)))
     if out['args']:
         out['form'] = 'call'
     return out
@@ -2461,7 +2524,8 @@ def _call_slots(value, gs, src):
     for i, a in enumerate(value.args):
         if isinstance(a, ast.Starred):
             continue
-        note(positional[i] if i < len(positional) else None, a)
+        name = positional[i] if i < len(positional) else None
+        note(None if name in PLACEMENT_ARGS and _is_placeable(callee) else name, a)          # (a placement written by position, as place() allows, is a placement row, not an argument row)
     for kw in value.keywords:
         if kw.arg and not (kw.arg in PLACEMENT_ARGS and _is_placeable(callee)):
             note(kw.arg, kw.value)
@@ -2591,7 +2655,10 @@ def _args_of(value, gs, by_name, src):
 
     for i, a in enumerate(value.args):
         if not isinstance(a, ast.Starred):
-            add(positional[i] if i < len(positional) else None, a)
+            name = positional[i] if i < len(positional) else None
+            if name in PLACEMENT_ARGS and _is_placeable(callee) and not _is_place(callee):
+                continue
+            add(name, a)
     for kw in value.keywords:
         if kw.arg and not (kw.arg in PLACEMENT_ARGS and _is_placeable(callee)):       # (the placement arguments are rows of their own: see _placement_of)
             add(kw.arg, kw.value)
@@ -2616,35 +2683,45 @@ def _key_of(it):
         return kind + ':' + it['list_var']
     return kind + ':' + it.get('label', '')
 
-_view_shapes = {}           # the shapes the viewport draws, by the pointer of their tree (oldest first): what the field viewers look up
-_view_exact = {}            # ... and the exact distance made of one, by the same pointer (kept alive for the viewers)
+_view_shapes = {}           # the bodies the viewport draws, by their view key (oldest first): what the field viewers look up
+_view_exact = {}            # ... and the exact distance made of one, by the same key (kept alive for the viewers)
 _VIEW_SHAPES_KEPT = 512
+_view_serial = [0]          # (a body's own number: a freed tree's address can be given to another, its number cannot)
 
 
 def register_view_shape(shape):
-    ''' A shape that the viewport draws and that has an exact distance (an imported part, moved or edited or not) is told here by the
-        application, so that a field viewer -- the section's Field mode, the field disc -- can ask for that distance when it samples:
-        the part's own field is exact in sign only (outside it is the boxy distance to the infinite surfaces of its faces) '''
-    key = int(shape.ptr)
+    ''' A body that the viewport draws is told here by the application, so that a field viewer -- the section's Field mode, the field
+        disc -- can ask for its distance when it samples.  The field of a body is its true signed distance, and the tree it is drawn
+        from is not always that: the min and max of a boolean, a blend, a smoothing, an imported part's faces.  Returns the key to ask by, or '' when the shape has no distance to ask for.  The
+        key holds the body's own number and the script's var() numbers, so what was made for other numbers is never read for these '''
+    from fieldes.shape import Body, become_body
+    become_body(shape)
+    if not (isinstance(shape, Body) or callable(getattr(shape, '_distance_of', None))):
+        return ''
+    number = shape.__dict__.get('_view_number')
+    if number is None:
+        _view_serial[0] += 1
+        number = shape.__dict__['_view_number'] = _view_serial[0]
+    key = '%d:%d:%s' % (int(shape.ptr), number, _var_digest() or '')
     _view_shapes.pop(key, None)
     _view_shapes[key] = shape
     while len(_view_shapes) > _VIEW_SHAPES_KEPT:
         old = next(iter(_view_shapes))
         del _view_shapes[old]
         _view_exact.pop(old, None)
+    return key
 
 
 def exact_view_tree(key):
     ''' The pointer (as text) of the tree of the exact distance of the shape registered under `key`, or '' when there is none (it is
         made the first time it is asked for, about a second for a part, and kept) '''
     try:
-        key = int(key)
+        key = str(key)
         shape = _view_shapes.get(key)
         if shape is None:
             return ''
         exact = _view_exact.get(key)
         if exact is None:
-            # (H190: the viewers show the DISTANCE of a body -- exact_of: what it carries, or the distance to its own surface -- whatever made it)
             from fieldes.stdlib.fields import exact_of
             exact = exact_of(shape)
             if exact is shape and getattr(shape, '_display_field', None) is None:
@@ -2682,11 +2759,19 @@ def edit_in_place(new_text):
 
 
 def wipe_caches(arg=None):
-    ''' H166 (the user, 2026-11-08: "I want restarting a script to clear caches. Because there needs to be a simple way for a clean wipe"): the library forgets everything it kept in MEMORY -- the content caches (imported
+    ''' The library forgets everything it kept in MEMORY -- the content caches (imported
         meshes, tessellations, ...), the field cache, the solved analyses, optimisations and flows.  What the caches keep on disk is deleted by the window (Window::clearCaches).  Returns JSON {what: how many entries} '''
     import json
     import importlib
     cleared = {}
+    try:
+        from fieldes import statement_cache
+        cleared['kept statements'] = len(statement_cache._entries)
+        statement_cache.forget()
+        from fieldes import outline
+        outline.forget_measured()
+    except Exception as e:
+        cleared['kept statements'] = 'error: %s' % e
     try:
         from fieldes.stdlib import content_cache
         cleared['content caches'] = sum(v[0] for v in content_cache.cache_info().values())
@@ -2699,9 +2784,10 @@ def wipe_caches(arg=None):
         field_cache.clear()
     except Exception as e:
         cleared['field cache'] = 'error: %s' % e
-    for module, names in (('fieldes.stdlib.fea', ('_cache', '_early', '_modal_cache', '_topo_cache')),         # (`_early`: whole problems by their content -- H166 test 2026-11-09: the restart took a static analysis from it in 99 ms, so it was not a clean run)
+    for module, names in (('fieldes.stdlib.fea', ('_cache', '_early', '_modal_cache', '_topo_cache')),
                           ('fieldes.stdlib.fluid', ('_cache', '_density_cache')),
-                          ('fieldes.stdlib.thermal', ('_cache', '_topo_cache'))):
+                          ('fieldes.stdlib.thermal', ('_cache', '_topo_cache')),
+                          ('fieldes.stdlib.morph', ('_SUBDIV_CACHE', '_FACES_MADE'))):
         try:
             mod = importlib.import_module(module)
             count = 0
@@ -2713,6 +2799,13 @@ def wipe_caches(arg=None):
             cleared[module.rsplit('.', 1)[-1]] = count
         except Exception as e:
             cleared[module] = 'error: %s' % e
+    with _vlock:
+        _vcache['entries'] = None
+    try:
+        from fieldes.stdlib import result_cache
+        result_cache._seeds_off[0] = True
+    except Exception as e:
+        cleared['seed cache'] = 'error: %s' % e
     return json.dumps(cleared)
 
 

@@ -8,10 +8,14 @@ of the License, or (at your option) any later version.
 */
 #include <QApplication>
 #include <QHash>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
+#include <QProxyStyle>
 #include <QSettings>
 #include <QStyle>
 #include <QStyleFactory>
+#include <QStyleOption>
 #include <QWidget>
 
 #include <vector>
@@ -181,9 +185,66 @@ void Theme::resetColors(bool save)
     refresh();
 }
 
+namespace {
+
+class RoundedTicks : public QProxyStyle
+{
+public:
+    using QProxyStyle::QProxyStyle;
+    void drawPrimitive(PrimitiveElement element, const QStyleOption* option, QPainter* painter, const QWidget* widget) const override
+    {
+        const bool menu = element == PE_IndicatorMenuCheckMark;
+        if (!menu && element != PE_IndicatorCheckBox && element != PE_IndicatorViewItemCheck)
+        {
+            QProxyStyle::drawPrimitive(element, option, painter, widget);
+            return;
+        }
+        const bool part = option->state & State_NoChange;
+        const bool on = menu || (option->state & State_On) || part;          // (a menu asks for its mark only when the entry is ticked)
+        const bool usable = option->state & State_Enabled;
+        const bool hover = usable && (option->state & State_MouseOver);
+        const qreal side = std::min(option->rect.width(), option->rect.height()) - 1.0;
+        QRectF box(0.0, 0.0, side, side);
+        box.moveCenter(QRectF(option->rect).center());
+        QColor fill = on ? Theme::accent : QColor(147, 161, 161, 45);
+        QColor edge = on ? Theme::accent.lighter(125) : hover ? Theme::accent : QColor(147, 161, 161, 150);
+        if (!usable)
+        {
+            fill.setAlpha(fill.alpha() / 3);
+            edge.setAlpha(edge.alpha() / 3);
+        }
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setPen(QPen(edge, 1.0));
+        painter->setBrush(fill);
+        painter->drawRoundedRect(box, side * 0.3, side * 0.3);
+        if (on)
+        {
+            painter->setPen(QPen(QColor(255, 255, 255, usable ? 255 : 120), std::max(1.6, side * 0.13), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->setBrush(Qt::NoBrush);
+            QPainterPath mark;
+            if (part)
+            {
+                mark.moveTo(box.left() + side * 0.27, box.center().y());
+                mark.lineTo(box.right() - side * 0.27, box.center().y());
+            }
+            else
+            {
+                mark.moveTo(box.left() + side * 0.24, box.top() + side * 0.53);
+                mark.lineTo(box.left() + side * 0.43, box.top() + side * 0.71);
+                mark.lineTo(box.left() + side * 0.77, box.top() + side * 0.31);
+            }
+            painter->drawPath(mark);
+        }
+        painter->restore();
+    }
+};
+
+}   // anonymous namespace
+
 void Theme::apply(QApplication& app)
 {
-    app.setStyle(QStyleFactory::create("Fusion"));
+    app.setStyle(new RoundedTicks(QStyleFactory::create("Fusion")));
 
     QPalette p;
     p.setColor(QPalette::Window, chrome);

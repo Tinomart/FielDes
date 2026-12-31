@@ -40,7 +40,6 @@ ColorBar::ColorBar(QWidget* parent)
     setToolTip(T("Click the lowest or the highest number to type that end of the colour scale yourself; Auto gives the ends of the values back"));
 }
 
-// H191: the geometry of the scale, the same for the painting and for the clicks
 QRect ColorBar::barRect() const
 {
     QFont font = this->font();
@@ -112,7 +111,6 @@ void ColorBar::startEdit(bool high)
     {
         m_edit = new QLineEdit(this);
         m_edit->setObjectName("legendRangeEdit");
-        // (a solid background: the number that is there under it is drawn by the bar, and shows through a see-through box behind the one that is typed -- the picture of H191)
         m_edit->setStyleSheet("QLineEdit { color: #eee8d5; background: #0b2230; border: 1px solid rgba(38, 139, 210, 230);"
                               " border-radius: 3px; padding: 0px 3px; font-size: 8pt; selection-background-color: rgba(38, 139, 210, 200); }");
         m_edit->installEventFilter(this);
@@ -220,15 +218,12 @@ void ColorBar::paintEvent(QPaintEvent*)
     {
         const int y = bar.bottom() - (bar.height() * k) / (ticks - 1);
         const float v = m_lo + (m_hi - m_lo) * k / (ticks - 1);
-        // (H191: the ends typed in the legend are in the blue of the card's switches that are on)
         p.setPen(m_manual && (k == 0 || k == ticks - 1) ? QColor(0x7c, 0xc0, 0xff) : QColor(0xee, 0xe8, 0xd5));
         p.drawLine(bar.right(), y, bar.right() + 4, y);
         const QString text = QString::number(v, 'g', 4);
         const QRect labelRect(bar.right() + 8, y - fm.height() / 2, width() - bar.right() - 8, fm.height());
         if (k == 0 || k == ticks - 1)
         {
-            // (H191, the user, 2026-11-14: "NOT COMMUNICATED TO THE USER AT ALL HOW TO EDIT IT. MAKE IT CLEAR WHERE THEY CAN EDIT."): the lowest and the highest number are in a box like a field to type in, with a
-            // pencil after it: a click on them types that end.  The same on every legend
             const int w = fm.horizontalAdvance(text);
             const QRect field(labelRect.left() - 3, labelRect.top() - 1, std::min(w + 22, labelRect.width() + 3), labelRect.height() + 2);
             p.setPen(QPen(QColor(0x7c, 0xc0, 0xff, m_manual ? 230 : 150), 1));
@@ -388,7 +383,7 @@ ResultPanel::ResultPanel(QWidget* parent)
         "QToolButton:checked { background: rgba(38, 139, 210, 170);"
         "  border-color: rgba(38, 139, 210, 230); color: white; }"
         "QToolButton:disabled { color: rgba(147, 161, 161, 120); background: rgba(147, 161, 161, 14);"
-        "  border-color: rgba(147, 161, 161, 30); }"            // (the Elements button of a result that has more elements than are drawn: H186)
+        "  border-color: rgba(147, 161, 161, 30); }"
         "QSlider::groove:horizontal { height: 4px; background: rgba(147, 161, 161, 70);"
         "  border-radius: 2px; }"
         "QSlider::sub-page:horizontal { background: rgba(38, 139, 210, 200); border-radius: 2px; }"
@@ -526,8 +521,6 @@ ResultPanel::ResultPanel(QWidget* parent)
         layout->addWidget(m_residualRow);
     }
     {
-        // What an optimisation made best at every iteration, as a curve from the first iteration to the last: it stays on the card after the run has ended, as the residual of a static analysis does
-        // (the user, 2026-11-15: "Once the optimization is over the optimization curve disappears. That should be shows in the legend, just like the convergence is shown for the static analysis")
         m_objectiveRow = new QWidget;
         m_objectiveGraph = new ObjectiveGraph;
         m_objectiveTitle = new QLabel(T("Optimisation"));
@@ -556,7 +549,7 @@ ResultPanel::ResultPanel(QWidget* parent)
     connect(m_fields, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
         if (!m_updating && i >= 0) emit(channelChanged(i));
     });
-    connect(m_bar, &ColorBar::rangeEdited, this, [this](float lo, float hi) {         // (H191: the ends typed over in the legend)
+    connect(m_bar, &ColorBar::rangeEdited, this, [this](float lo, float hi) {
         if (!m_updating) emit(rangeEdited(lo, hi));
     });
     connect(m_bar, &ColorBar::rangeAuto, this, [this]() {
@@ -674,8 +667,6 @@ void ResultPanel::setState(const State& s)
     m_deformRow->setVisible(s.hasDeform);
     m_deform->setValue(sliderFor(s.scale, s.autoScale));
     updateScaleLabel(s.scale);
-    // (H186, the user, 2026-11-12: "the element button should also still remain there, just not be greyed out [sic], instead of disappearing completely": a result with more elements than can be
-    // drawn keeps the button, greyed out, and its tooltip says why)
     m_elements->setVisible(s.hasElements);
     m_elements->setEnabled(s.hasElements);
     m_elements->setToolTip(T("Show the solver's elements, each with its own value"));

@@ -22,15 +22,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 namespace libfive {
 namespace step {
 
-// The version of the tessellation: raised when a change alters the triangles it makes, so meshes kept
-// from before (the tessellated import's cache) are made again.
-//   1  2026-10-02  free-form faces refined in parallel, after the others (the same triangles, in
-//                  another order)
-//   2  2026-10-02  helical cuts of cylinders with windows that wind round them, holes put where the
-//                  outline is, spheres' caps and tori refined
-//   3  2026-10-02  holes of closed free-form patches put where the outline is, the second ring of a zip
-//                  started where the first is
-constexpr int kTessellationVersion = 3;
+constexpr int kTessellationVersion = 4;
 
 struct TessMesh
 {

@@ -1,4 +1,4 @@
-''' The rounded ends of a path extrusion (the user: "Spline edges at the ends of path extrusions should have rounded ends"): the field of a circle swept along a path of
+''' The rounded ends of a path extrusion: the field of a circle swept along a path of
     spline points ends in a dome, along a path of corners in the flat cutoff.  A circle of radius 2 on three points on the z axis (0, 10, 20): the dome is 2 deep and at a
     distance s past the end plane the section is a circle of radius 2 sqrt(1 - (s / 2)^2) -- 1.732 at s = 1.  Run like the other internal checks (the library on the path, FIELDES_DIR set) '''
 import sys

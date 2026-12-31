@@ -27,6 +27,11 @@ examples/step/*
 !examples/step/README.md
 !examples/step/PivotBearingSupportBracket.STEP
 
+# working notes and hand-check scripts that stay on the maintainer's computer
+CLAUDE.md
+tests/verification/00_START_HERE.py
+tests/verification/walkthroughs/
+
 # editors and OS
 .vs/
 .vscode/

@@ -21,6 +21,16 @@ bracket_0
 view.set_quality(8)
 ```
 
+A mesh file is this one line whatever its size: its points stay in the file. A closed mesh of up to 5000 corners is still edited by its corners. Select it and they show as dots. Drag a dot to move that corner (Ctrl + click picks several, which then move together), or press on the surface of the selected mesh and drag to pull a new point out of it. A dragged corner follows the hand at once, and its numbers are written into the call when you let go. The dots of a mesh are all corners, so a double click on one does nothing; a spline point or a round corner is written into the call by hand (`points={3: (x, y, z, 'spline')}`). Only what you touch is written, into the call:
+
+```python
+bracket = import_model(r"C:\models\bracket.stl", file_units="mm", points={3: (var(12), var(0), var(4.5))}, added=[(var(1), var(2), var(9), (0, 3, 5))])
+```
+
+`points={corner number: (x, y, z)}` moves a corner of the file -- `(x, y, z, 'spline')` makes it a spline point, `(x, y, z, radius)` a round corner, and a `point()` of the script can stand for it. `added=[(x, y, z, (a, b, c))]` is a new corner that splits the face (a, b, c). The numbers are places as the file puts them, in the length unit of the script, so they stay right when the part is placed afterwards.
+
+To have every point as a model of its own (with its gizmo and its influence), choose **Make editable points** in the menu of the imported model's row in the model tree: it writes a point for every vertex, the faces and the body made of them (`editable_polyhedron`) at the end of the script. A mesh that is not closed, or has more points than a body of points is edited by, can be edited in neither way.
+
 `import_model(path, units='mm', file_units=None, rev=None)` is the one importer for every model (see
 [Importing models](step-import.md)); given a mesh it reads **STL** (binary or ASCII), **OBJ**, **PLY**
 (ASCII or binary), **3MF**, **glTF** (`.glb`, `.gltf`), **FBX** (binary or ASCII), **OFF** and **DXF** (`3DFACE` entities
@@ -61,6 +71,8 @@ export_mesh([a, b], "assembly.fbx")                        # several bodies, one
 
 `bounds` is the region meshed (`((x0, y0, z0), (x1, y1, z1))`; a body that knows its extent needs none), `resolution` is samples per mm (larger is
 finer and slower; the scene's resolution when not given). The older `part.save_stl(path, lo, hi, resolution, quality)` still works.
+
+A run writes the file again only when what it holds would change (the geometry, the region, the resolution, the unit) or the file on disk is no longer the one it wrote; otherwise it prints `export_mesh: unchanged, the file is left as it is` and goes on, so a script that exports at its end does not mesh again at every run.
 
 | Format | Extension | Written as | Read |
 |---|---|---|---|

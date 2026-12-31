@@ -100,9 +100,6 @@ void App::eventStatsReport(qint64 gap)
 
 bool App::notify(QObject* receiver, QEvent* event)
 {
-    // With FIELDES_TIMING every event that the window's thread takes 80 ms or more to handle is written to the log, with who handled it (the class and the name of the receiver) and what it was: a stall
-    // is then named by the object whose slot, timer or painting took the time.  (The stacks of the watchdog in main.cpp name no function that the map file does not list -- a static one --, and the
-    // stalls of the stall test of 2026-11-03 had names in them that could not be right.  H90.)  The class and the name are taken before the event is handled: a receiver may be deleted by it
     static const bool timing = qEnvironmentVariableIsSet("FIELDES_TIMING");
     if (!timing || !receiver || QThread::currentThread() != thread()) return QApplication::notify(receiver, event);
     const char* className = receiver->metaObject()->className();

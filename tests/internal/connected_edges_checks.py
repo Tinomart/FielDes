@@ -1,5 +1,4 @@
-'''Library checks of `fieldes.stdlib.features.connected_edges` (H97, the user, 2026-11-03: "A line along connected edges operation ... every edge connected to the edge that would be created is
-also created"): every straight edge of a body that is joined to the picked edge through its corners, in every direction.
+'''Library checks of `fieldes.stdlib.features.connected_edges`: every straight edge of a body that is joined to the picked edge through its corners, in every direction.
 
 Run:  $env:FIELDES_DIR='<repo>\\dist\\FielDes'; $env:PYTHONPATH='<repo>\\python'; python tests\\internal\\connected_edges_checks.py
 '''

@@ -15,7 +15,12 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 
 #include <manifold/polygon.h>
 
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+
 #include "libfive/eval/evaluator.hpp"
+#include "libfive/eval/eval_array.hpp"
 
 #include "libfive/render/brep/mesh.hpp"
 #include "libfive/render/brep/contours.hpp"
@@ -34,6 +39,8 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 // Hybrid meshing
 #include "libfive/render/brep/hybrid/hybrid_worker_pool.hpp"
 #include "libfive/render/brep/hybrid/hybrid_mesher.hpp"
+
+#include "flat_faces.ipp"
 
 namespace libfive {
 
@@ -75,6 +82,10 @@ std::unique_ptr<Mesh> Mesh::render(
 
         // TODO: check for early return here again
         t.reset(settings);
+
+        if (out) {
+            flattenFaces(*out, es, r, settings);
+        }
     }
     else if (settings.alg == ISO_SIMPLEX)
     {
@@ -234,7 +245,14 @@ std::unique_ptr<Mesh> Mesh::renderFlat(
     // The outlines (closed: the first point is the last), their points numbered
     // from the mesh's own vertices
     std::vector<std::vector<Eigen::Vector2d>> loops;
+    const bool report = std::getenv("FIELDES_TIMING") != nullptr;
     for (const auto& c : cs->contours) {
+        if (report && !c.empty()) {
+            std::cerr << "[flat] contour of " << c.size() << " points, "
+                      << (c.front() == c.back() ? "closed" : "OPEN") << ", from ("
+                      << c.front().x() << ", " << c.front().y() << ") to ("
+                      << c.back().x() << ", " << c.back().y() << ")" << std::endl;
+        }
         if (c.size() < 4 || c.front() != c.back()) {
             continue;
         }
@@ -243,6 +261,107 @@ std::unique_ptr<Mesh> Mesh::renderFlat(
             loop.push_back(c[i].cast<double>());
         }
         loops.push_back(std::move(loop));
+    }
+
+    {
+        ArrayEvaluator chk(clipped, vars);
+        const double cell = settings.min_feature;
+        const float hstep = float(0.05 * cell);
+        // the distance of q from the surface (the value of the field over the length of its slope) and the point of the surface nearest to q along the slope
+        const auto onSurface = [&](const Eigen::Vector2d& q, double* dist) {
+            Eigen::Vector2d p = q;
+            for (int it = 0; it < 4; ++it) {
+                const float f0 = chk.value(Eigen::Vector3f(float(p.x()), float(p.y()), 0.0f));
+                const float fx = chk.value(Eigen::Vector3f(float(p.x()) + hstep, float(p.y()), 0.0f));
+                const float fy = chk.value(Eigen::Vector3f(float(p.x()), float(p.y()) + hstep, 0.0f));
+                const Eigen::Vector2d g(double(fx - f0) / hstep, double(fy - f0) / hstep);
+                const double g2 = g.squaredNorm();
+                if (!std::isfinite(f0) || !(g2 > 1e-18)) {
+                    if (it == 0) {
+                        *dist = 1e300;
+                    }
+                    return p;
+                }
+                if (it == 0) {
+                    *dist = std::abs(double(f0)) / std::sqrt(g2);
+                }
+                Eigen::Vector2d d = g * (double(f0) / g2);
+                if (d.norm() > 2.0 * cell) {
+                    d *= 2.0 * cell / d.norm();
+                }
+                p -= d;
+                if (d.norm() < 0.02 * cell) {
+                    break;
+                }
+            }
+            return p;
+        };
+        std::function<void(const Eigen::Vector2d&, const Eigen::Vector2d&, int, std::vector<Eigen::Vector2d>&)> refine =
+            [&](const Eigen::Vector2d& a, const Eigen::Vector2d& b, int depth, std::vector<Eigen::Vector2d>& pts) {
+                const double len = (b - a).norm();
+                if (depth <= 0 || !(len > 1.5 * cell)) {
+                    return;
+                }
+                const Eigen::Vector2d mid = 0.5 * (a + b);
+                double dist = 0;
+                const Eigen::Vector2d p = onSurface(mid, &dist);
+                if (!(dist > 0.2 * cell) || dist > 1e299 || (p - mid).norm() > 0.75 * len) {
+                    return;
+                }
+                refine(a, p, depth - 1, pts);
+                pts.push_back(p);
+                refine(p, b, depth - 1, pts);
+            };
+        size_t inserted = 0;
+        for (auto& loop : loops) {
+            std::vector<Eigen::Vector2d> pts;
+            pts.reserve(loop.size());
+            for (size_t i = 0; i < loop.size(); ++i) {
+                pts.push_back(loop[i]);
+                refine(loop[i], loop[(i + 1) % loop.size()], 6, pts);
+            }
+            inserted += pts.size() - loop.size();
+            loop.swap(pts);
+        }
+        const auto areaOf = [](const std::vector<Eigen::Vector2d>& p) {
+            double s = 0;
+            for (size_t i = 0; i < p.size(); ++i) {
+                const auto& a0 = p[i];
+                const auto& b0 = p[(i + 1) % p.size()];
+                s += a0.x() * b0.y() - b0.x() * a0.y();
+            }
+            return 0.5 * s;
+        };
+        size_t bigger = 0;
+        for (const auto& p : loops) {
+            if (p.size() >= 9 || std::abs(areaOf(p)) >= 3.0 * cell * cell) {
+                ++bigger;
+            }
+        }
+        size_t debris = 0;
+        if (bigger > 0 && bigger < loops.size()) {
+            decltype(loops) kept;
+            for (auto& p : loops) {
+                if (p.size() >= 9 || std::abs(areaOf(p)) >= 3.0 * cell * cell) {
+                    kept.push_back(std::move(p));
+                } else {
+                    ++debris;
+                }
+            }
+            loops.swap(kept);
+        }
+        if (report) {
+            std::cerr << "[flat] outline: " << inserted << " points put on the surface along edges that left it, " << debris << " loops of debris left out" << std::endl;
+            for (size_t k = 0; k < loops.size(); ++k) {
+                std::cerr << "[flat] loop " << k << ": " << loops[k].size() << " points, area " << areaOf(loops[k]);
+                if (loops[k].size() <= 24) {
+                    for (const auto& q : loops[k]) {
+                        std::cerr << " (" << q.x() << "," << q.y() << ")";
+                    }
+                }
+                std::cerr << std::endl;
+            }
+        }
     }
 
     // The outer outline has the most area: if it runs clockwise, every outline
@@ -298,6 +417,35 @@ std::unique_ptr<Mesh> Mesh::renderFlat(
             // (an outline the triangulation cannot take is not drawn)
             out->branes.clear();
         }
+    }
+    if (!out->branes.empty()) {
+        ArrayEvaluator check(clipped, vars);
+        const float step = float(0.5 * settings.min_feature);
+        decltype(out->branes) kept;
+        kept.reserve(out->branes.size());
+        size_t dropped = 0;
+        for (const auto& tri : out->branes) {
+            Eigen::Vector3d mid(0, 0, 0);
+            for (int k = 0; k < 3; ++k) {
+                mid += out->verts[tri[k]].cast<double>();
+            }
+            mid /= 3.0;
+            const Eigen::Vector3d d = mid - o;
+            const Eigen::Vector3f p(float(d.dot(u)), float(d.dot(v)), 0.0f);
+            const float f0 = check.value(p);
+            const float fx = check.value(p + Eigen::Vector3f(step, 0.0f, 0.0f));
+            const float fy = check.value(p + Eigen::Vector3f(0.0f, step, 0.0f));
+            const double slope = std::hypot(double(fx - f0), double(fy - f0)) / double(step);
+            if (std::isfinite(f0) && f0 > 0.0f && double(f0) > 3.0 * settings.min_feature * std::max(slope, 1e-12)) {
+                ++dropped;
+            } else {
+                kept.push_back(tri);
+            }
+        }
+        if (report) {
+            std::cerr << "[flat] cap: " << kept.size() << " triangles kept, " << dropped << " dropped where the field reads outside" << std::endl;
+        }
+        out->branes = std::move(kept);
     }
     return out;
 }

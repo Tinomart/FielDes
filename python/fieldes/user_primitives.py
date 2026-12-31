@@ -321,7 +321,6 @@ def _without_default_placement(expr):
         text = lines[lineno - 1]
         return starts[lineno - 1] + len(text.encode('utf-8')[:col].decode('utf-8', 'ignore'))
 
-    # (one global position, H93: `position=(0, 0, 0)` is the default only of a shape made by its size alone, at the origin; the position of anything else is where its pivot is, and (0, 0, 0) is a place)
     framed = False
     if isinstance(call.func, ast.Name):
         try:

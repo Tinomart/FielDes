@@ -10,13 +10,18 @@ of the License, or (at your option) any later version.
 #include <cstdlib>
 #include <iostream>
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QLineEdit>
 #include <QTextStream>
+#include <QTimer>
 #include <QWidget>
 
 #include "fieldes/automation.hpp"
@@ -31,6 +36,24 @@ Automation::Automation(QWidget* window, QObject* parent)
     connect(&m_timer, &QTimer::timeout, this, &Automation::step);
 
     add("wait", [this](const QString& a){ m_timer.start(a.toInt()); });
+    add("waitfile", [this](const QString& a){
+        QString path = a.trimmed();
+        int cap = 120;
+        const int space = path.lastIndexOf(' ');
+        if (space > 0)
+        {
+            bool numeric = false;
+            const int n = path.mid(space + 1).toInt(&numeric);
+            if (numeric)
+            {
+                cap = n;
+                path = path.left(space).trimmed();
+            }
+        }
+        m_waitPath = path;
+        m_waitUntil = QDateTime::currentMSecsSinceEpoch() + qint64(cap) * 1000;
+        m_timer.start(0);
+    });
     add("action", [](const QString& id){
         for (auto& e : Shortcuts::entries())
         {
@@ -102,6 +125,48 @@ Automation::Automation(QWidget* window, QObject* parent)
     add("grab", [this](const QString& path){
         m_window->grab().save(path);
     });
+    add("boxpress", [this](const QString& args){
+        const QString picture = args.section(' ', 0, 0);
+        const QStringList texts = args.section(' ', 1).trimmed().split('|', Qt::SkipEmptyParts);
+        QTimer::singleShot(1500, this, [=](){
+            QWidget* box = QApplication::activeModalWidget();
+            if (!box) { std::cerr << "automation: boxpress: no window is open" << std::endl; return; }
+            for (int i = 0; i < texts.size(); ++i)
+            {
+                QAbstractButton* found = nullptr;
+                for (QAbstractButton* b : box->findChildren<QAbstractButton*>())
+                    if (b->text().remove('&') == texts[i]) found = b;
+                if (i == texts.size() - 1) box->grab().save(picture);
+                std::cerr << "automation: boxpress " << texts[i].toStdString() << (!found ? ": not there" : found->isEnabled() ? ": clicked" : ": greyed out") << std::endl;
+                if (found) found->click();
+            }
+        });
+    });
+    add("filedialog", [this](const QString& args){
+        const QString picture = args.section(' ', 0, 0), what = args.section(' ', 1, 1), path = args.section(' ', 2).trimmed();
+        QTimer::singleShot(1500, this, [=](){
+            auto* box = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+            if (!box) { std::cerr << "automation: filedialog: no file window is open" << std::endl; return; }
+            std::cerr << "automation: filedialog folder " << box->directory().absolutePath().toStdString() << " | name " << box->selectedFiles().value(0).toStdString()
+                      << " | filter " << box->selectedNameFilter().toStdString() << " | pictured " << (box->grab().save(picture) ? "yes" : "no") << std::endl;
+            if (what == "accept")
+            {
+                if (!path.isEmpty())
+                {
+                    box->selectFile(path);
+                    // (Qt leaves the name box as it is while it has the keyboard: the name is put there as a hand types it)
+                    if (auto* name = box->findChild<QLineEdit*>("fileNameEdit")) name->setText(QFileInfo(path).fileName());
+                }
+                static_cast<QDialog*>(box)->accept();
+                if (box->isVisible())
+                {
+                    std::cerr << "automation: filedialog: it stayed open at accept, closed" << std::endl;
+                    box->reject();
+                }
+            }
+            else box->reject();
+        });
+    });
     add("quit", [this](const QString&){
         m_window->setWindowModified(false);
         QApplication::exit(0);
@@ -136,6 +201,19 @@ void Automation::start()
 
 void Automation::step()
 {
+    if (!m_waitPath.isEmpty())
+    {
+        // (a waitfile is on: the file is there when it exists, is not empty and has not been written for 400 ms)
+        const QFileInfo info(m_waitPath);
+        const bool there = info.exists() && info.size() > 0 && info.lastModified().msecsTo(QDateTime::currentDateTime()) > 400;
+        if (!there && QDateTime::currentMSecsSinceEpoch() < m_waitUntil)
+        {
+            m_timer.start(200);
+            return;
+        }
+        std::cerr << "automation: " << (there ? "file there: " : "no file after the cap: ") << m_waitPath.toStdString() << "\n";
+        m_waitPath.clear();
+    }
     while (m_next < m_lines.size())
     {
         const QString line = m_lines[m_next++];
@@ -143,6 +221,20 @@ void Automation::step()
         const QString args = line.section(' ', 1);
         if (std::getenv("FIELDES_TIMING")) std::cerr << "[at " << QDateTime::currentMSecsSinceEpoch() % 100000000 << " ms] ";
         std::cerr << "automation> " << line.toStdString() << "\n";
+        // later <ms> <command>: the command is run that many milliseconds from now, from whatever event loop runs then -- also the loop of a dialog that holds the window, which the script's next line cannot reach
+        if (cmd == "later")
+        {
+            const QString rest = args.section(' ', 1);
+            const auto run = m_handlers.find(rest.section(' ', 0, 0));
+            if (run == m_handlers.end()) std::cerr << "automation: later: unknown command " << rest.toStdString() << "\n";
+            else
+            {
+                const auto handler = run.value();
+                const QString given = rest.section(' ', 1);
+                QTimer::singleShot(args.section(' ', 0, 0).toInt(), &m_timer, [handler, given]{ handler(given); });
+            }
+            continue;
+        }
         auto h = m_handlers.find(cmd);
         if (h == m_handlers.end())
         {
@@ -158,7 +250,7 @@ void Automation::step()
         QApplication::processEvents();
         if (timing && cmd != "wait")
             std::cerr << "automation:   " << cmd.toStdString() << " held the window " << double(handled) / 1e6 << " ms, " << double(clock.nsecsElapsed()) / 1e6 << " ms with the events it left\n";
-        if (cmd == "wait")
+        if (cmd == "wait" || cmd == "waitfile")
         {
             return;   // the timer resumes us
         }

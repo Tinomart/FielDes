@@ -364,6 +364,16 @@ void DerivArrayEvaluator::execDeriv(Opcode::Opcode op, Clause::Id id,
                 od = 0.0;
             } else {
                 deck->oracles[a_]->evalDerivArray(d(id).leftCols(count_actual));
+                {
+                    const Eigen::Array<float, 3, Eigen::Dynamic> g = d(id).leftCols(count_actual);
+                    for (Eigen::Index r = 0; r < 3; ++r)
+                    {
+                        d(id).leftCols(count_actual).row(r) =
+                            g.row(0) * d(deck->X).leftCols(count_actual).row(r) +
+                            g.row(1) * d(deck->Y).leftCols(count_actual).row(r) +
+                            g.row(2) * d(deck->Z).leftCols(count_actual).row(r);
+                    }
+                }
                 if (trackTies)
                 {
                     // (an oracle says by its own rules where it is ambiguous -- after its values and derivatives are evaluated, as getAmbiguousDerivs asks it --: those

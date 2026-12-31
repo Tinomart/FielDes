@@ -1,5 +1,5 @@
 '''
-Checks of editable_polyhedron (fieldes.stdlib.mesh_edit): a triangle mesh as a body of points, and of the import of a mesh file as one (app_support.import_editable).  Library checks, no window.
+Checks of editable_polyhedron (fieldes.stdlib.mesh_edit): a triangle mesh as a body of points, and of Make editable points on an imported mesh (app_support.import_editable).  Library checks, no window.
 Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''
 import json
@@ -124,7 +124,7 @@ def refusals():
 
 
 def importing():
-    ''' File > Import model of a triangle mesh (the user, 2026-11-02, H64: "a tri mesh should import as a polyhedron"): the Python side of it, app_support.import_editable, which the program calls '''
+    ''' File > Import model of a triangle mesh: the Python side of it, app_support.import_editable, which the program calls '''
     from array import array
     from fieldes import app_support
     from fieldes.stdlib import mesh_import as mi

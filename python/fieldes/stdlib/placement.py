@@ -45,7 +45,7 @@ PLACEABLE = {
                    'rotate_z', 'scale_x', 'scale_xyz', 'scale_y', 'scale_z', 'shear_x_y', 'symmetric_x', 'symmetric_y', 'symmetric_z', 'taper_x_y', 'taper_xy_z',
                    'twirl_axis_x', 'twirl_axis_y', 'twirl_axis_z', 'twirl_x', 'twirl_y', 'twirl_z'),
     'cad': ('circular_pattern', 'cut_plane', 'linear_pattern', 'mirror', 'reflect', 'revolve', 'rotate'),
-    'fields': ('bend_z', 'body_from_field', 'chamfer', 'chamfer_union', 'fillet', 'intersection_all', 'mirror_x', 'mirror_y', 'mirror_z', 'offset_by', 'offset_exact', 'repeat',
+    'fields': ('bend_z', 'body_from_field', 'chamfer', 'chamfer_union', 'fillet', 'intersection_all', 'low_level_body', 'mirror_x', 'mirror_y', 'mirror_z', 'offset_by', 'offset_exact', 'repeat',
                'repeat_polar', 'round_edges', 'shell_centered', 'shell_exact', 'shell_inside', 'shell_outside', 'smooth_difference', 'smooth_intersection', 'smooth_union',
                'thicken', 'twist_z', 'union_all'),
     'lattices': ('delaunay_lattice', 'fill', 'graph_lattice', 'lattice', 'planar_lattice', 'point_cloud', 'random_points', 'strut_lattice', 'surface_lattice', 'tpms', 'voronoi_lattice'),
@@ -56,10 +56,6 @@ PLACEABLE = {
     'instances': ('instance',),
 }
 
-# The functions whose own place is an ARGUMENT -- a base, a centre, the point of a plane, a height -- and that are made in their own frame like the primitives (see shapes.SIZED): the argument
-# goes (the function is made at its default, the origin of its frame) and the ONE global `position` says where that frame is.  (The user, 2026-11-03: "EVERYTHING HAS ONE GLOBLA POSITION.
-# GLOBAL. AND ONE. NO EXCEPTION.")  module -> {function: the arguments that are its place}.  A pivot or a plane of an OPERATION (rotate about a centre, cut_plane through a point, a mirror) is
-# not the place of what it makes: it stays an argument of the operation
 LOCAL = {
     'cad': {'capsule': ('base',), 'slot': ('center',), 'threaded_rod': ('base',), 'threaded_rod_normed': ('base',), 'tube': ('base',)},
     'points': {'cylinder_surface': ('center',), 'plane': ('point',), 'point': ('x', 'y', 'z'), 'sphere_surface': ('center',), 'wave_surface': ('height',)},
@@ -127,8 +123,7 @@ _PIVOTS = {}
 
 def _stable_pivot(shape, position, pivot):
     ''' The pivot a shape that is made of points is placed about.  The middle of its box moves when its points are edited, and the position -- a number of the script -- does not: "the position less the pivot"
-        then moved the shape away from the profile it is made of at every edit (the user, 2026-11-04: "editing the profile slowly moves the extrusion or the profile so they are no longer overlapping on the
-        bottom face").  The pivot the shape had when its position was its middle is kept (by the numbers that place it, in the order the script makes them): while the position is the middle now it is the
+        then moved the shape away from the profile it is made of at every edit.  The pivot the shape had when its position was its middle is kept (by the numbers that place it, in the order the script makes them): while the position is the middle now it is the
         middle; once the points have moved the middle and the position has not, the pivot is the one before, and the shape stays with its points; a drag of the position moves the shape by what it moves '''
     if getattr(shape, '_prism_pos', None) is None and getattr(shape, '_sweep_ppos', None) is None:
         return pivot
@@ -150,14 +145,21 @@ def _stable_pivot(shape, position, pivot):
     return seen if seen is not None else pivot
 
 
+def _carried_pivot(point, about, move, rotate, scale):
+    ''' Where a placing -- scaled and turned (x, then y, then z; degrees) about `about`, then moved -- puts `point`, by the numbers of this run '''
+    from fieldes.stdlib.curves import value_of
+    from fieldes.stdlib.symmetries import _turn_matrix
+    R = _turn_matrix(tuple(rotate))
+    a = [float(value_of(v)) for v in about]
+    d = [(float(value_of(point[j])) - a[j]) * float(value_of(scale[j])) for j in range(3)]
+    return tuple(a[i] + sum(float(value_of(R[i][j])) * d[j] for j in range(3)) + float(value_of(move[i])) for i in range(3))
+
+
 def _apply(shape, position=None, rotation=None, scale=None, alpha=None, origin=None, frame=None):
     ''' `shape` placed by the arguments, and drawn as solid as `alpha` says.  `position` is GLOBAL, one for every model: where the model is in the world.
         frame 'origin': a primitive made in its own frame at the origin -- its position is where that origin is, rotation and scale are about it.
         frame None: everything else, made where its parts put it -- its position is where its pivot is (the middle of its box, or `origin`), so that it is moved from where it was made by
         the position less that pivot; rotation and scale are about the pivot (as the gizmo does) '''
-    # An image of a symmetry has no numbers of its own (see symmetries.symmetry_image): where its original and the symmetry put it is where it is.  The program once wrote a place(...) with the numbers of a new
-    # model -- (0, 0, 0), (0, 0, 0), (1, 1, 1) -- for every image point of a body made while a symmetry was in use, and global as the position is that put each image at the origin (his file, H118, the user, 2026-11-04:
-    # "Morph shape symmetry does not work properly ... This caused an error"): such a line, which changes nothing it could mean, leaves the image where it is
     if getattr(shape, '_symmetry_of', None) is not None and hasattr(shape, 'xyz') and origin is None:
         try:
             from fieldes.stdlib.curves import value_of
@@ -194,7 +196,19 @@ def _apply(shape, position=None, rotation=None, scale=None, alpha=None, origin=N
             # The position is GLOBAL: the numbers the gizmo drags are the position's own (a var() is one, "the position less the pivot" is an expression the gizmo cannot find a number in), and
             # the gizmo stands where they say -- the place of a position that is a plain number is the gizmo's centre
             gizmo = (tuple(float(w) if isinstance(w, (int, float)) else 0.0 for w in where), where)
+        kept = getattr(shape, '_pivot_at', None)
+        if kept is not None and about is None:
+            about = tuple(_centre_of(shape))        # (said outright: what is placed through its points would else turn about the middle of those, as they are now)
         out = _place(shape, move=move, rotate=_vec(rotation, 'rotation', (0, 0, 0)), scale=_vec(scale, 'scale', (1, 1, 1)), about=about, gizmo=gizmo)
+        if kept is not None:        # (a second place() of it -- selecting it writes one -- pivots about the point this one put there)
+            out._pivot_at = _carried_pivot(kept, about, move, _vec(rotation, 'rotation', (0, 0, 0)), _vec(scale, 'scale', (1, 1, 1)))
+            middle = getattr(shape, '_pulled_middle', None)
+            if middle is not None and out is not shape and getattr(out, '_pulled_middle', None) is None:
+                out._gizmo_centre = tuple(float(v) for v in middle[0])
+                out._pulled_middle = (_carried_pivot(middle[0], about, move, _vec(rotation, 'rotation', (0, 0, 0)), _vec(scale, 'scale', (1, 1, 1))), {})
+        if getattr(shape, '_mesh_dots', None) is not None:      # (a mesh edited by its corners: the dots go where the shape goes)
+            from fieldes.stdlib.mesh_import import _place_corners
+            _place_corners(shape, out, move, _vec(rotation, 'rotation', (0, 0, 0)), _vec(scale, 'scale', (1, 1, 1)), about)
     else:
         out = _copy_of(shape)
     a = _alpha_value(alpha)
@@ -237,7 +251,7 @@ def place(value, position=None, rotation=None, scale=None, alpha=None, origin=No
 
 def _old_form(fn, signature, args, kwargs, error):
     ''' What a script written before the one global position is told when its call of a primitive does not fit any more -- box(a, b) with two corners, sphere(5, (0, 0, 0)), cylinder(5, 10, base=...)
-        (the user's own saved files are in that form): the form to write now, with the numbers of the old call worked out where they are plain numbers.  None when the error is not about the
+       : the form to write now, with the numbers of the old call worked out where they are plain numbers.  None when the error is not about the
         arguments of the call (a TypeError from inside the function stays what it was) '''
     text = str(error)
     if 'the place of a model is its' in text:

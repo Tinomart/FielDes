@@ -94,6 +94,8 @@ public:
      *  seconds until all are (negative: no estimate yet); they render at
      *  the same time, so the longest one  */
     bool isRendering() const;
+    /*  Whether anything is left that changes the picture or a file: what an automated test goes on from  */
+    bool workPending() const;
     /*  The graphics driver the viewport draws with -- vendor, renderer, OpenGL version -- for a bug report; empty when there is no context yet  */
     QString graphicsInfo();
     /*  How many shapes the viewport holds (for scripted tests)  */
@@ -108,19 +110,20 @@ public:
     bool m_renderActive = false;
     int m_renderLogged = -1;
 
+    QVector3D lastClickModelPos() const { return m_clickModelPos; }
+    QVector3D m_clickModelPos;
+
 public slots:
     /*  The shapes of a run.  With keepFromLine >= 0 (a partial picture: the run is not over) the shapes shown that come from statements at or
      *  after that line, and are not in the list, stay -- they are not made yet in this run, and a render that is going on is not stopped  */
     void setShapes(QList<Shape*> shapes, int keepFromLine = -1);
-    /*  H208 (the user, 2026-11-14: "When setting a cached object from visible to hidden and back and forth and so on, it is not instant. It should be."): the eye of a model that has a shape is a switch of that
-     *  shape, not a run of the script.  The shape of the statement on `line0` is parked -- out of the picture, with the mesh it has -- or put back; false when there is nothing to park or to put back (the
-     *  model was never drawn since the last run, it is not one shape, it is not done, it is a result): the script is run as it was.  A run of the script drops what is parked, which it made again  */
+    void dropLines(QList<int> lines0);
     bool parkShape(int line0);
     bool unparkShape(int line0);
 
     /*  Model-tree selection: highlight the shapes displayed by these
      *  (0-based) script lines  */
-    void highlightLines(QList<int> lines0);
+    void highlightLines(QList<int> lines0, QList<int> parts=QList<int>());
 
     /*  The model tree followed an edit of the script before it was run (a line went in or out): the lines the shapes were made on are the
      *  lines they are on now -- moved[old line] = new line, or -1 when the line is gone.  Until the run that answers the edit has made new
@@ -142,6 +145,8 @@ public:
     enum NavigationPreset { NAV_DEFAULT, NAV_BLENDER, NAV_TOUCHPAD, NAV_LEFT_TURN, NAV_CUSTOM };
     /*  Union of the displayed shapes' mesh bounds; false if none yet  */
     bool meshBounds(QVector3D& lo, QVector3D& hi) const;
+    QString cameraSaved() const { return camera.saved(); }
+    void restoreCamera(const QString& text) { camera.restore(text); }
 
     /*  The 0-based lines of the shapes highlighted as the selection (for scripted tests)  */
     QList<int> highlightedLines() const;
@@ -206,6 +211,10 @@ public slots:
     /*  Zoom to the script's bounds the next time they arrive (e.g. after
      *  an import changed the region of interest)  */
     void zoomOnNextSettings() { zoom_on_next_settings = true; }
+
+    void setFittedRegion(QVector3D lo, QVector3D hi) { Settings next = settings; next.min = lo; next.max = hi; onSettingsFromScript(next, false); }
+
+    bool drawnMiddle(const std::function<bool(int)>& owns, QVector3D& out) const;
 
     void showAxes(bool a);
     void showBBox(bool b);
@@ -336,7 +345,6 @@ public slots:
     bool fieldViewer(const QString& key, FieldViewSettings& s, QVector3D& regionMin, QVector3D& regionMax) const;
     /*  The card changed a viewer: its axis, its radius, its opacity  */
     void setFieldView(QString key, FieldViewSettings s);
-    /*  H191: the ends of the colours typed in the legend of the field viewer's card / the Section card (or, `automatic`, the values' own ends again)  */
     void setFieldRange(QString key, float lo, float hi, bool automatic);
     void setSliceColourRange(float lo, float hi, bool automatic);
     /*  Where a field's icon is on the screen (for scripted tests); false when it is not in the scene  */
@@ -480,6 +488,12 @@ signals:
      *  line of the statement displaying it, or -1 for empty space
      */
     void shapeClicked(int line0);
+
+    void dotClicked(int line0);
+
+    void meshCornerEdit(QString op, int line0, QList<int> corners);
+
+    void meshCornersSet(int line0, QList<int> corners, QList<QVector3D> places);
 
     /*
      *  A Ctrl+click (no dragging) on a shape: the 0-based line of the statement displaying it joins the selection,
@@ -671,7 +685,7 @@ protected:
 
     /*  A right-click (not a pan) on a shape, or on its row in the model tree or a line of the text editor (`onSurface` false: no place on the surface was
      *  clicked): Primitives, Parametric shapes, Operations (the operations on that shape, Lattice, Simulation -- the same as the menu of empty space has), the quick
-     *  operations (center, bounding_box), Import model... and Select Surface, which opens the menu of the surface selection (it needs the place that was clicked)  */
+     *  operations (center, bounding_box), Import model... and Select surface, which opens the menu of the surface selection (it needs the place that was clicked)  */
     void showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, double scale, bool onSurface = true);
     void showSelectMenu(QPoint globalPos, int line, const QVector3D& point);
     /*  A right-click (not a pan) on empty space: Primitives (a 3D shape, a 2D shape, a line, a point, a surface, a field: the most basic of each), Parametric shapes (the
@@ -762,9 +776,9 @@ protected:
     QOpenGLVertexArrayObject m_latticeVao;
     QOpenGLShaderProgram* m_latticeProgram = nullptr;
     bool m_latticeFailed = false;            // (the program did not build in this context: it is not tried again at every frame)
-    QScopedPointer<QOpenGLFramebufferObject> m_latticeWarmFbo;   // (H169: a small buffer the hidden grid is drawn into, with the state of the real draw, so that the driver compiles the program before the grid is shown)
-    bool m_latticeWarm = false;              // (H169: the program has been drawn once, with the colours masked, while the grid was hidden: the driver's first-draw compile is then done before the grid is shown)
-    unsigned m_snapPrerenderGen = 0;         // (H169: the lines are chosen again for a camera that stands still, when the grid is hidden or the mode is off: the last camera's call is the one that runs)
+    QScopedPointer<QOpenGLFramebufferObject> m_latticeWarmFbo;
+    bool m_latticeWarm = false;
+    unsigned m_snapPrerenderGen = 0;
     QString m_latticeError;                  // (what the graphics driver said of it: written on the viewport, where it is seen)
     mutable bool m_latticeFresh = false;     // (the vertices are new: sent to the graphics card at the next draw)
     int m_latticeCount = 0;
@@ -772,6 +786,13 @@ protected:
     void ensureSnapLattice();
     void drawSnapLattice(const QMatrix4x4& m);
     void releaseSnapLattice();
+    /*  The grid of the work plane is infinite: the graphics card draws it for every pixel of the viewport (a triangle that covers it, and a shader that finds where the pixel's line of sight meets the plane and
+     *  how far apart the lines of the grid are on the screen there), so that it reaches the horizon whatever the zoom and wherever the view is panned, and fades out into the distance -- it is not a square of the plane  */
+    QOpenGLShaderProgram* m_wpGridProgram = nullptr;
+    QOpenGLVertexArrayObject m_wpGridVao;
+    bool m_wpGridFailed = false;             // (the program did not build in this context: it is not tried again at every frame)
+    void drawWorkPlaneGrid();
+    void releaseWorkPlaneGrid();
     QMatrix4x4 m_snapImageM;                 // (the camera it was drawn for)
     float m_snapImageStep = 0;               // (and the step, the viewing distance, the size of the viewport and its pixel ratio)
     int m_snapImageDistance = 0;
@@ -901,9 +922,6 @@ protected:
     bool show_legends=true;
     QSet<QString> hidden_legends;                  // closed with their x (by label)
     QVector<QPair<QRect, QString>> legend_close;   // the x buttons drawn, for clicks
-    // H191 (the user, 2026-11-13: "Legend bounds should be adjustable in the legend"): the lowest and the highest number of every bar the viewport draws are typed over by a click on them, and an
-    // Auto under the bar gives the ends of the values back.  `lo` / `hi` are the ends as they are shown (in the unit chosen); the range is kept by the shapes (Shape::setUserRange) and by the
-    // viewer (m_choiceRanges), so that the next run's shapes have it too
     struct LegendEnd { QRect rect; QString label; bool high; float lo, hi; };
     QVector<LegendEnd> legend_ends;
     QVector<QPair<QRect, QString>> legend_auto;
@@ -964,7 +982,6 @@ protected:
     ResultPanel* m_resultPanel=nullptr;
     void updateResultPanel();
     void placeResultPanel();
-    /*  The key of the boundary conditions, a card of its own (H191): what it should show, kept here, and the card made and shown when the paint has seen it change  */
     KeyCard* m_bcCard=nullptr;
     bool m_bcWanted=false;
     QString m_bcTitle;
@@ -987,6 +1004,7 @@ protected:
     QVector3D m_liveMin, m_liveMax;             // the region they are rendered over
     std::function<QString()> m_liveSettings;    // the render settings the script has given so far (JSON), asked for while it runs
     std::function<libfive::Tree(const QString&)> m_exactResolver;
+    int m_runSerial = 0;
     std::shared_ptr<QMutex> m_exactMutex = std::make_shared<QMutex>();
     std::shared_ptr<QHash<QString, libfive::Tree>> m_exactTrees = std::make_shared<QHash<QString, libfive::Tree>>();
     void pollLive();
@@ -1023,8 +1041,6 @@ private:
 
 public:
     ScenePanel* scenePanel() const { return m_scene; }
-    /*  The lowest and the highest number of the legend bars the viewport draws, and the Auto of those that have typed ends, as "label|high or low or auto|x|y|w|h" in the viewport's
-     *  coordinates (H191, for the scripted tests); and the same numbers of the result card's colour scale as rectangles of the screen  */
     QStringList legendEndsDump() const;
     QRect resultEndLabelGlobal(bool high) const { return m_resultPanel ? m_resultPanel->endLabelGlobal(high) : QRect(); }
     /*  The entries of File > Export model: what can be written of the model displayed on `line` (0-based) to a file -- a mesh of its surface, a field on a grid, the finite-element
@@ -1075,6 +1091,10 @@ protected:
     /*  Section view state: the plane that cuts the models and shows the distance field on them  */
     SectionSettings section;
     Plane m_sec;
+    Plane m_detail;
+    int m_detailOf = -1, m_detailAsked = -1;          // (of the detail that is shown, and of the one being sampled)
+    bool detailWindow(QVector3D& lo, QVector3D& hi, int& samples) const;
+    void dropDetail();
 
     /*  A shape's fields as the plane samples them (copied for the worker thread)  */
     FieldSource sourceOf(Shape* s) const;
@@ -1094,7 +1114,7 @@ protected:
         float radius = 0;                        // 0: not chosen: half the render region
         float opacity = 0.9f;
         bool rangeKnown = false;
-        bool rangeTyped = false;                 // (the ends were typed in the viewer's legend, H191: not found from the field)
+        bool rangeTyped = false;
         QPair<float, float> range;               // the colours of the field, found when it is first shown and kept until the script runs again
         Plane plane;
     };
@@ -1155,7 +1175,7 @@ protected:
     void startSliceAt(Plane& plane, bool fine, FieldViewer* viewer = nullptr);
     void onSliceFinished(Plane& plane, FieldViewer* viewer = nullptr);
     void setClipUniform(bool on);
-    void drawSlicePlane(const QMatrix4x4& m, Plane& plane, const SectionSettings& at);
+    void drawSlicePlane(const QMatrix4x4& m, Plane& plane, const SectionSettings& at, const QVector4D& hole = QVector4D());     // (hole: see slice.frag)
 
     /*  Where the field is sampled (around the displayed models) and the
      *  distance outside them where the plane fades out  */
@@ -1219,8 +1239,6 @@ protected:
     // (the place of a point of a group and the numbers that move it; and the numbers of its own scale and rotation: the group's rings change those, point by point)
     struct GroupPoint { QVector3D pos0; libfive::Tree::Id id[3]; float value0[3]; libfive::Tree::Id scaleId[3]; float scale0[3]; libfive::Tree::Id rotId[3]; float rot0[3]; };
     QVector<GroupPoint> gizmo_group;
-    /*  The symmetry planes that turn and move with a profile or a body of points that is turned or scaled as a whole (H62): the place of the plane and the numbers that move and turn it, as they were
-        when the drag began  */
     struct PlaneTurn { QVector3D pos0; libfive::Tree::Id id[3]; float value0[3]; libfive::Tree::Id rotId[3]; float rot0[3]; };
     QVector<PlaneTurn> gizmo_planes;
     // The symmetry planes that only this body's points are made through and that split it (they move and turn with it); `shared` is set to such a plane that other bodies are made through too
@@ -1233,10 +1251,6 @@ protected:
     bool m_prov = false;
     QVector3D m_provPivot;
     QList<int> m_provLines;
-    // (selected: the one point that is selected, wherever its line is by then; pressed, press: the drag begins from where the button went down, not from where the hand is by the time the script has run,
-    // and then catches up with the hand -- a point put on a surface is under the hand, and stays behind it otherwise by as far as the hand has moved meanwhile)
-    // (fresh: a point is being put into a body made of points by a press on its surface -- the point that is grabbed is the one on the line that the script names, see expectNewPoint, and never one
-    // that was selected before: the user, 2026-11-02, "when you drag a point out of a surface when you already have a points selected, it instead moves that point around")
     struct WaitGrip { bool on = false; int kind = -1, axis = 0, ticks = 0; QList<int> lines; bool selected = false; QPoint press; bool pressed = false; bool fresh = false; };
     WaitGrip m_wait;
     QTimer m_waitTimer;
@@ -1245,6 +1259,49 @@ protected:
     void drawProvisional(QPainter& painter);
     void startWaitingGrip();
     void cancelWaitingGrip();
+
+    // The corners of an imported mesh (Shape::meshCorners): the press on one, the drag of it and of the others picked with it (Ctrl + click), and the wait for the numbers it writes into the script
+    struct CornerDrag
+    {
+        bool pressed = false;       // the button is down on a corner
+        bool waiting = false;       // ...and its numbers are being written: the drag begins when they are there
+        bool dragging = false;
+        int line = -1;              // the 0-based line of the model
+        int corner = -1;            // the corner that was pressed
+        int ticks = 0;
+        QList<int> corners;         // it and the others that move with it
+        QPoint press;
+        QVector3D start;            // where it was, in the scene
+        QVector3D normal;           // the plane of the drag faces the camera
+        QList<QVector3D> from;      // each corner in the frame of the file when the drag began
+        bool held = false;
+        QList<QVector3D> to;        // ...and where each is now, in the frame of the file
+        bool runAsked = false;
+        bool pending = false;
+    };
+    CornerDrag m_corner;
+    QTimer m_cornerTimer;
+    QElapsedTimer m_cornerReleased;
+    struct DotHold
+    {
+        int line = -1;
+        QMap<int, QVector3D> places;            // corner -> its place in the frame of the file
+        QElapsedTimer since;
+    };
+    DotHold m_dotHold;
+    bool cornerLeftAt(const Shape* s, int k, QVector3D& at) const;      // (the place the hand left corner k at, in the frame of the file, when the shape does not have it yet)
+    QVector3D cornerDotAt(const Shape* s, int k) const;                 // (where the dot of corner k is drawn, in the scene)
+    QMap<int, QList<int>> m_cornerPicked;       // (line -> the corners picked)
+    int m_cornerHover = -1, m_cornerHoverLine = -1;
+    bool showsCorners(const Shape* s) const;
+    Shape* cornerShape(int line0) const;
+    Shape* meshCornerUnder(QPoint pos, int& corner) const;
+    void drawMeshCorners(QPainter& painter);
+    bool beginCornerDrag();
+    void dragCorners(QPoint pos);
+    void moveCorners(QPoint pos);
+    void startWaitingCorner();
+    void releaseCorner();
     GizmoGrip gizmo_active;
     bool gizmo_drag = false;
     libfive::Tree::Id gizmo_id = nullptr;
@@ -1293,15 +1350,9 @@ protected:
     bool pointOfBody(const Shape* s) const;
     /*  Shift or Ctrl + the mouse wheel scales what the mouse is on, or what is selected: the point whose dot is under `at` (selected or not), else every selected shape or point that has
         scale numbers.  One gesture, written to the script when the wheel has rested a moment  */
-    /*  The wheel over a point (its dot) scales it -- its size, with Shift its influence (the user, 2026-10-28: "I want shift scrollwheel to scale the influence while hover and regular scrollwheel on hover
-     *  scales the scale. And the point should not get selected when this happens, just scaled without any gizmo") -- and puts the selection back as it was.  Shift over nothing scales the selection, as it did.
-     *  `plain`: the wheel without Shift, which acts only on a point under the mouse (else it zooms)  */
     bool scaleSelectionByWheel(int delta, QPoint at, bool shift, bool plain);
     bool applyWheelFactor(float factor, Shape* only, bool shift);          // (what the wheel scales -- see wheelScalesInfluence -- of `only`, or of every selected shape, times `factor`; false when none of them has the numbers)
     void waitForWheelNumbers(float factor, bool shift);                    // (a notch over a point that has no numbers yet is kept, with those that follow, until the run that writes them is over)
-    /*  What the wheel scales on a point: its influence -- the one number every point is scaled by, as a point's size is used nowhere but by a path extrude (the user, 2026-10-28: "every point only scales
-     *  its influece as scale is nowhere used anywhere except for the path extrude ... scaling the point does nothing, so it shouldnt be possible") -- and, on a spline point of a path extrude (the one
-     *  whose size is how thick the sweep is there), the plain wheel scales the size and Shift the influence.  A model that is not a point is scaled by its scale  */
     Shape* originalOfImage(const Shape* image) const;                    // (the point a mirror point is the image of: found by the numbers they share; null when there is none -- see wheelNumbers)
     bool wheelNumbers(const Shape* s, bool shift, std::vector<libfive::Tree::Id>& ids) const;     // (the numbers the wheel scales on a shape, read from its gizmo whether or not it is selected; false when it has none)
     void applyPendingWheel();
@@ -1338,6 +1389,10 @@ protected:
     bool ringPoint(QPoint pos, const QVector3D& pivot, const QVector3D& axis, QVector3D& out) const;
     void applyGizmoNumber(libfive::Tree::Id id, float value);
     void applyGizmoNumbers(const std::map<libfive::Tree::Id, float>& numbers);
+    struct ToolHold { libfive::Tree::Id move[3], rotate[3], scale[3]; QVector3D move0, rotate0, scale0, offset; };
+    std::vector<ToolHold> m_toolHold;
+    void noteToolHold();
+    std::map<libfive::Tree::Id, float> heldNumbers(const std::map<libfive::Tree::Id, float>& given) const;
 
     QString m_errorText;
     int m_errorLine = -1;
@@ -1352,6 +1407,7 @@ protected:
     QString m_sectionText, m_fieldText;       // (what each plane says about the point under the cursor: its card shows it)
     QPoint section_readout_pos;
     void updateSectionReadout(QPoint pos);
+    bool onCutFace(QPoint pos, QVector3D& cut) const;     // (is the painted cut face of the section what is under the pointer; `cut` = the point of the plane there)
 };
 
 }   // namespace FielDes

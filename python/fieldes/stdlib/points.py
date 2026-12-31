@@ -49,44 +49,6 @@ def _view():
     return res, lo, hi
 
 
-def weld_shift_of(shape):
-    ''' The shift a point or a curve is DRAWN with: its own (path_extrude sets it on the path of a sweep and on its points), or -- for the image of such a point in a symmetry -- the
-        original's, taken through the turn or mirror the image is made by.  The image of a path is drawn where the image of its sweep is, as the path is where its sweep is.
-        None when it is drawn where it is '''
-    shift = getattr(shape, '_weld_shift', None)
-    if shift is not None:
-        return shift
-    source, linear = getattr(shape, '_symmetry_of', None), getattr(shape, '_symmetry_linear', None)
-    if source is not None and linear is not None:
-        s = weld_shift_of(source)
-        if s is not None:
-            return tuple(sum(linear[i][j] * s[j] for j in range(3)) for i in range(3))
-    return None
-
-
-def _weld_displayed(shape):
-    ''' What is drawn for a point: itself, except a point of the path of a sweep of a profile (see path_extrude), which is drawn where the path is -- moved with it, its gizmo too --
-        so that the path and its points run through the middle of the sweep.  Dragged, it is moved by what it is dragged by, as it is seen: only where it is drawn is shifted '''
-    shift = weld_shift_of(shape)
-    if shift is None:
-        return shape
-    out = Shape(lib.libfive_tree_copy(shape.ptr))
-    for name, value in shape.__dict__.items():
-        if name != 'ptr':
-            out.__dict__[name] = value
-    pos = getattr(shape, '_point_pos', None)
-    if pos:
-        out._point_pos = tuple(float(p) + s for p, s in zip(pos, shift))
-    g = getattr(shape, '_gizmo', None)
-    if g is not None:
-        # (the gizmo of the image of a point is the ORIGINAL's, placed by the viewport through the turn or mirror image: its pivot is shifted by the original's shift -- shifted by the
-        # image's, it would be taken through the mirror twice)
-        source = getattr(shape, '_symmetry_of', None) if getattr(shape, '_symmetry', None) is not None else None
-        gshift = (weld_shift_of(source) if source is not None else None) or shift
-        out._gizmo = (g[0], tuple(float(a) + s for a, s in zip(g[1], gshift)), g[2], g[3], g[4])
-    return out
-
-
 def _as(source, tree):
     ''' A shape of the math of `tree` with the attributes of `source` (its handles, its name, its locks ... but not its kind) '''
     out = Shape(lib.libfive_tree_copy(tree.ptr))
@@ -130,8 +92,6 @@ class Point(Shape):
         self._kind = 'point'                    # (an instance attribute: it goes with the point through the placement and the like)
         self._smooth = None if smooth is None else bool(smooth)      # (what it is in a profile: a spline point or a corner; None: what the profile says)
         if influence is None and isinstance(radius, Shape):
-            # (a point whose radius is a var() and that says no influence of its own has the radius var as its influence too: the number that the wheel and the ring of its gizmo change IS the radius, in mm, not a
-            # factor on a radius that is somewhere else -- the user, 2026-11-03, "The influence value of the sphere should reflect the actual radius in mm, for precise control".  See curves.Control)
             influence = radius
         self._radius = radius                   # (what it is in a profile: a round corner of this radius -- a number or a var() -- or None: what the profile says)
         self._influence = influence             # (how far the point reaches -- a number or a var() -- or None: it does not say.  The radius of the field round it: distance_to_point, radial_field)
@@ -176,7 +136,7 @@ class Point(Shape):
         return 'Point({})'.format(', '.join(('<field>' if isinstance(c, Shape) else '%g' % c) for c in self.xyz))
 
     def _display(self):
-        return _weld_displayed(self)
+        return self
 
 
 class Surface(Shape):
@@ -332,8 +292,6 @@ def wave_surface(amplitude=2.0, period=10.0, axis='x', height=0.0, width=40.0, l
     except (TypeError, ValueError):
         pass
     out = Surface(Shape.Z() - (height + wave(axis, period, amplitude)), limit, box)
-    # (what the handles change: the edges the width and the length -- never a thickness, a surface has none.  The amplitude and the period are not handles: a pull of the sheet near a node of the wave sent the
-    # amplitude to tens of mm and tore the mesh into spikes -- the user, 2026-11-04: "It is just too unstable ... Remove the handle control of amplitude and frequency")
     from fieldes.stdlib.shapes import _parametric
     return _parametric(out, [width, length], lambda v: wave_surface(amplitude, period, axis, height, v[0], v[1]))
 
@@ -342,7 +300,7 @@ def displayed(shape):
     ''' What FielDes draws for a shape (see the top of this file) '''
     kind = kind_of(shape)
     if kind == 'point':
-        return _weld_displayed(shape)
+        return shape
     if kind == 'profile':
         # The same field: the app meshes it as the face where it is negative, in the plane z = 0 -- or the plane the shape says it lies in, `_flat_frame`
         # (origin, u, v: a profile) -- (libfive Mesh::renderFlat), not as a body

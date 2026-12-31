@@ -76,6 +76,7 @@ of the License, or (at your option) any later version.
 
 #include "fieldes/carddrag.hpp"
 #include "fieldes/i18n.hpp"
+#include "fieldes/modelling_suite.hpp"
 #include "fieldes/scenetree.hpp"
 #include "fieldes/color.hpp"
 #include "fieldes/regionformat.hpp"
@@ -141,6 +142,11 @@ bool isStepImport(const QJsonObject& it)
 {
     const QString p = it["path"].toString().toLower();
     return p.endsWith(".step") || p.endsWith(".stp");
+}
+
+bool isMeshImport(const QJsonObject& it)
+{
+    return QStringList{"stl", "obj", "ply", "off", "3mf", "glb", "gltf", "fbx", "dxf"}.contains(QFileInfo(it["path"].toString()).suffix().toLower());
 }
 
 const QIcon& reimportIcon()
@@ -530,6 +536,24 @@ QJsonObject statementInfo(int line, const QString& var, const QString& fn, const
     return c;
 }
 
+QStringList namesShown(const QString& text)
+{
+    static const QRegularExpression list(R"(^\s*[\[\(]?\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*,?\s*[\]\)]?\s*(?:#.*)?$)");
+    const auto m = list.match(text);
+    if (!m.hasMatch()) return QStringList();
+    QStringList names = m.captured(1).split(',');
+    for (auto& n : names) n = n.trimmed();
+    return names;
+}
+
+QString hiddenText(const QString& line, const QString& var, const QString& indent)
+{
+    QStringList names = namesShown(line);
+    if (!names.contains(var)) return indent + "# hidden: " + line.trimmed();
+    names.removeAll(var);
+    return indent + names.join(", ") + "\n" + indent + "# hidden: " + var;
+}
+
 // Whether `text` is the line the rows mean by `kind` for the model `var` (see ScenePanel::lineIs)
 bool lineMatches(const QString& text, const QString& var, const QString& kind)
 {
@@ -537,6 +561,7 @@ bool lineMatches(const QString& text, const QString& var, const QString& kind)
     QString pattern;
     if (kind == "display")
     {
+        if (namesShown(text).contains(var)) return true;
         pattern = "^\\s*" + name + "\\s*(?:#.*)?$";
     }
     else if (kind == "hidden")
@@ -991,13 +1016,6 @@ static void fitButtonColumns(QTreeWidget* tree)
     }
 }
 
-// The tree of the model tree: a model is dragged by its row with the mouse -- done here, from the mouse events, not with Qt's
-// drag and drop (which is slow to start, runs a loop of its own that holds the application, and cannot be driven by a test):
-// onto an operation (to be one of its inputs), or between two rows (to stand there in the script).  The tree draws where a drop
-// would land and carries a small label with the dragged models.  What a drop does is the panel's: it is given the row it is
-// over and where in it (above, on, below, in the empty space)
-// An entry of the property drawer that can be dragged (H103, the user, 2026-11-03: "You also still cannot drag and drop these results into variables in the model tree like you can things in the model tree"): the filter
-// watches the press, the moves and the release of its button, and hands a drag that began to the panel; a click that is no drag is the button's own
 class ResultDragFilter : public QObject
 {
 public:
@@ -1083,6 +1101,8 @@ public:
     // (`end`: the end of the tree) and whether it was set (drawn faint while it is only the default, the end of the script)
     std::function<void(QTreeWidgetItem*)> gapPlaced;
     std::function<void()> gapEndPlaced;
+    std::function<void(QTreeWidgetItem*, bool)> eyeCrossed;
+    std::function<void(const QStringList&, const QList<bool>&)> eyesDragged;
     std::function<QTreeWidgetItem*(bool* end, bool* active)> markRow;
     // the hovered row whose model has properties (a result: its fields and numbers): the panel shows its tab for it; the row that is hovered
     // changes (null: none)
@@ -1096,8 +1116,6 @@ public:
     // (the rows are made again when the scene changes: a row that was pressed or is hovered is gone with them)
     void resetDrop() { m_ok = false; m_over = nullptr; m_gap = nullptr; m_gapEnd = false; m_gapHot = false; m_propRow = nullptr; m_pressRow = nullptr; m_toggleRow = nullptr; m_replay.reset(); viewport()->update(); }
 
-    // Where in the tree a point is: above a row (its top third), on it (the middle), below it, or in the empty space
-    // A drag that starts outside the tree -- an entry of the property drawer of an analysis (H103): the ghost, the marks and the drop callbacks are those of a drag of a row; what is carried is the panel's
     void beginExternalDrag(const QString& text, const QIcon& icon, const QPoint& global)
     {
         m_ghost = text;
@@ -1243,6 +1261,24 @@ protected:
             e->accept();
             return;
         }
+        m_eyeDrag = false;
+        m_eyeMoved = false;
+        m_eyeKeys.clear();
+        m_eyeShown.clear();
+        m_eyeFirst.clear();
+        m_eyeOverKey.clear();
+        if (e->button() == Qt::LeftButton && !(e->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) && hit && columnAt(e->pos().x()) == COL_EYE &&
+            !hit->icon(COL_EYE).isNull() && eyesDragged)
+        {
+            const bool was = hit->data(COL_EYE, Qt::UserRole).toBool();
+            m_eyeDrag = true;
+            m_eyeKeys << hit->data(COL_NAME, ROLE_KEY).toString();
+            m_eyeFirst << was;
+            m_eyeShown << !was;
+            m_eyeOverKey = m_eyeKeys.first();
+            m_eyeLast = e->pos();
+            m_eyePress = e->pos();
+        }
         QTreeWidget::mousePressEvent(e);
         if (e->button() != Qt::LeftButton) return;
         m_held = true;
@@ -1264,6 +1300,49 @@ protected:
         {
             updateGap(e->pos());
             updateProp(e->pos());
+        }
+        if (m_eyeDrag && (e->buttons() & Qt::LeftButton))
+        {
+            const QPoint from = m_eyeLast, to = e->pos();
+            m_eyeLast = to;
+            const int steps = std::max(1, (std::abs(to.x() - from.x()) + std::abs(to.y() - from.y())) / 4);
+            for (int s = 1; s <= steps; ++s)
+            {
+                const QPoint p(from.x() + (to.x() - from.x()) * s / steps, from.y() + (to.y() - from.y()) * s / steps);
+                QTreeWidgetItem* over = itemAt(p);
+                if (over && (columnAt(p.x()) != COL_EYE || over->icon(COL_EYE).isNull())) over = nullptr;
+                if (!over)
+                {
+                    if (m_eyeMoved) m_eyeOverKey.clear();       // (off the eyes: coming back over one is an entering again; before any other eye was entered, a slip off the eye of the press is no entering)
+                    continue;
+                }
+                const QString overKey = over->data(COL_NAME, ROLE_KEY).toString();
+                if (overKey == m_eyeOverKey) continue;
+                m_eyeOverKey = overKey;
+                if (!m_eyeMoved)
+                {
+                    m_eyeMoved = true;
+                    // (the eye the press was on shows what the press gave it: the row is found again at the place of the press, the tree may have been built anew since)
+                    QTreeWidgetItem* pressed = itemAt(m_eyePress);
+                    if (eyeCrossed && pressed && pressed->data(COL_NAME, ROLE_KEY).toString() == m_eyeKeys.first()) eyeCrossed(pressed, m_eyeShown.first());
+                }
+                int at = m_eyeKeys.indexOf(overKey);
+                if (at < 0)
+                {
+                    m_eyeKeys << overKey;
+                    const bool was = over->data(COL_EYE, Qt::UserRole).toBool();
+                    m_eyeFirst << was;
+                    m_eyeShown << !was;
+                    at = int(m_eyeKeys.size()) - 1;
+                }
+                else m_eyeShown[at] = !m_eyeShown[at];
+                if (eyeCrossed) eyeCrossed(over, m_eyeShown[at]);
+            }
+            if (m_eyeMoved)
+            {
+                e->accept();
+                return;
+            }
         }
         if (m_dragging)
         {
@@ -1325,6 +1404,42 @@ protected:
     void mouseReleaseEvent(QMouseEvent* e) override
     {
         const bool left = e->button() == Qt::LeftButton;
+        if (left && m_eyeDrag)
+        {
+            const bool moved = m_eyeMoved;
+            const QStringList keys = m_eyeKeys;
+            const QList<bool> shown = m_eyeShown, first = m_eyeFirst;
+            m_eyeDrag = false;
+            m_eyeMoved = false;
+            m_eyeKeys.clear();
+            m_eyeShown.clear();
+            m_eyeFirst.clear();
+            m_eyeOverKey.clear();
+            if (moved)
+            {
+                const bool wasBlocked = blockSignals(true);
+                QTreeWidget::mouseReleaseEvent(e);
+                blockSignals(wasBlocked);
+                m_pressRow = nullptr;
+                m_toggleRow = nullptr;
+                if (m_held)
+                {
+                    m_held = false;
+                    if (held) held(false);
+                }
+                // (only the rows whose eye ended in another state than it began in are edited: an eye that the pointer entered twice is back where it was)
+                QStringList changed;
+                QList<bool> states;
+                for (int i = 0; i < keys.size(); ++i)
+                    if (shown.value(i) != first.value(i))
+                    {
+                        changed << keys[i];
+                        states << shown[i];
+                    }
+                if (eyesDragged && !changed.isEmpty()) eyesDragged(changed, states);
+                return;
+            }
+        }
         if (m_dragging && left)
         {
             QTreeWidgetItem* over = nullptr;
@@ -1661,6 +1776,11 @@ private:
     QString m_why;                 // (why the models cannot be dropped where the mouse is)
     QPoint m_pressPos, m_pos;
     bool m_held = false, m_dragging = false;
+    bool m_eyeDrag = false, m_eyeMoved = false;
+    QList<bool> m_eyeShown, m_eyeFirst;
+    QString m_eyeOverKey;                                                       // (the key of the row whose eye the pointer is on, empty when it is on none: a key, never the row, which is gone when the tree is built anew)
+    QPoint m_eyeLast, m_eyePress;                                               // (where the pointer was at the last move: the rows that a quick move jumps over are found along the line; and where the press was)
+    QStringList m_eyeKeys;
     bool m_copy = false, m_pressCtrl = false, m_pressWasSelected = false;
     int m_timer = 0;
     QString m_ghost;
@@ -1835,6 +1955,20 @@ ScenePanel::ScenePanel(QWidget* parent)
         tree->gapEndClicked = [this] { createSectionAtEnd(); };
         tree->gapPlaced = [this](QTreeWidgetItem* row) { placeInsertion(gapKey(row), false); };
         tree->gapEndPlaced = [this] { placeInsertion(QString(), true); };
+        tree->eyeCrossed = [](QTreeWidgetItem* r, bool show) {
+            r->setData(COL_EYE, Qt::UserRole, show);
+            r->setIcon(COL_EYE, eyeIcon(show));
+            r->setToolTip(COL_EYE, show ? T("Hide") : T("Show"));
+            if (show) r->setData(COL_NAME, Qt::ForegroundRole, QVariant());
+            else r->setForeground(COL_NAME, kDim);
+        };
+        tree->eyesDragged = [this](const QStringList& keys, const QList<bool>& shows) {
+            // (the drag holds the KEYS of its rows: the tree was built anew while the button was down, and the rows it crossed are gone; each row found again by its key gets the state that was meant for it)
+            const QList<QTreeWidgetItem*> now = rowsOfKeys(keys);
+            QList<bool> states;
+            for (QTreeWidgetItem* r : now) states << shows.value(keys.indexOf(r->data(COL_NAME, ROLE_KEY).toString()), true);
+            applyEyes(now, states);
+        };
         tree->markRow = [this](bool* end, bool* active) { return insertionRow(end, active); };
         tree->hasProperties = [this](QTreeWidgetItem* row) {
             return row->data(COL_NAME, ROLE_TYPE).toString() == "item" &&
@@ -2049,7 +2183,7 @@ void ScenePanel::setCollapsed(bool c)
 
 void ScenePanel::setScene(const QString& json)
 {
-    static const bool sceneTiming = std::getenv("FIELDES_TIMING") != nullptr;          // (with FIELDES_TIMING the log says where the window thread spends the time of a scene: H90)
+    static const bool sceneTiming = std::getenv("FIELDES_TIMING") != nullptr;
     QElapsedTimer sceneStage;
     sceneStage.start();
     const auto doc = QJsonDocument::fromJson(json.toUtf8());
@@ -2123,7 +2257,7 @@ void ScenePanel::setScene(const QString& json)
     noteLockedInMulti(false);
     // (the shapes of this run are in the viewport already, and a changed shape is a new one: the selected models are
     // lit up again, from the lines they are on now)
-    emit(highlightLines(selectedLines()));
+    lightSelected();
     updateActiveSymmetry();
     updateMultiNote();
     if (sceneTiming) std::fprintf(stderr, "[scene] the rest of setScene took %lld ms\n", static_cast<long long>(sceneStage.restart()));
@@ -2151,6 +2285,7 @@ void ScenePanel::setScene(const QString& json)
         m_afterRun = nullptr;
         QTimer::singleShot(0, this, later);
     }
+    QTimer::singleShot(0, this, [this] { alignPathExtrudeProfiles(); });
 
     // A displayed expression was just given a name: its mode goes on once the variable exists
     if (!m_pending.var.isEmpty())
@@ -2192,7 +2327,7 @@ void ScenePanel::setScene(const QString& json)
         {
             // (a duplicate of several models: the copies are the selection, all of them -- the old models are not)
             for (const QString& more : m_selectNewMore) selectVar(more, true);
-            if (!m_selectNewMore.isEmpty()) emit(highlightLines(selectedLines()));
+            if (!m_selectNewMore.isEmpty()) lightSelected();
             m_selectNew.clear();
             m_selectNewMore.clear();
         }
@@ -2261,16 +2396,15 @@ void ScenePanel::fitRegion()
     int unknown = 0;                // (bodies that are meshed in the region and whose extent is not known: the region cannot be said to hold them.
                                     // A profile or a line is drawn from its points, not meshed: the region has nothing to hold of it)
     auto drawnBody = [](const QString& t) { return t == "solid" || t == "lattice" || t == "import"; };
+    bool hasReference = false;
     for (const auto v : m_scene["items"].toArray())
     {
         const auto it = v.toObject();
+        if (it["callee"].toString() == QLatin1String("reference_image")) hasReference = true;
         if (!it["visible"].toBool() || it["failed"].toBool() || it["kind"].toString() == "failed") continue;
         if (it.contains("displayable") && !it["displayable"].toBool()) continue;
         const QString type = it["type"].toString();
         if (type == "point" || type == "points" || type == "field") continue;
-        // (a surface -- wave_surface, foam_surface -- goes on for ever: its box is whatever the region it is meshed in is, and it moves with the placement; the region followed it and grew at every step -- 20 mm to 137 mm in two small moves --, and
-        // the waves, finer than a cell of that region, were drawn as a flat sheet: the user, 2026-11-04, H128, "The surface ACTUALLY changes wildly in size and its properties just when moved a little".  It does not say how far the region reaches)
-        // (a surface that has a box of its own -- a finite sheet, see Surface(limit, bounds) -- does say how far the region reaches)
         if (it["callee"].toString().endsWith("_surface") && it["bounds"].toArray().size() != 2)
         {
             ++unknown;
@@ -2324,9 +2458,7 @@ void ScenePanel::fitRegion()
         // default one is not what is in the script -- nothing is written on a guess
         return;
     }
-    // (the first scene of a file only grows the region: what the file says is not rewritten just for being larger than its models.  And it
-    // is never made smaller while a model that is drawn has no known extent: the region may be what holds it)
-    const bool allowShrink = m_regionFitted && unknown == 0;
+    const bool allowShrink = (m_regionFitted || m_frameAfterFit) && unknown == 0 && !hasReference;
     m_regionFitted = true;
     bool outside = false;
     // (the default region, when the script sets none: a model that stands exactly on its faces -- a cube from -10 to 10 -- has no surface in it, the mesher finds no change of sign on the
@@ -2363,10 +2495,9 @@ void ScenePanel::fitRegion()
                                     : regionNumber(nhi[k] > hi[k] - (defaultRegion ? 1e-6 : 0.0) ? nhi[k] + room : hi[k], 1));
         }
     }
-    writeRegion(text, nlo, nhi);
+    writeRegion(text, nlo, nhi, !m_frameAfterFit);
     if (m_frameAfterFit)
     {
-        // (H180: the settings of the run that imported the model had the region it started with, and the camera was framed on that; the run that follows has the grown one)
         m_frameAfterFit = false;
         emit(frameRegionNext());
     }
@@ -2374,7 +2505,7 @@ void ScenePanel::fitRegion()
 
 // The call that sets the region, written with the six numbers `text` (a corner at a time: low x y z, high x y z); `nlo` / `nhi` the box of the models, which a region
 // that is made of them (`*roi(...)`) is given as a box.  An edit of the script, like any other: it is made when it is not the same text
-void ScenePanel::writeRegion(const QStringList& text, const double nlo[3], const double nhi[3])
+void ScenePanel::writeRegion(const QStringList& text, const double nlo[3], const double nhi[3], bool silent)
 {
     const auto settings = m_scene["settings"].toObject();
     const auto setBounds = settings["set_bounds"].toObject();
@@ -2413,7 +2544,25 @@ void ScenePanel::writeRegion(const QStringList& text, const double nlo[3], const
     m_lastRegionEdit = replacement;
     m_regionEditClock.start();
     const QList<TextEdit> edits{TextEdit{span[0].toInt() - 1, span[1].toInt(), span[2].toInt() - 1, span[3].toInt(), replacement}};
-    emit(editScriptLive(edits, "Grow the region"));
+    if (!silent || m.hasMatch() || span[0].toInt() != span[2].toInt())          // (a region made of the models is worked out by the script, so it runs)
+    {
+        emit(editScriptLive(edits, "Grow the region"));
+        return;
+    }
+    const QVector3D low(text[0].toFloat(), text[1].toFloat(), text[2].toFloat()), high(text[3].toFloat(), text[4].toFloat(), text[5].toFloat());
+    editFollowed(edits, "Grow the region", [&](QJsonObject& scene, const QVector<int>&) {
+        QJsonObject all = scene["settings"].toObject();
+        QJsonObject bounds = all["bounds"].toObject();
+        bounds["value"] = QJsonArray{QJsonArray{low.x(), low.y(), low.z()}, QJsonArray{high.x(), high.y(), high.z()}};
+        all["bounds"] = bounds;
+        QJsonObject line = all["set_bounds"].toObject();
+        QJsonArray at = line["span"].toArray();
+        at[3] = at[1].toInt() + int(replacement.size());
+        line["span"] = at;
+        all["set_bounds"] = line;
+        scene["settings"] = all;
+    }, true);
+    emit(regionFitted(low, high));
 }
 
 // The region a drag has grown to (the viewport made it live, so that the model that is dragged out of it is never cut off: see View::growRegionForPreview) is written into
@@ -2468,6 +2617,7 @@ void ScenePanel::toggleAutoScale()
 void ScenePanel::clearScene()
 {
     m_regionFitted = false;
+    m_frameAfterFit = false;
     emit(provisionalGizmo(false, QVector3D(), QList<int>()));
     m_scene = QJsonObject();
     m_predicted = false;
@@ -2794,6 +2944,26 @@ void ScenePanel::rebuild()
             row->setData(COL_EYE, Qt::UserRole, visible);
             row->setToolTip(COL_EYE, visible ? T("Hide") : T("Show"));
         }
+        if (!failed && kind == "import" && it.contains("parts"))
+        {
+            const auto importParts = it["parts"].toArray();
+            const int importCurrent = it.contains("index") ? it["index"].toInt() : -1;
+            bool anyPart = false, anyShown = false;
+            for (int k = 0; k < importParts.size(); ++k)
+            {
+                const QJsonObject p = importParts[k].toObject();
+                if (!p["ok"].toBool()) continue;
+                anyPart = true;
+                const QJsonObject boundPart = p.contains("var") ? itemForVar(p["var"].toString()) : QJsonObject();
+                if (!boundPart.isEmpty() ? boundPart["visible"].toBool() : (k == importCurrent && it["visible"].toBool())) anyShown = true;
+            }
+            if (anyPart)
+            {
+                row->setIcon(COL_EYE, eyeIcon(anyShown));
+                row->setData(COL_EYE, Qt::UserRole, anyShown);
+                row->setToolTip(COL_EYE, anyShown ? T("Hide all its parts") : T("Show all its parts"));
+            }
+        }
         // (the assembly -- the import row the parts are nested under -- has no eye: it is the file, not something drawn; each of its
         // parts has its own eye, in its own row below)
 
@@ -2846,7 +3016,7 @@ void ScenePanel::rebuild()
 
         // Delete: its statements go from the script
         row->setIcon(COL_DELETE, deleteIcon());
-        row->setToolTip(COL_DELETE, T("Delete from the script"));
+        row->setToolTip(COL_DELETE, T("Delete from script"));
 
         // Children: parts of an import, inputs of a shape
         const auto parts = it["parts"].toArray();
@@ -3082,6 +3252,12 @@ void ScenePanel::rebuild()
                 const bool name = kind == "var" || kind == "loopvar" || kind == "param" || kind == "uses";
                 row->setToolTip(COL_NAME, T("Locked here: Python is edited in the code editor, not in the tree.") + "\n" +
                                           (name ? T("Click: select it in the code, ready to be replaced by typing.") : T("Click: select it in the code.")) + "\n" + c["text"].toString());
+                if (kind == "hole")          // (the three dots of the block's header: a placeholder row like any other -- a click selects them, typing takes their place)
+                {
+                    row->setIcon(COL_NAME, holeIcon());
+                    row->setForeground(COL_NAME, QColor(0xf0, 0xa0, 0x40));
+                    row->setToolTip(COL_NAME, T("To run the script, write what goes here in %1 (the three dots): click this row to select them in the code editor.").arg(parent->text(COL_NAME)) + "\n" + c["text"].toString());
+                }
                 if (c.contains("children")) addKids(row, c["children"].toArray(), ckey);
             }
         };
@@ -3278,13 +3454,6 @@ void ScenePanel::rebuild()
             if (m_selectOrder.contains(key)) restore << row;
             sectionRows << row;
         }
-        // The faces that select_surface makes (selection_1, selection_2 ...) are listed after the other rows of the top level, in the order of the script among themselves: a face is made of a model and read
-        // by the conditions, and it is not one of the things an analysis takes, so it stands apart at the bottom, and the models, the conditions and the material above it are one block that can be selected
-        // from the top to the bottom (the user, 2026-10-28: "I would put all of the surfaces on the bottom when ordering it").  Only the tree is ordered so: the script keeps its order, a condition needs
-        // the face above it
-        // (H158, GitHub issue #5, 2026-11-08, the user: "I reported that for one specific tutorial section the surfaces should be together. Now all surfaces are always displayed at the bottom for all part at
-        // all times. That is a complete misunderstanding of what the goal was"; expected: "surfaces objects in the model tree to be freely moveable like every other object"): the rows stand in the order of the script,
-        // the faces of select_surface too -- the partition that put them all at the bottom is gone)
         QList<QTreeWidgetItem*> top;
         int s = -1;
         QTreeWidgetItem* in = nullptr;
@@ -3517,9 +3686,6 @@ void ScenePanel::rebuild()
             if (bar && bar->value() == 0 && !m_rebuilding) bar->setValue(scroll);
         });
     }
-    // A placeholder -- what the script needs written in it before it can run -- is always in view: the tree scrolls to the first row that holds one (the rows of a call that is open are many, and the
-    // placeholder of the last of them stood below the edge of the tree, with the note that names it above it: the user, 2026-10-27: "When something needs a placeholder to work, the placeholder should
-    // always be visible, meaning the model tree should scroll so it is in view always").  A row that is in view is not moved
     {
         QString holeKey;
         for (QTreeWidgetItemIterator i(m_tree); *i && holeKey.isEmpty(); ++i)
@@ -3718,7 +3884,17 @@ bool ScenePanel::visibilityEdit(const QJsonObject& it, bool show, QList<TextEdit
             {
                 // (the line is checked to be the line that shows the model: m_lineMismatch says when it is not, and the caller writes nothing)
                 if (!lineIs(L, it["var"].toString(), "display")) return false;
-                edits << TextEdit{L, 0, L, int(t.size()), indentOf(t) + "# hidden: " + t.trimmed()};
+                const QString name = it["var"].toString();
+                for (TextEdit& e : edits)
+                {
+                    if (e.line0 != L || e.line1 != L) continue;
+                    QStringList parts = e.text.split('\n');
+                    if (!namesShown(parts[0]).contains(name) && parts[0].trimmed() != name) continue;
+                    parts[0] = hiddenText(parts[0], name, indentOf(parts[0]));
+                    e.text = parts.join('\n');
+                    return true;
+                }
+                edits << TextEdit{L, 0, L, int(t.size()), hiddenText(t, name, indentOf(t))};
             }
         }
         else if (show && it.contains("hidden_line"))
@@ -3762,7 +3938,6 @@ QList<QJsonObject> ScenePanel::ownedPointsOf(const QJsonObject& owner) const
 {
     QList<QJsonObject> out;
     const QString callee = owner["callee"].toString();
-    // (the bodies made of points too -- morph_polyhedron, morph_body --: the user, 2026-10-29, "just like profile and splines, if you delete it, it should delete all of its points")
     if (callee != "profile" && callee != "polyline" && callee != "spline" && callee != "morph_polyhedron" && callee != "morph_body") return out;
     QSet<QString> seen;
     QList<QPair<QString, QJsonObject>> candidates;
@@ -3774,9 +3949,6 @@ QList<QJsonObject> ScenePanel::ownedPointsOf(const QJsonObject& owner) const
         seen << keyOf(p);
         candidates << qMakePair(name, p);
     }
-    // A point is used when anything else names it -- but not a point that goes with the body too: the image of a point (`p2 = symmetry_image(p1, ...)`) names its original, and it is
-    // deleted with the body, so the original is not used by it (the user, 2026-11-04, H149: "a deleted mirrored morph body should still not leave behind any points": the points p1, p3, p7
-    // and p9 stayed behind, named by the images that were deleted).  The points that go are found until no more are
     QSet<QString> going;
     for (bool changed = true; changed; )
     {
@@ -4028,7 +4200,7 @@ bool ScenePanel::editFollowed(const QList<TextEdit>& edits, const QString& what,
     const QStringList before = m_source().split('\n');
     QElapsedTimer clock;
     clock.start();
-    if (silent) emit(editScriptSilent(edits, what));        // (the viewport has done what the edit says: it is written, and the script is not run for it, H208)
+    if (silent) emit(editScriptSilent(edits, what));
     else emit(editScript(edits, what));
     if (!fits) return false;
     const QStringList after = m_source().split('\n');
@@ -4097,7 +4269,7 @@ bool ScenePanel::editFollowed(const QList<TextEdit>& edits, const QString& what,
             if (!m_rebuildPending) return;              // (a scene made the rows meanwhile)
             rebuild();
             updateMultiNote();
-            emit(highlightLines(selectedLines()));      // (the shapes of the selected rows, by their lines as they are now)
+            lightSelected();      // (the shapes of the selected rows, by their lines as they are now)
             runDeferred();
         });
     }
@@ -4232,7 +4404,7 @@ void ScenePanel::toggleVisible(const QJsonObject& it)
             if (!hiddenRe.match(t).hasMatch())
             {
                 if (!lineIs(L, var, "display")) { refuseOutOfDate(); return; }
-                edits << TextEdit{L, 0, L, int(t.size()), indentOf(t) + "# hidden: " + t.trimmed()};
+                edits << TextEdit{L, 0, L, int(t.size()), hiddenText(t, var, indentOf(t))};
             }
         }
         else if (it.contains("hidden_line"))
@@ -4258,9 +4430,11 @@ void ScenePanel::toggleVisible(const QJsonObject& it)
         QList<QJsonObject> withIt{it};
         addPointsVisibility(it, show, edits, &withIt);
         if (edits.isEmpty()) return;
-        // H208 (the user, 2026-11-14: "When setting a cached object from visible to hidden and back and forth and so on, it is not instant. It should be."): the shape of a statement that is drawn is put away, or
-        // put back with the mesh it has, by the viewport, and the line is written without a run of the script.  Only the plain case: one line (`x` and `# hidden: x`, nothing else moves), one shape.  Anything
-        // else -- a model never drawn since the last run, a shape that is not done, a result -- is the edit and the run it always was
+        if (!show && it.contains("display_line") && edits[0].text.contains('\n'))
+        {
+            emit(editScript(edits, "Hide " + var));
+            return;
+        }
         bool silent = false;
         if (m_fastVisible && withIt.size() == 1 && edits.size() == 1 && edits[0].line0 == edits[0].line1 && (it.contains("display_line") || it.contains("hidden_line")))
             silent = m_fastVisible(edits[0].line0, show);
@@ -4320,8 +4494,6 @@ bool linkedModel(const QJsonObject& it)
     return (it["linked"].toBool() || it["callee"].toString() == "instance") && !it["symmetry_image"].toBool() && it["callee"].toString() != "symmetry_image";
 }
 
-// A linked copy has a scale of its own, as it has a position and a rotation of its own (H174, the user, 2026-11-12: "I also want scale to follow that exclusion rule. So all of the gizmo operations are completely independent
-// for clones") -- except the copy of a profile or a line: it is placed through the images of its points, moved and turned
 bool copyHasNoScale(const QJsonObject& it)
 {
     return linkedModel(it) && (it["type"].toString() == "profile" || it["type"].toString() == "curve");
@@ -4348,10 +4520,6 @@ QString placementDefault(const QString& name)
     return "1";
 }
 
-// The arguments a model's gizmo drags, as (name, text) to write: position and rotation, and scale -- unless the model is a linked copy (only moved and turned) or a symmetry (no scale)
-// Whether any other item of the scene takes this point as an input: the point is part of something (a profile, a spline, a body of points, a field) that makes its rotation and its influence relevant.  A point
-// that nothing uses is only moved: it shows its arrows and nothing else (the user, 2026-11-02: "points should automatically hide their influence and rotation by default. Then, only if they become a part of or are
-// created through an object that makes those gizmos relevant, should they be displayed")
 bool pointIsUsed(const QJsonArray& items, const QJsonObject& p)
 {
     const QString var = p["var"].toString();
@@ -4384,21 +4552,17 @@ QList<QPair<QString, QString>> gizmoArguments(bool scale, bool point = false, bo
     out << qMakePair(QString("position"), position.isEmpty() ? placementDefault("position") : position);
     if (relevant) out << qMakePair(QString("rotation"), placementDefault("rotation"));
     if (scale && relevant) out << qMakePair(QString("scale"), placementDefault("scale"));
+    out << qMakePair(QString("alpha"), placementDefault("alpha"));
     // (a point also has its influence, `point(..., influence=r)`: the number the ring of its gizmo drags -- see curves.Control)
     if (point && relevant) out << qMakePair(QString("influence"), QString("var(1)"));
     return out;
 }
 
-// Whether the call of a point takes an influence, `point(..., influence=r)`: the call of `point` does; a point that is found on a body -- corner_at, circle_center_at, the point a right-click makes --
-// is the body's, has no influence to say, and a call that is given one stops with "unexpected keyword argument 'influence'" (the user, 2026-10-27, a Ctrl+click on a point of the tour's step "Snap one
-// body onto another")
 bool pointTakesInfluence(const QJsonObject& it)
 {
     return it["type"].toString() == "point" && it["callee"].toString() == "point";
 }
 
-// A point that is FOUND on a body -- `corner_at`, `edge_point_at`, `circle_center_at` -- is locked to it: no position, turn or scale to write, but an influence all the same -- the radius of a field made of it,
-// and the ring of its gizmo drags it (the user, 2026-10-28: "EVERY POINT AUTOMATICALLY CHANGES INFLUENCE").  Only the influence is written into its call
 bool foundPointTakesInfluence(const QJsonObject& it)
 {
     const QString c = it["callee"].toString();
@@ -4497,6 +4661,32 @@ void ScenePanel::toggleSelectedVisible()
         if (m.item.contains("displayable") && !m.item["displayable"].toBool()) continue;
         models << m;
     }
+    if (models.isEmpty())
+    {
+        bool done = false;
+        // (the rows themselves: an import row is no "model" of selectedModels() -- it has no variable of its own that the models are made of --, so the list was empty and the key said "select a model")
+        for (QTreeWidgetItem* importRow : m_tree->selectedItems())
+        {
+            if (importRow->data(COL_NAME, ROLE_TYPE).toString() != "item") continue;
+            const QJsonObject importItem = importRow->data(COL_NAME, ROLE_ITEM).toJsonObject();
+            if (importItem["kind"].toString() != "import" || !importItem.contains("parts")) continue;
+            const auto importParts = importItem["parts"].toArray();
+            const int importCurrent = importItem.contains("index") ? importItem["index"].toInt() : -1;
+            QList<bool> shownNow;
+            bool any = false;
+            for (int k = 0; k < importParts.size(); ++k)
+            {
+                const QJsonObject p = importParts[k].toObject();
+                const QJsonObject boundPart = p.contains("var") ? itemForVar(p["var"].toString()) : QJsonObject();
+                const bool shown = p["ok"].toBool() && (!boundPart.isEmpty() ? boundPart["visible"].toBool() : (k == importCurrent && importItem["visible"].toBool()));
+                shownNow << shown;
+                any = any || shown;
+            }
+            for (int k = 0; k < importParts.size(); ++k)
+                if (importParts[k].toObject()["ok"].toBool() && shownNow[k] == any) { showPart(importItem, k, false); done = true; }          // (false: the selection stays on the import row, also for the part that is added after the run of the one before it -- measured in a window: the second part was deferred, set m_selectNew after the clear below and the second press hid one row only)
+        }
+        if (done) { m_selectNew.clear(); return; }
+    }
     if (models.isEmpty()) { notify(T("Select a model that can be drawn first.")); return; }
     // (not all shown: they are all shown; all shown: they are all hidden)
     bool allShown = true;
@@ -4531,6 +4721,109 @@ void ScenePanel::toggleSelectedVisible()
     editFollowed(edits, what, [changed, show](QJsonObject& scene, const QVector<int>& moved) {
         for (const auto& item : changed)
         {
+            const int line = moved.value(item["line"].toInt() - 1, -1) + 1;
+            if (line > 0) patchAt(scene, line, item["var"].toString(), [show](QJsonObject& o) { patchVisible(o, show); });
+        }
+    });
+}
+
+QList<QTreeWidgetItem*> ScenePanel::rowsOfKeys(const QStringList& keys) const
+{
+    QList<QTreeWidgetItem*> out;
+    for (QTreeWidgetItemIterator i(m_tree); *i; ++i)
+    {
+        const QString key = (*i)->data(COL_NAME, ROLE_KEY).toString();
+        if (!key.isEmpty() && keys.contains(key)) out << *i;
+    }
+    return out;
+}
+
+void ScenePanel::applyEyes(const QList<QTreeWidgetItem*>& rows, const QList<bool>& shows)
+{
+    if (sceneIsStale())
+    {
+        QStringList keys;
+        for (QTreeWidgetItem* r : rows) keys << r->data(COL_NAME, ROLE_KEY).toString();
+        if (deferEdit([this, keys, shows] {
+                // (the rows are found again by their keys, each with the state that was meant for it)
+                const QList<QTreeWidgetItem*> now = rowsOfKeys(keys);
+                QList<bool> states;
+                for (QTreeWidgetItem* r : now) states << shows.value(keys.indexOf(r->data(COL_NAME, ROLE_KEY).toString()), true);
+                applyEyes(now, states);
+            }, T("showing or hiding the models"))) return;
+    }
+    QList<QJsonObject> plain;
+    QList<bool> plainShow;
+    QList<QTreeWidgetItem*> own;
+    QList<bool> ownShow;
+    for (int i = 0; i < rows.size(); ++i)
+    {
+        QTreeWidgetItem* r = rows[i];
+        const bool show = shows.value(i, true);
+        const QString type = r->data(COL_NAME, ROLE_TYPE).toString();
+        const QJsonObject it = r->data(COL_NAME, ROLE_ITEM).toJsonObject();
+        const bool ownEye = type != "item" || it["kind"].toString() == "import";
+        if (ownEye || it.isEmpty())
+        {
+            own << r;
+            ownShow << show;
+        }
+        else if (it["visible"].toBool() != show)
+        {
+            plain << it;
+            plainShow << show;
+        }
+    }
+    for (int i = 0; i < own.size(); ++i)
+    {
+        QTreeWidgetItem* r = own[i];
+        // (the drag showed the new state on this eye already: the click flips it, so it is put back first)
+        const bool current = !ownShow[i];
+        r->setData(COL_EYE, Qt::UserRole, current);
+        r->setIcon(COL_EYE, eyeIcon(current));
+        m_clickMods = Qt::NoModifier;
+        onItemClicked(r, COL_EYE);
+    }
+    if (plain.isEmpty()) return;
+    QList<TextEdit> edits;
+    QStringList shownNames, hiddenNames;
+    QList<QJsonObject> changed;
+    QList<bool> changedShow;
+    bool followable = true;
+    m_lineMismatch.clear();
+    for (int i = 0; i < plain.size(); ++i)
+    {
+        const QJsonObject& item = plain[i];
+        if (visibilityEdit(item, plainShow[i], edits))
+        {
+            (plainShow[i] ? shownNames : hiddenNames) << (item.contains("var") ? item["var"].toString() : item["label"].toString());
+            changed << item;
+            changedShow << plainShow[i];
+            followable = followable && item.contains("var");
+        }
+    }
+    for (int i = 0; i < plain.size(); ++i)
+    {
+        addPointsVisibility(plain[i], plainShow[i], edits, &changed);
+        while (changedShow.size() < changed.size()) changedShow << plainShow[i];       // (the points that a model carries go with the state of the model)
+    }
+    if (!m_lineMismatch.isEmpty()) { refuseOutOfDate(); return; }
+    if (edits.isEmpty()) return;
+    m_prepareAgain = true;
+    QStringList parts;
+    if (!shownNames.isEmpty()) parts << T("Show %1").arg(shownNames.join(", "));
+    if (!hiddenNames.isEmpty()) parts << T("Hide %1").arg(hiddenNames.join(", "));
+    const QString what = parts.join("; ");
+    if (!followable)
+    {
+        emit(editScript(edits, what));
+        return;
+    }
+    editFollowed(edits, what, [changed, changedShow](QJsonObject& scene, const QVector<int>& moved) {
+        for (int i = 0; i < changed.size(); ++i)
+        {
+            const auto& item = changed[i];
+            const bool show = changedShow.value(i, true);
             const int line = moved.value(item["line"].toInt() - 1, -1) + 1;
             if (line > 0) patchAt(scene, line, item["var"].toString(), [show](QJsonObject& o) { patchVisible(o, show); });
         }
@@ -4668,7 +4961,7 @@ void ScenePanel::applyModes(const QList<QJsonObject>& targets, const QString& ne
         changed << t;
         if (next != "never" && (!placementHasNumbers(t) || pointLacksInfluence(t)) && !t["no_gizmo"].toBool() && !t.contains("locked") && t["visible"].toBool() && !t["failed"].toBool() && !t["reassigned"].toBool())
         {
-            if (placementEdits(t, gizmoArguments(!copyHasNoScale(t) && !symmetryModel(t), pointTakesInfluence(t), !pointTakesInfluence(t) || pointIsUsed(m_scene["items"].toArray(), t), positionDefault(t)), QStringList(), edits, imports)) names << t["var"].toString();
+            if (placementEdits(t, gizmoArguments(!copyHasNoScale(t) && !symmetryModel(t), pointTakesInfluence(t), !pointTakesInfluence(t) || pointIsUsed(m_scene["items"].toArray(), t), positionDefault(atDrawnMiddle(t))), QStringList(), edits, imports)) names << t["var"].toString();
         }
     }
     if (changed.isEmpty()) return;
@@ -4789,9 +5082,6 @@ bool ScenePanel::placementHasNumbers(const QJsonObject& target)
     return target["placement"].toObject()["has_numbers"].toBool();
 }
 
-// Every point changes its influence with the ring of its gizmo -- the radius of the field it is the point of, the strength a spline leaves it with -- and its scale is only for the points of a path (the user,
-// 2026-10-28: "EVERY POINT AUTOMATICALLY FUCKING CHANGES INFLUENCE AND SCALE IS ONLY CHANGABLE FOR FUCKING PATH EXTRUDE POINTS").  The number is written when the point is selected: a point that has its
-// position, rotation and scale written already -- the point a menu makes, a point of an older script -- got none, and its ring dragged the scale
 bool ScenePanel::pointLacksInfluence(const QJsonObject& target) const
 {
     if (!pointTakesInfluence(target) && !foundPointTakesInfluence(target)) return false;
@@ -4897,8 +5187,6 @@ bool ScenePanel::placementEdits(const QJsonObject& target, const QList<QPair<QSt
     if (statement && !lineIs(pl["line"].toInt() - 1, var, "place")) return false;
     QStringList fresh;                                      // (the arguments that are not in the text yet)
     static const QString kNumber = QStringLiteral(R"([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)");
-    // A point that says its influence already -- `point(x, y, z, influence=3)` -- keeps the one keyword it has: the number becomes a var() with its value (the ring of the gizmo drags it), and a
-    // second `influence=` is not written (a call with two stops with a SyntaxError: the user's point, 2026-10-28)
     auto influenceWritten = [&]() {
         const QJsonArray call = pl["call"].toArray();
         if (call.size() != 4) return false;
@@ -4915,13 +5203,18 @@ bool ScenePanel::placementEdits(const QJsonObject& target, const QList<QPair<QSt
     };
     for (const auto& s : set)
     {
+        if (s.first == QLatin1String("alpha") && !written.contains(s.first))
+        {
+            bool own = false;
+            for (const auto& row : target["args"].toArray())
+                if (row.toObject()["param"].toString() == QLatin1String("alpha") && !row.toObject()["default"].toBool()) own = true;
+            if (own) continue;
+        }
         if (written.contains(s.first))
         {
             const auto span = written[s.first].toObject()["span"].toArray();
             if (span.size() == 4)
             {
-                // What is written there is what the argument is: numbers that are typed -- `position=(-1, -1, 1)` -- become the numbers of the gizmo with their values kept, `(var(-1), var(-1), var(1))`,
-                // and not the defaults (the position would be lost: the user's pyramid, 2026-10-28); numbers that are var()s already stay
                 QString text = s.second;
                 const int l0 = span[0].toInt() - 1, c0 = span[1].toInt(), l1 = span[2].toInt() - 1, c1 = span[3].toInt();
                 if (l0 == l1 && c1 > c0)
@@ -4934,8 +5227,6 @@ bool ScenePanel::placementEdits(const QJsonObject& target, const QList<QPair<QSt
                     const auto o = one.match(old);
                     const auto two = pair.match(old);
                     if (t.hasMatch()) text = "(var(" + t.captured(1) + "), var(" + t.captured(2) + "), var(" + t.captured(3) + "))";
-                    // (a 2D shape is made with `position=(x, y)`, the place where the ray under the cursor meets z = 0: the two numbers keep their values and z is 0, or the shape would jump to the origin
-                    // the moment it is selected -- the user, 2026-11-04: "they get teleported to origin right after getting placed")
                     else if (two.hasMatch() && s.first == "position") text = "(var(" + two.captured(1) + "), var(" + two.captured(2) + "), var(0))";
                     else if (o.hasMatch() && s.first == "scale") text = "(var(" + o.captured(1) + "), var(" + o.captured(1) + "), var(" + o.captured(1) + "))";
                 }
@@ -4988,9 +5279,6 @@ void ScenePanel::writePlacement(const QJsonObject& target, const QString& argume
     if (deferItems({target}, T("writing the placement"), [this, argument](const QList<QJsonObject>& f) { writePlacement(f[0], argument); })) return;
     if (!target.contains("var") || target["failed"].toBool() || target["reassigned"].toBool()) return;
     const QString var = target["var"].toString();
-    // An operation that carries parts (a union, a difference, a shell ...) has no position, rotation or scale that is only its own: it stands where the models it is made of put it, and moving, turning or
-    // scaling it does the same to them (H93, the one global position and the link, in the background).  A click on one of its dimmed placement rows would write a placement of its own and end that
-    // link, so it says so and writes nothing; what is written already stays as it is
     if (target["carried"].toBool() && argument != "alpha" && target["placement"].toObject()["args"].toObject().isEmpty())
     {
         notify(T("%1 stands where the models it is made of put it: moving, turning or scaling it moves them. Drag its gizmo, or change the position of one of its parts.").arg(var));
@@ -4998,7 +5286,7 @@ void ScenePanel::writePlacement(const QJsonObject& target, const QString& argume
     }
     QList<QPair<QString, QString>> wanted;
     if (argument == "alpha") wanted << qMakePair(QString("alpha"), placementDefault("alpha"));
-    else wanted = gizmoArguments(!copyHasNoScale(target) && !symmetryModel(target), pointTakesInfluence(target), !pointTakesInfluence(target) || pointIsUsed(m_scene["items"].toArray(), target), positionDefault(target));
+    else wanted = gizmoArguments(!copyHasNoScale(target) && !symmetryModel(target), pointTakesInfluence(target), !pointTakesInfluence(target) || pointIsUsed(m_scene["items"].toArray(), target), positionDefault(atDrawnMiddle(target)));
     // (what is written stays as it is: only what is missing is added)
     const QJsonObject written = target["placement"].toObject()["args"].toObject();
     QList<QPair<QString, QString>> fresh;
@@ -5014,6 +5302,39 @@ void ScenePanel::writePlacement(const QJsonObject& target, const QString& argume
     m_editPending = true;
     m_editClock.start();
     emit(editScript(edits, "Place " + var));
+}
+
+void ScenePanel::alignPathExtrudeProfiles()
+{
+    if (!m_support || !m_source || m_textUnreadable || !m_scene["run_done"].toBool() || m_scene["errored"].toBool()) return;
+    // (a drag of the hand writes the numbers it moves: the profile is not touched under it, and is put on the path when the button is let go)
+    if (QApplication::mouseButtons() != Qt::NoButton)
+    {
+        QTimer::singleShot(150, this, [this] { alignPathExtrudeProfiles(); });
+        return;
+    }
+    const QString source = m_source();
+    const QString md5 = md5Hex(source);
+    if (m_scene["source_md5"].toString() != md5 || md5 == m_alignedMd5) return;
+    m_alignedMd5 = md5;
+    if (!source.contains("path_extrude")) return;
+    QJsonObject request;
+    request["op"] = "path_extrude_profile_align";
+    request["source"] = source;
+    QString error;
+    const QString answer = m_support("profile_edit", QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)), &error);
+    if (answer.isEmpty()) return;
+    const QJsonObject doc = QJsonDocument::fromJson(answer.toUtf8()).object();
+    QList<TextEdit> edits;
+    for (const auto v : doc["edits"].toArray())
+    {
+        const auto a = v.toArray();
+        if (a.size() == 5) edits << TextEdit{a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toString()};
+    }
+    if (edits.isEmpty()) return;
+    m_editPending = true;
+    m_editClock.start();
+    emit(editScript(edits, doc["label"].toString()));
 }
 
 void ScenePanel::patchGizmoModes()
@@ -5051,8 +5372,6 @@ int ScenePanel::gizmoModeOfLine(int line0) const
 {
     const int own = m_modeByLine.value(line0, -1);
     if (own == 1) return own;                       // (a gizmo that its button hides stays hidden)
-    // The point an open field is made of shows its gizmo as long as the field is open -- that is how the field is controlled: the ring is its radius (the user, 2026-10-28: "opening a field that is attached to a
-    // point should automatically also show the gizmo of the point. Because thats how you control it")
     if (!m_openFieldKeys.isEmpty())
         for (const Model& m : fieldPointModels())
             if (linesOf(m.item).contains(line0)) return 2;           // (the lines that display the point: the shape of it is known by the one that shows it)
@@ -5407,21 +5726,8 @@ void ScenePanel::extrudeSelected()
         notify(T("Extrude pulls a 2D shape into a solid: select a 2D shape first (a circle, a rectangle, a triangle, a polygon, a profile ...); with a path selected as well, the shape is swept along it."));
         return;
     }
-    // (how far it is pulled: about the size of the shape, a round number -- the menu makes it of the scale it was opened at)
-    double scale = 10.0;
-    const QList<Model> operands = operandsFor(-1);
-    if (!operands.isEmpty())
-    {
-        const QJsonArray box = operands[0].item["bounds"].toArray();
-        if (box.size() == 2)
-        {
-            const QJsonArray lo = box[0].toArray(), hi = box[1].toArray();
-            double extent = 0.0;
-            for (int k = 0; k < 3 && k < lo.size() && k < hi.size(); ++k) extent = std::max(extent, hi[k].toDouble() - lo[k].toDouble());
-            if (extent > 1e-6) scale = extent;
-        }
-    }
-    createFromMenu("operation", "extrude", QVector3D(0, 0, 0), scale, -1, m_generation);
+    // (how far it is pulled: createFromMenu makes it of the size of the shape, 10 where it has none)
+    createFromMenu("operation", "extrude", QVector3D(0, 0, 0), 10.0, -1, m_generation);
 }
 
 int ScenePanel::selectedModelLine() const
@@ -5544,9 +5850,6 @@ void ScenePanel::snapSelected()
     if (!stay.isEmpty()) notify(T("%1 stay where they were: their place is not written as numbers, so they did not go with the body.").arg(stay.join(", ")));
 }
 
-// O: with a model and a point selected, the point is the new origin of the model (the user, 2026-10-28: "If you select an object and a point, you set the new origin of an object to that point (while the object
-// stays in place)").  The origin is the point the model is turned and scaled about and where its gizmo sits: `origin=` of its call.  The program of the script works the numbers out (origin_placement): the
-// position is made up for when the model is turned or scaled, so that it does not move
 void ScenePanel::setOriginFromSelection()
 {
     if (deferEdit([this] { setOriginFromSelection(); }, T("setting the origin of a model"))) return;
@@ -5554,7 +5857,6 @@ void ScenePanel::setOriginFromSelection()
     int bodies = 0, points = 0;
     for (const Model& m : selectedModels())
     {
-        // (a point of any kind: one made by point(...), and one found on a body -- corner_at, circle_center_at ... -- as the one in the user's picture, 2026-10-28: a model and the corner_at point on it)
         if (m.item["type"].toString() == "point") { point = m.item; ++points; }
         else { body = m.item; ++bodies; }
     }
@@ -5939,8 +6241,6 @@ void ScenePanel::linkModels(const QList<QJsonObject>& selected)
             return QString();
         };
         QString move = tupleOf("position"), rotate = tupleOf("rotation"), scaleText = tupleOf("scale");
-        // (a body of points is placed by its points: it has no placement of its own, and the clone starts where it is -- the middle of its box, the position a model without one has, see the rows of the tree -- with a gizmo
-        // of its own that moves, turns and scales it from there: H174, the user, 2026-11-12, "that copy moves together with the original, meaning the are always on top of each other")
         const bool pointsBody = it["callee"].toString() == "morph_body" || it["callee"].toString() == "morph_polyhedron";
         if (pointsBody && (move.isEmpty() || rotate.isEmpty()))
         {
@@ -6166,8 +6466,6 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
         QSet<QString> gone;
         for (const auto& o : all) gone << keyOf(o);
         QList<QJsonObject> points;
-        // (a point named only by a point that goes too -- the original of an image: `p2 = symmetry_image(p1, ...)` names p1, and goes with the body -- goes as well: the pass is made again until
-        // no point more goes, whatever the order the body lists them in; the user, 2026-11-04, H149, "a deleted mirrored morph body should still not leave behind any points")
         for (bool again = true; again; )
         {
         again = false;
@@ -6204,8 +6502,6 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
         for (const auto& o : all) gone << keyOf(o);
         for (int i = 0; i < all.size(); ++i)
         {
-            // H154 ("sometimes deleted points did not delete their partner"): a point that is the IMAGE of another (`p2 = symmetry_image(p1, ...)`) goes with its original as the original goes with its images --
-            // a pair of mirrored points is one thing to delete.  (The symmetry it names is no point and stays)
             if (all[i]["callee"].toString() == "symmetry_image" || all[i]["symmetry_image"].toBool())
             {
                 for (const QString& name : directInputs(all[i]))
@@ -6257,13 +6553,12 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
             return;
         }
     }
+    QList<int> sharedLines;
     QList<QPair<int, int>> ranges;                  // 0-based, inclusive
     QStringList names;
     for (const auto& o : all)
     {
         ranges << qMakePair(o["line"].toInt() - 1, o["end_line"].toInt() - 1);
-        // The faces of a morph shape are a list in a region of their own above its call (`# fieldes-internal: begin` ... `end`, `body_faces = [...]`): it goes with the body, or it would stay
-        // behind with nothing to belong to (the user, 2026-11-02, task H67)
         if ((o["callee"].toString() == "morph_polyhedron" || o["callee"].toString() == "morph_body") && o.contains("var"))
         {
             const QStringList text = m_source ? m_source().split('\n') : QStringList();
@@ -6279,7 +6574,12 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
                 if (first >= 0 && ours) ranges << qMakePair(first, last);
             }
         }
-        if (o.contains("display_line")) ranges << qMakePair(o["display_line"].toInt() - 1, o["display_line"].toInt() - 1);
+        if (o.contains("display_line"))
+        {
+            const int L = o["display_line"].toInt() - 1;
+            if (namesShown(lineText(L)).isEmpty()) ranges << qMakePair(L, L);
+            else sharedLines << L;
+        }
         if (o.contains("hidden_line")) ranges << qMakePair(o["hidden_line"].toInt() - 1, o["hidden_line"].toInt() - 1);
         for (const char* key : {"gizmo", "handles", "cache", "cache_off", "locked", "custom_resolution"})
         {
@@ -6291,6 +6591,15 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
         {
             if (o.contains(key) && !names.contains(o[key].toString())) names << o[key].toString();
         }
+    }
+    QHash<int, QString> shared;
+    for (int L : sharedLines)
+    {
+        const QString t = lineText(L);
+        QStringList left = namesShown(t);
+        for (const auto& n : names) left.removeAll(n);
+        if (left.isEmpty()) ranges << qMakePair(L, L);
+        else shared[L] = indentOf(t) + left.join(", ");
     }
     std::sort(ranges.begin(), ranges.end());
     QList<QPair<int, int>> merged;
@@ -6330,6 +6639,8 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
         }
     }
 
+    for (auto line = shared.constBegin(); line != shared.constEnd(); ++line) rewritten << qMakePair(line.key(), line.key());
+
     // Does the rest of the script still use what is deleted?
     const QStringList lines = m_source ? m_source().split('\n') : QStringList();
     QStringList users;
@@ -6363,7 +6674,7 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
         if (box.exec() != QMessageBox::Yes) return;
     }
 
-    if (!rewire.edits.isEmpty())
+    if (!rewire.edits.isEmpty() || !shared.isEmpty())
     {
         // One edit: the models that were made of what goes are rewritten, and the lines of what goes are dropped
         const QStringList before = m_source ? m_source().split('\n') : QStringList();
@@ -6373,6 +6684,8 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
         QStringList targets;
         QHash<QString, int> newLength;
         QString why;
+        for (auto line = shared.constBegin(); line != shared.constEnd(); ++line)
+            if (line.key() >= 0 && line.key() < staged.size()) staged[line.key()] = line.value();
         if (!wireStage(rewire, staged, &targets, &newLength, &why))
         {
             notify(why);
@@ -6393,10 +6706,6 @@ void ScenePanel::deleteItems(const QList<QJsonObject>& items, bool automatic)
     editFollowed(edits, "Delete " + what, [](QJsonObject&, const QVector<int>&) {});
 }
 
-// An edge that can no longer follow its object (edge_at gave up: the model says `lost`, see features._lost_line -- the short line in the warning colour) is taken out of the script, the models
-// that were made of it have a placeholder where it was, and a message says so (the user, 2026-11-03: "I dont want a dud edge to stay and want it instead to get auto deleted from the file,
-// replacing references to it with placeholders and ensuring that no errors occur in the file. When that happens a popup will appear ... dont show again").  Only when an edit is done: the
-// scene of a finished run holds the lost edge, no mouse button is down, and a moment later it is still lost -- an edge that collapses in the middle of a drag and comes back is not touched
 void ScenePanel::scheduleLostEdges()
 {
     scheduleBodyPositions();
@@ -6433,7 +6742,7 @@ void ScenePanel::removeLostEdges()
     deleteItems(lost, true);
     if (!m_autoDeleted) return;                        // (something else in the script still uses it: it stays, nothing is written)
     if (qEnvironmentVariableIsSet("FIELDES_AUTOMATION") || !isVisible()) return;
-    QSettings settings("FielDes", "FielDes");
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope, "FielDes", "FielDes");
     if (!settings.value("notify/lostEdges", true).toBool()) return;
     QMessageBox box(QMessageBox::Information, T("Edge removed"),
                     names.size() == 1 ? T("The edge %1 can no longer follow its object after this change, so it was removed from the script.").arg(names[0])
@@ -6443,7 +6752,7 @@ void ScenePanel::removeLostEdges()
     auto* again = new QCheckBox(T("Don't show this again"), &box);
     box.setCheckBox(again);
     box.exec();
-    if (again->isChecked()) settings.setValue("notify/lostEdges", false);       // (Settings > Tell me when an edge is removed turns it on again)
+    if (again->isChecked()) settings.setValue("notify/lostEdges", false);       // (Settings > Edge removal notice turns it on again)
 }
 
 void ScenePanel::removeGizmo(const QJsonObject& target)
@@ -6566,27 +6875,64 @@ void ScenePanel::importMenu(const QJsonObject& it, const QPoint& global)
         {"tessellate", T("Tessellate"),
          T("Every part as the exact triangles of its faces, made a distance field (any free-form shape, any thin wall).")},
     };
-    auto way = menu->addMenu(T("Import as"));
-    way->setToolTipsVisible(true);
-    for (const Way& w : ways)
+    // (how a STEP file is read: a mesh file is its triangles, whatever the function)
+    if (isStepImport(it))
     {
-        const QString func = w.func;
-        auto a = way->addAction(w.title, this, [=] {
-            const auto c = it["call"].toArray();
-            if (c.size() != 4 || func == current) return;
-            QList<TextEdit> edits;
-            // (the function's name at the start of the call: its other arguments -- the file, rev=, units= -- stay)
-            edits << TextEdit{c[0].toInt() - 1, c[1].toInt(), c[0].toInt() - 1, c[1].toInt() + int(current.size()), func};
-            emit(editScript(edits, "Import " + it["label"].toString() + " as " + func));
+        auto way = menu->addMenu(T("Import as"));
+        way->setToolTipsVisible(true);
+        for (const Way& w : ways)
+        {
+            const QString func = w.func;
+            auto a = way->addAction(w.title, this, [=] {
+                const auto c = it["call"].toArray();
+                if (c.size() != 4 || func == current || !m_support || !m_source) return;
+                const QJsonObject ask{{"source", m_source()}, {"call", c}, {"func", func}};
+                QString error;
+                const QJsonObject made = QJsonDocument::fromJson(m_support("import_as", QString::fromUtf8(QJsonDocument(ask).toJson(QJsonDocument::Compact)), &error).toUtf8()).object();
+                if (!made.contains("text"))
+                {
+                    QMessageBox::information(this, T("Import as"), error);
+                    return;
+                }
+                QList<TextEdit> edits;
+                edits << TextEdit{c[0].toInt() - 1, c[1].toInt(), c[2].toInt() - 1, c[3].toInt(), made["text"].toString()};
+                emit(editScript(edits, "Import " + it["label"].toString() + " as " + func));
+            });
+            a->setCheckable(true);
+            a->setChecked(func == current);
+            a->setToolTip(w.tip);
+        }
+    }
+    const QString file = it["path"].toString();
+    const QString suffix = QFileInfo(file).suffix().toLower();
+    // (an import of a file is a list of its parts, so its row knows its name as `list_var`; an import of one part as `var`)
+    if (m_support && m_source && (it.contains("var") || it.contains("list_var")) && isMeshImport(it))
+    {
+        const QString var = it.contains("var") ? it["var"].toString() : it["list_var"].toString();
+        auto points = menu->addAction(T("Make editable points"), this, [=] {
+            const bool unitless = !(suffix == "3mf" || suffix == "glb" || suffix == "gltf" || suffix == "fbx" || suffix == "dxf");
+            const QJsonObject ask{{"path", file}, {"name", var + "_points"}, {"file_units", unitless ? QJsonValue(QStringLiteral("mm")) : QJsonValue()}};
+            QString error;
+            const QJsonObject made = QJsonDocument::fromJson(m_support("import_editable", QString::fromUtf8(QJsonDocument(ask).toJson(QJsonDocument::Compact)), &error).toUtf8()).object();
+            if (!made.contains("text"))
+            {
+                QMessageBox::information(this, T("Make editable points"), made.contains("reason") ? made["reason"].toString() : error);
+                return;
+            }
+            QStringList block;
+            for (const QString& line : made["text"].toString().split('\n'))
+                if (!line.trimmed().startsWith("view.set_")) block << line;         // (the script's settings stay as they are)
+            const QStringList now = m_source().split('\n');
+            const int last = now.size() - 1;
+            const int col = now.isEmpty() ? 0 : int(now.last().length());
+            emit(editScript({TextEdit{last, col, last, col, "\n" + block.join('\n')}}, "Make editable points of " + var));
         });
-        a->setCheckable(true);
-        a->setChecked(func == current);
-        a->setToolTip(w.tip);
+        points->setToolTip(T("A body of points of this mesh below the import: every corner is a point in the script, with its gizmo"));
     }
     menu->addSeparator();
     menu->addAction(T("Reimport the file"), this, [=] { reimport(it); });
-    menu->addAction(T("Reset (clear the cache and handle edits)"), this, [=] { resetImport(it, true); });
-    menu->addAction(T("Delete from the script"), this, [=] { deleteItem(it); });
+    menu->addAction(T("Reset"), this, [=] { resetImport(it, true); });
+    menu->addAction(T("Delete from script"), this, [=] { deleteItem(it); });
     menu->popup(global);
 }
 
@@ -6737,9 +7083,9 @@ QString ScenePanel::spanText(const QJsonArray& s) const
     return out + "\n" + lineText(l1).left(c1);
 }
 
-void ScenePanel::showPart(const QJsonObject& imp, int part)
+void ScenePanel::showPart(const QJsonObject& imp, int part, bool select)
 {
-    if (deferItems({imp}, T("showing the part"), [this, part](const QList<QJsonObject>& f) { showPart(f[0], part); })) return;
+    if (deferItems({imp}, T("showing the part"), [this, part, select](const QList<QJsonObject>& f) { showPart(f[0], part, select); })) return;
     const auto parts = imp["parts"].toArray();
     if (part < 0 || part >= parts.size() || !parts[part].toObject()["ok"].toBool())
     {
@@ -6767,8 +7113,11 @@ void ScenePanel::showPart(const QJsonObject& imp, int part)
     QList<TextEdit> edits;
     edits << TextEdit{L, int(t.size()), L, int(t.size()),
                       QString("\n%1 = %2[%3][0]\n%1").arg(name).arg(list).arg(part)};
-    m_selectNew = name;                 // (it is a model of the script now, and the selected one: ready to be dragged)
-    m_selectNewTries = 0;
+    if (select)
+    {
+        m_selectNew = name;             // (it is a model of the script now, and the selected one: ready to be dragged)
+        m_selectNewTries = 0;
+    }
     emit(editScript(edits, "Add part " + QString::number(part)));
 }
 
@@ -6814,11 +7163,15 @@ void ScenePanel::expandTo(QTreeWidgetItem* row)
 void ScenePanel::select(QTreeWidgetItem* row, bool focus)
 {
     if (!row) return;
+    auto light = [this](const QList<int>& own)
+    {
+        QList<int> madeOf;
+        const QList<int> lit = withParts(own, &madeOf);
+        emit(highlightLines(lit, madeOf));
+    };
     m_selectedKey = row->data(COL_NAME, ROLE_KEY).toString();
     const QString type = row->data(COL_NAME, ROLE_TYPE).toString();
     const auto it = row->data(COL_NAME, ROLE_ITEM).toJsonObject();
-    // (the point he used last: a point made by a surface drag is of its type -- corner, spline, round or sphere -- and not of a base default: the user, 2026-11-03, "When creating a new point via surface dragging
-    // that point should be of the type of the last point that has been interacted with, instead of a base default")
     if ((it["type"].toString() == "point" || it["callee"].toString() == "point") && it.contains("var") && !it["var"].toString().isEmpty()) m_lastPointVar = it["var"].toString();
 
     if (type == "setting" || type == "section")
@@ -6934,7 +7287,7 @@ void ScenePanel::select(QTreeWidgetItem* row, bool focus)
         }
         if (it.contains("index") && it["index"].toInt() == k) lines = linesOf(it);
         emit(goToLine(line));
-        emit(highlightLines(lines));
+        light(lines);
         if (focus)
         {
             const auto b = p["bounds"].toArray();
@@ -6954,12 +7307,12 @@ void ScenePanel::select(QTreeWidgetItem* row, bool focus)
         // call it is in, and the model it stands for is lit up
         const QJsonObject ref = itemBefore(row->data(COL_NAME, ROLE_PART).toString(), it["line"].toInt());
         emit(goToLine(it["line"].toInt() - 1));
-        emit(highlightLines(ref.isEmpty() ? QList<int>() : linesOf(ref)));
+        light(ref.isEmpty() ? QList<int>() : linesOf(ref));
         if (focus && !ref.isEmpty()) focusOn(ref);
         return;
     }
     emit(goToLine(it["line"].toInt() - 1));
-    emit(highlightLines(linesOf(it)));
+    light(linesOf(it));
     if (focus)
     {
         focusOn(it);
@@ -6992,6 +7345,22 @@ void ScenePanel::onItemClicked(QTreeWidgetItem* row, int column)
             const bool toggles = p.contains("var") || (it.contains("index") && it["index"].toInt() == k);
             showPart(it, k);
             if (toggles) flipEye(row);
+        }
+        else if (it["kind"].toString() == "import" && it.contains("parts"))
+        {
+            const bool hide = row->data(COL_EYE, Qt::UserRole).toBool();
+            flipEye(row);
+            const auto importParts = it["parts"].toArray();
+            const int importCurrent = it.contains("index") ? it["index"].toInt() : -1;
+            for (int k = 0; k < importParts.size(); ++k)
+            {
+                const QJsonObject p = importParts[k].toObject();
+                if (!p["ok"].toBool()) continue;
+                const QJsonObject boundPart = p.contains("var") ? itemForVar(p["var"].toString()) : QJsonObject();
+                const bool shown = !boundPart.isEmpty() ? boundPart["visible"].toBool() : (k == importCurrent && it["visible"].toBool());
+                if (shown == hide) showPart(it, k, false);
+            }
+            m_selectNew.clear();            // (the import row stays the selected one, as for the key)
         }
         else if (type == "bcgroup")
         {
@@ -7102,10 +7471,30 @@ void ScenePanel::onItemClicked(QTreeWidgetItem* row, int column)
         toggleAutoScale();
         return;
     }
-    // Ctrl or Shift: the selection grew or shrank (the tree did that itself, onSelectionChanged lit the shapes up);
-    // the editor and the camera stay where they are
-    if (mods & (Qt::ControlModifier | Qt::ShiftModifier)) return;
+    if (mods & (Qt::ControlModifier | Qt::ShiftModifier))
+    {
+        if (column == COL_NAME && row->isSelected()) showClicked(row);
+        return;
+    }
+    if (column == COL_NAME) showClicked(row);
     select(row, true);
+}
+
+void ScenePanel::showClicked(QTreeWidgetItem* row)
+{
+    const QString type = row->data(COL_NAME, ROLE_TYPE).toString();
+    const auto it = row->data(COL_NAME, ROLE_ITEM).toJsonObject();
+    QJsonObject clicked;
+    if (type == "item") clicked = it;
+    else if (type == "dep") clicked = itemForVar(row->data(COL_NAME, ROLE_PART).toString());
+    else if (type == "part")
+    {
+        const auto p = it["parts"].toArray()[row->data(COL_NAME, ROLE_PART).toInt()].toObject();
+        if (p.contains("var")) clicked = itemForVar(p["var"].toString());
+    }
+    if (clicked.contains("var") && clicked["kind"].toString() == "shape" && !clicked["visible"].toBool() && !clicked["failed"].toBool() && clicked["type"].toString() != "field" &&
+        (!clicked.contains("displayable") || clicked["displayable"].toBool()))
+        toggleVisible(clicked);                 // (the rows are made again a moment later, not inside this click: `row` stays good, see editFollowed)
 }
 
 void ScenePanel::onItemDoubleClicked(QTreeWidgetItem* row, int column)
@@ -7151,7 +7540,7 @@ void ScenePanel::onContextMenu(const QPoint& pos)
             auto menu = new QMenu(this);
             menu->setAttribute(Qt::WA_DeleteOnClose);
             menu->setToolTipsVisible(true);
-            auto add = menu->addAction(imp.contains("index") ? T("Use this part") : T("Add to the script"), this, [=] {
+            auto add = menu->addAction(imp.contains("index") ? T("Use this part") : T("Add to script"), this, [=] {
                 if (imp.contains("index")) switchPart(imp, k);
                 else showPart(imp, k);
             });
@@ -7166,7 +7555,7 @@ void ScenePanel::onContextMenu(const QPoint& pos)
         }
     }
     else if (type != "item") return;
-    if (!model.isEmpty() && model["kind"].toString() == "import" && isStepImport(model))
+    if (!model.isEmpty() && model["kind"].toString() == "import" && (isStepImport(model) || isMeshImport(model)))
     {
         importMenu(model, global);
         return;
@@ -7223,6 +7612,20 @@ void ScenePanel::requestExport(int line0, const QString& kind, const QString& ex
         return;
     }
     emit(exportRequested(var, kind, ext));
+}
+
+QJsonObject ScenePanel::atDrawnMiddle(const QJsonObject& item) const
+{
+    QJsonObject out = item;
+    QJsonObject pl = item["placement"].toObject();
+    QVector3D middle;
+    if (pl["place"].toArray().size() == 3 && m_drawnMiddle && m_drawnMiddle([this, &item](int line0) { return ownsLine(item, line0); }, middle))
+    {
+        auto tidy = [](float v) { return std::round(double(v) * 1e5) / 1e5; };
+        pl["place"] = QJsonArray{tidy(middle.x()), tidy(middle.y()), tidy(middle.z())};
+        out["placement"] = pl;
+    }
+    return out;
 }
 
 QString ScenePanel::typeAtLine(int line0) const
@@ -7337,9 +7740,6 @@ void ScenePanel::addCustomResolution(int line0)
     edits << TextEdit{last, int(lastText.size()), last, int(lastText.size()),
                       "\n" + indent + var + " = custom_resolution(" + var + ", " + QString::number(res, 'g', 3) + ")"};
     addImportIfMissing(edits, "custom_resolution", "custom_resolution");
-    // The new line stands under the model's statement, in the lines that fold with its row: the row is OPEN from the start -- the tree is built again once the script has run, and a row that was closed
-    // closed again, with the lines in the script, a frame after they had opened (the user, 2026-10-27: "the script and model tree expand for one frame before being collapsed again") -- and the number
-    // is selected, so that the user types it over (the user: "the model tree and script open and the value is selected so the user can just type it in")
     const QString rowKey = keyOf(target);
     m_expandState[rowKey] = true;
     m_expandSaveTimer.start();
@@ -7431,8 +7831,6 @@ void ScenePanel::addFeature(int line0, QVector3D click, QString kind)
     int after = 0;
     if (!resolveModel(line0, &target, &source, &after)) return;
 
-    // The edges of this body that the script has already (edge_at(body, (x, y, z)) statements): an edge is not made twice (the user, 2026-11-03: "The user cannot create the same edge linked to a body
-    // twice. Meaning for example if you have already an edge selected and the use the curve along connected edges command, it does not create overlapping edge curves")
     QList<QPair<QString, QJsonArray>> existing;
     QJsonArray existingJson;
     if (!source.isEmpty() && m_source)
@@ -7450,9 +7848,6 @@ void ScenePanel::addFeature(int line0, QVector3D click, QString kind)
         }
     }
 
-    // Lines along connected edges (H97, the user, 2026-11-03: "A line along connected edges operation ... every edge connected to the edge that would be created is also created"): the library finds the
-    // straight edges that are joined to the one that was picked (fieldes.app_support.connected_edges), and each is made as the line along the edge is: edge_at(body, (x, y, z)), at the middle of the edge,
-    // one statement for each, in one edit.  The picked edge is the first
     if (kind == "edges")
     {
         if (!m_support || !target.contains("var")) return;
@@ -7585,6 +7980,103 @@ void ScenePanel::selectByLine(int line0)
     }
 }
 
+void ScenePanel::selectByClick(int line0, QVector3D at)
+{
+    QTreeWidgetItem* hit = rowForLine(line0);
+    if (!hit) return;
+    const auto drawn = [this](QTreeWidgetItem* r) {
+        return r && r->data(COL_NAME, ROLE_TYPE).toString() == "item" && !linesOf(r->data(COL_NAME, ROLE_ITEM).toJsonObject()).isEmpty();
+    };
+    QTreeWidgetItem* top = hit;
+    // (a model that is hidden is not picked through one of its parts that is shown: that would show it unasked)
+    while (top->parent() && drawn(top->parent()) && top->parent()->data(COL_NAME, ROLE_ITEM).toJsonObject()["visible"].toBool()) top = top->parent();
+    const auto childUnder = [&](QTreeWidgetItem* parent) -> QTreeWidgetItem* {
+        QMap<QString, QTreeWidgetItem*> rows;
+        QJsonArray names;
+        for (int k = 0; k < parent->childCount(); ++k)
+        {
+            // (the models a statement is made of are rows under it in two ways: the ones it OWNS -- an operand that only it uses -- are `item` rows, the ones it uses and does not own are `dep` shadows of their rows.
+            // Found by looking at the tree of a union of two shapes in a window: its children were the item rows of the sphere and the box, and the first version read only the shadows)
+            QTreeWidgetItem* c = parent->child(k);
+            const QString type = c->data(COL_NAME, ROLE_TYPE).toString();
+            QString var;
+            if (type == "dep") var = c->data(COL_NAME, ROLE_PART).toString();
+            else if (type == "item") var = c->data(COL_NAME, ROLE_ITEM).toJsonObject()["var"].toString();
+            else continue;
+            if (var.isEmpty() || rows.contains(var)) continue;
+            rows[var] = c;
+            names.append(var);
+        }
+        if (names.isEmpty() || !m_support) return nullptr;
+        QJsonObject request;
+        request["op"] = "child_at";
+        request["names"] = names;
+        request["x"] = double(at.x());
+        request["y"] = double(at.y());
+        request["z"] = double(at.z());
+        QString error;
+        const QString answer = m_support("profile_edit", QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)), &error);
+        if (answer.isEmpty()) return nullptr;
+        return rows.value(QJsonDocument::fromJson(answer.toUtf8()).object()["name"].toString(), nullptr);
+    };
+    const auto chosen = m_tree->selectedItems();
+    if (chosen.size() == 1)
+    {
+        QTreeWidgetItem* sel = chosen.first();
+        bool inside = sel == top;
+        for (QTreeWidgetItem* p = sel->parent(); p && !inside; p = p->parent()) inside = p == top;
+        if (inside)
+        {
+            // (the part under the click among the parts of the selected model; a model made of nothing -- a sphere that is selected already -- or one none of whose parts is under the click looks among the
+            // parts of the model it is part of, one level up at a time, down to the top one: a union of a sphere and a box, the sphere selected, a click on the box selects the box)
+            QTreeWidgetItem* target = nullptr;
+            for (QTreeWidgetItem* p = sel; p && !target; p = p->parent())
+            {
+                target = childUnder(p);
+                if (p == top) break;
+            }
+            if (target && target != sel)
+            {
+                expandTo(target);
+                m_tree->setCurrentItem(target);
+                m_tree->scrollToItem(target);
+                showClicked(target);            // (a part that is not drawn on its own is shown, so that what is selected is seen and has its gizmo)
+                select(target, false);
+            }
+            const QJsonObject selItem = sel->data(COL_NAME, ROLE_ITEM).toJsonObject();
+            const bool aPoint = selItem["type"].toString() == "point" || selItem["callee"].toString() == "point";
+            if (target || !aPoint) return;      // (nothing else of it under the click: it stays the one that is selected)
+        }
+    }
+    expandTo(top);
+    m_tree->setCurrentItem(top);
+    m_tree->scrollToItem(top);
+    select(top, false);
+}
+
+bool ScenePanel::canSelectUp() const
+{
+    return !m_tree->selectedItems().isEmpty();
+}
+
+bool ScenePanel::selectUp()
+{
+    const auto chosen = m_tree->selectedItems();
+    if (chosen.isEmpty()) return false;
+    QTreeWidgetItem* parent = chosen.first()->parent();
+    const QString type = parent ? parent->data(COL_NAME, ROLE_TYPE).toString() : QString();
+    if (parent && type == "item")
+    {
+        expandTo(parent);
+        m_tree->setCurrentItem(parent);          // (the selection is this row alone)
+        m_tree->scrollToItem(parent);
+        select(parent, false);
+        return true;
+    }
+    clearSelection();
+    return true;
+}
+
 void ScenePanel::selectFieldKey(const QString& key, bool toggle)
 {
     int line0 = -1;
@@ -7600,11 +8092,17 @@ void ScenePanel::selectFieldKey(const QString& key, bool toggle)
     else selectByLine(line0);
 }
 
-void ScenePanel::editPoints(const QString& op, int line0, const QVector3D& press, const QVector3D& at, int index)
+void ScenePanel::editPoints(const QString& op, int line0, const QVector3D& press, const QVector3D& at, int index, const QList<int>& indices, const QList<QVector3D>& places)
 {
     if (!m_support || !m_source)
     {
         emit(pointEditDone(-1));
+        return;
+    }
+    if (op == "mesh_corners_set" && !m_cornerSetsReplaying && !m_cornerSetsWaiting.isEmpty())
+    {
+        m_cornerSetsWaiting.append(PendingCornerSet{line0, indices, places});
+        scheduleCornerSets();
         return;
     }
     QJsonObject request;
@@ -7618,9 +8116,28 @@ void ScenePanel::editPoints(const QString& op, int line0, const QVector3D& press
     request["py"] = double(press.y());
     request["pz"] = double(press.z());
     if (index >= 0) request["index"] = index;
+    if (!indices.isEmpty())
+    {
+        QJsonArray several;
+        for (int i : indices) several.append(i);
+        request["indices"] = several;
+    }
+    if (!places.isEmpty())
+    {
+        QJsonArray where;
+        for (const QVector3D& p : places) where.append(QJsonArray{double(p.x()), double(p.y()), double(p.z())});
+        request["positions"] = where;
+    }
     if (op == "insert" && !m_lastPointVar.isEmpty()) request["style_of"] = m_lastPointVar;          // (the new point is of the type of the point he used last: see profile_edit._insert_morph)
     QString error;
     const QString answer = m_support("profile_edit", QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)), &error);
+    if (answer.isEmpty() && op == "mesh_corners_set" && m_cornerSetsTries < 120)
+    {
+        if (!m_cornerSetsReplaying) m_cornerSetsWaiting.append(PendingCornerSet{line0, indices, places});
+        m_cornerSetsFailed = true;
+        scheduleCornerSets();
+        return;
+    }
     if (answer.isEmpty())
     {
         notify(error.isEmpty() ? T("The points could not be edited") : error);
@@ -7645,13 +8162,38 @@ void ScenePanel::editPoints(const QString& op, int line0, const QVector3D& press
         m_selectNew = name;                      // (the new point is selected once the script has run: its gizmo is there to drag)
         m_selectNewTries = 0;
     }
-    // (the text has changed: the scene is a run behind, as after every other edit of the tree.  A double click is two clicks and an edit between them: the click that comes after the toggle wrote
-    // the missing numbers of the point with the lines of the run before it, into the middle of the next point's call -- the user's morph cube, 2026-10-29: "Double clicking a point just produces an
-    // error".  What is written by a click waits for the run now: see prepareSelection)
     m_editPending = true;
     m_editClock.start();
     emit(editScript(edits, doc["label"].toString()));
     emit(pointEditDone(op == "insert" ? doc["line"].toInt(-1) : -1));
+}
+
+void ScenePanel::scheduleCornerSets()
+{
+    if (m_cornerSetsScheduled) return;
+    m_cornerSetsScheduled = true;
+    QTimer::singleShot(250, this, [this] { replayCornerSets(); });
+}
+
+void ScenePanel::replayCornerSets()
+{
+    m_cornerSetsScheduled = false;
+    m_cornerSetsReplaying = true;
+    while (!m_cornerSetsWaiting.isEmpty())
+    {
+        const PendingCornerSet first = m_cornerSetsWaiting.first();
+        m_cornerSetsFailed = false;
+        editPoints("mesh_corners_set", first.line0, QVector3D(), QVector3D(), first.indices.value(0, -1), first.indices, first.places);
+        if (m_cornerSetsFailed)
+        {
+            ++m_cornerSetsTries;          // (the first one stays first: the next try is in 250 ms)
+            break;
+        }
+        m_cornerSetsWaiting.removeFirst();
+        m_cornerSetsTries = 0;
+    }
+    m_cornerSetsReplaying = false;
+    if (!m_cornerSetsWaiting.isEmpty()) scheduleCornerSets();
 }
 
 void ScenePanel::selectFieldKeys(const QStringList& keys, bool add)
@@ -7709,6 +8251,11 @@ QList<int> ScenePanel::rowLines(QTreeWidgetItem* row) const
     const auto it = row->data(COL_NAME, ROLE_ITEM).toJsonObject();
     QList<int> out;
     if (type == "item") out = linesOf(it);
+    else if (type == "dep")
+    {
+        const QJsonObject ref = itemBefore(row->data(COL_NAME, ROLE_PART).toString(), it["line"].toInt());
+        if (!ref.isEmpty()) out = linesOf(ref);
+    }
     else if (type == "part")
     {
         const int k = row->data(COL_NAME, ROLE_PART).toInt();
@@ -7724,6 +8271,53 @@ QList<int> ScenePanel::rowLines(QTreeWidgetItem* row) const
         if (it.contains("index") && it["index"].toInt() == k) out << linesOf(it);
     }
     return out;
+}
+
+QList<int> ScenePanel::withParts(const QList<int>& lines, QList<int>* madeOf) const
+{
+    QList<int> out = lines;
+    const QJsonArray items = m_scene["items"].toArray();
+    for (int round = 0; round < 6; ++round)
+    {
+        bool grew = false;
+        for (const auto v : items)
+        {
+            const auto o = v.toObject();
+            // (the models its statement is given -- `character([spine, head, arm, ...])`, `union(a, b)` -- and the parts a list import has)
+            QStringList names;
+            for (const auto iv : o["inputs"].toArray()) names << iv.toObject()["name"].toString();
+            const int inputs = names.size();
+            for (const auto p : o["parts"].toArray()) names << p.toObject()["var"].toString();
+            if (names.isEmpty()) continue;
+            bool lit = false, below = true;
+            for (int l : linesOf(o)) if (out.contains(l)) { lit = true; if (!madeOf || !madeOf->contains(l)) below = false; }
+            if (!lit) continue;
+            for (int n = 0; n < names.size(); ++n)
+            {
+                const QString& var = names[n];
+                if (var.isEmpty() || var == o["var"].toString()) continue;
+                for (const auto w : items)
+                {
+                    const auto c = w.toObject();
+                    if (c["var"].toString() != var || c["kind"].toString() == "import") continue;
+                    for (int l : linesOf(c)) if (!out.contains(l)) { out << l; if (madeOf && (n < inputs || below)) *madeOf << l; grew = true; }
+                }
+            }
+        }
+        if (!grew) break;
+    }
+    return out;
+}
+
+void ScenePanel::lightSelected()
+{
+    QList<int> madeOf;
+    const QList<int> lit = withParts(selectedLines(), &madeOf);
+    emit(highlightLines(lit, madeOf));
+    if (std::getenv("FIELDES_TIMING"))
+        for (const auto& m : selectedModels())
+            fprintf(stderr, "[select] selected model %s: var %d, visible %d, failed %d, type %s, line %d\n", m.item["var"].toString().toUtf8().constData(), int(m.item.contains("var")),
+                    int(m.item["visible"].toBool()), int(m.item["failed"].toBool()), m.item["type"].toString().toUtf8().constData(), m.item["line"].toInt());
 }
 
 QList<int> ScenePanel::selectedLines() const
@@ -7890,7 +8484,6 @@ void ScenePanel::updateProvisional()
 
 QList<QJsonObject> ScenePanel::extrusionsToPrepare() const
 {
-    // (the user, 2026-11-04, H125, after a build that only held the press: "The extrusion still does not work and still takes a full long script run until it is correctly pullable with handles": the numbers that pull the end of an extrusion are written as soon as the run of the script is done, for every extrusion that is shown -- not when it is clicked, when the run that follows would have to be waited for)
     QList<QJsonObject> out;
     for (const auto v : m_scene["items"].toArray())
     {
@@ -7944,6 +8537,11 @@ void ScenePanel::prepareSelection()
         m_prepareAgain = true;
         return;
     }
+    if (!m_scene["run_done"].toBool() && !m_scene["errored"].toBool())
+    {
+        m_prepareAgain = true;
+        return;
+    }
     QList<TextEdit> edits;
     QStringList names;
     QStringList reselect;           // (what is selected after the run: an expression that is named is another model)
@@ -7953,9 +8551,6 @@ void ScenePanel::prepareSelection()
     // Whether a model is made ready: it is shown (a model that is not shown has nothing to drag, and its numbers stay as they
     // are for the models made of it), and it has no gizmo line with numbers or no way of pulling its surfaces yet
     const QString allText = m_source ? m_source() : QString();
-    // An operation -- a union, a difference, a shell, a mirror -- has no position that is only its own: it is where the models it is made of put it, and what moves, turns or scales it does the same
-    // to them (View::groupGizmo, Shape::carried, fieldes.made_from; the user, 2026-11-03, H93: "the operation and the underlying parts should always stay on top of each other").  The models it is
-    // made of that are placed by numbers of their own -- the lowest ones, shown or hidden -- are what is made ready to be dragged for it, and nothing is written for the operation itself
     QSet<QString> partKeys;
     auto ownPlacement = [&](const QJsonObject& q) {
         const QString c = q["callee"].toString();
@@ -7983,14 +8578,10 @@ void ScenePanel::prepareSelection()
     auto partsOf = [&](const QJsonObject& op) {
         QList<QJsonObject> out;
         QSet<QString> seenKeys;
-        if (op["role"].toString() == "operation" && !ownPlacement(op) && !isSimulation(op["callee"].toString()) && !symmetryImageModel(op) && !linkedModel(op))
+        if (op["role"].toString() == "operation" && !ownPlacement(op) && !op["from_import"].toBool() && !isSimulation(op["callee"].toString()) && !symmetryImageModel(op) && !linkedModel(op))
             collectParts(op, out, seenKeys, 0);
         return out;
     };
-    // The count of the numbers that place a shape's surfaces (what tells that it can be pulled) is measured when a run is done: the scene of the text, or of a run that is still going, has none
-    // for a statement that is new.  What would be written for the shape then is its placement alone -- and a statement that has a placement has var()s, which ends its handles for good --, so it
-    // waits for the scene of the run, and is given the placement and the handles in one edit (the user, 2026-11-03, H89: "creating a new shape again does not correctly create handles", for every
-    // shape made after a body of points; found: the tree prepares the selection 60 ms after every scene, and the run of a body of points takes longer than that)
     bool waitsForRun = false;
     auto unmeasured = [&](const QJsonObject& t) {
         return !m_scene["run_done"].toBool() && !m_scene["errored"].toBool() && !t.contains("can_handles") && !t.contains("handles");
@@ -8031,7 +8622,9 @@ void ScenePanel::prepareSelection()
             QRegularExpression(QString("^\\s*%1\\s*=\\s*handles\\(\\s*%1\\b").arg(QRegularExpression::escape(var)),
                                QRegularExpression::MultilineOption).match(allText).hasMatch())
             needHandles = false;
-        if (!partsOf(t).isEmpty()) needGizmo = false;           // (an operation that has parts is moved through them: nothing is written for the operation itself -- H93)
+        if (needGizmo && t["type"].toString() != QLatin1String("point") && pl["frame"].toString() != QLatin1String("origin") && pl["place"].toArray().size() != 3)
+            needGizmo = false;
+        if (!partsOf(t).isEmpty()) needGizmo = false;
         if ((needGizmo || needHandles) && unmeasured(t))
         {
             waitsForRun = true;
@@ -8064,8 +8657,6 @@ void ScenePanel::prepareSelection()
     {
         bool g = false, e = false;
         if (prepares(m.item, &g, &e)) markMadeOf(m.item);
-        // The models an operation is moved through are prepared with it (the loop below, H93): they get numbers of their own, and the operation made of them has none left to pull its
-        // surfaces by -- a handles() line of the operation would stop the next run ("the shape has 0 numbers that place its surfaces")
         for (const QJsonObject& part : partsOf(m.item))
         {
             partKeys.insert(keyOf(part));
@@ -8092,14 +8683,11 @@ void ScenePanel::prepareSelection()
         if (!symmetryImageModel(m.item))
         {
             todo << qMakePair(m.item, false);
-            // A profile, a polyline or a spline has no gizmo of its own: where its gizmo is shown (its mode is not never: it starts as never) it is moved by the gizmos of its points
-            // (the viewport shares them, see View::groupGizmo), so its points are made ready to be dragged as well -- a point that has no placement arguments is given them
-            // An operation is moved through the models it is made of (H93): they are made ready to be dragged, shown or hidden, and are not selected by it
             for (const QJsonObject& part : partsOf(m.item))
             {
                 bool listed = false;
                 for (const auto& e : todo) listed = listed || keyOf(e.first) == keyOf(part);
-                if (listed || symmetryImageModel(part)) continue;       // (an image of a symmetry has no numbers of its own: the original is made ready, and its image is not given a place(...) of zeros -- H118)
+                if (listed || symmetryImageModel(part)) continue;
                 todo << qMakePair(part, false);
                 partKeys.insert(keyOf(part));
             }
@@ -8208,7 +8796,7 @@ void ScenePanel::prepareSelection()
         {
             const bool together = statement && !hasHandles;             // (the handles and the statement are one edit: they stand in that order)
             const QList<QPair<QString, QString>> wanted = foundPointTakesInfluence(t) ? QList<QPair<QString, QString>>{qMakePair(QString("influence"), QString("var(1)"))}
-                                                                                      : gizmoArguments(!copyHasNoScale(t) && !symmetryModel(t), pointTakesInfluence(t), !pointTakesInfluence(t) || pointIsUsed(m_scene["items"].toArray(), t), positionDefault(t));
+                                                                                      : gizmoArguments(!copyHasNoScale(t) && !symmetryModel(t), pointTakesInfluence(t), !pointTakesInfluence(t) || pointIsUsed(m_scene["items"].toArray(), t), positionDefault(atDrawnMiddle(t)));
             if (!placementEdits(t, wanted, QStringList(), edits, imports, together ? handlesText : QString()))
             {
                 refuseOutOfDate();
@@ -8270,7 +8858,7 @@ void ScenePanel::onSelectionChanged()
         const QString key = (*i)->data(COL_NAME, ROLE_KEY).toString();
         if (now.contains(key) && !m_selectOrder.contains(key)) m_selectOrder << key;
     }
-    emit(highlightLines(selectedLines()));
+    lightSelected();
     updateActiveSymmetry();
     updateMultiNote();
     updateProvisional();
@@ -8338,7 +8926,7 @@ bool ScenePanel::combines(const QString& operation) const
     {
         // (which operations of the menu take several models: the interpreter's list says)
         QString error;
-        const auto doc = QJsonDocument::fromJson(m_support("menu_catalog", QString(), &error).toUtf8());
+        const auto doc = QJsonDocument::fromJson(m_support("menu_catalog", modellingSuite(), &error).toUtf8());
         for (const auto v : doc.object()["operations"].toArray())
         {
             const auto o = v.toObject();
@@ -8717,9 +9305,6 @@ void ScenePanel::setSymmetry(FielDes::Symmetry symmetry, int)
 
 bool ScenePanel::transformPointsInPlace(const QString& how, const QJsonArray& names, double scale)
 {
-    // The standard operations of the Moving group -- move, scale, rotate, mirror -- with POINTS selected (the points of a morph shape, a profile, a line) change the points themselves, in place, and
-    // the shape made of them follows (the user, 2026-11-02: "all the standard operations (scale, move, mirror) work properly with the new morph shape points"; a plain shape made of a point is
-    // no point of a shape).  The library rewrites the three numbers of each point (profile_edit._transform_points).  False when it could not be asked; the error it gives is said
     if (!m_support || !m_source || names.isEmpty()) return false;
     QJsonObject request;
     request["op"] = "points_transform";
@@ -8751,8 +9336,6 @@ bool ScenePanel::transformPointsInPlace(const QString& how, const QJsonArray& na
 
 void ScenePanel::writeBodyPosition(const QJsonObject& body)
 {
-    // `position=(x, y, z)` of a body made of points (H151, the user, 2026-11-04: "I SAID A POSITION ARGUMENT"): written into its call with the middle of its points when its dimmed row is clicked, as for
-    // every model.  The library works the edit out (profile_edit._body_position_write)
     if (!m_support || !m_source || !body.contains("var")) return;
     QJsonObject request;
     request["op"] = "body_position_write";
@@ -8778,8 +9361,6 @@ void ScenePanel::writeBodyPosition(const QJsonObject& body)
     emit(editScript(edits, doc["label"].toString()));
 }
 
-// The number and the points of a body made of points are kept in step (H151): the library says, with the item, the edits that do it (outline.py, profile_edit.body_sync) -- the points moved: the
-// position is written again as their middle; the position was typed: every point moves by the difference.  Done when a run is over and no mouse button is down (a drag in progress is not touched)
 void ScenePanel::scheduleBodyPositions()
 {
     const int generation = ++m_bodyGeneration;
@@ -8819,9 +9400,6 @@ void ScenePanel::applyBodyPositions()
 
 bool ScenePanel::splitSharedPlane(const QString& plane, const QJsonArray& names)
 {
-    // A body made of points whose symmetry plane other bodies are made through too is moved or turned as a whole (the user, 2026-11-02, H62: "If there are other bodies that are using that symmetry plane, then a new
-    // symmetry plane should be automatically generated"): the library writes a copy of the plane into the script, under a name of its own, and makes the images of these points through the copy
-    // (profile_edit._split_plane).  False when it could not be asked
     if (!m_support || !m_source || plane.isEmpty() || names.isEmpty()) return false;
     QJsonObject request;
     request["op"] = "split_plane";
@@ -8852,11 +9430,6 @@ bool ScenePanel::splitSharedPlane(const QString& plane, const QJsonArray& names)
 
 bool ScenePanel::linkSymmetryToSelection()
 {
-    // Shift+S with models selected (the user, 2026-11-03: "selecting a part an pressing shift s adds it to the current symmetry"; "the mirroring should be universal, also for shapes that do not have
-    // a mirror point partner already"; "with shape I mean any body"): each selected model is ADDED to the symmetry in use or the last one selected -- its images are made under it
-    // (profile_edit._add_to_symmetry) --, and a shape made of points that has points with an exact mirror partner, selected alone, is linked point by point instead (a symmetry applied LATER to
-    // a shape that exists is Shift+S with the shape selected: "we do not add unique weird GUI items, when we have an established control method").  False when there was nothing to do here -- no
-    // symmetry, nothing selected that can be mirrored: a material, a result, the symmetry itself -- and Shift+S is what it always was (the symmetry in use or not)
     if (!m_support || !m_source || m_activeSymVar.isEmpty() || m_symmetryAny.isEmpty()) return false;
     QJsonArray lines;
     for (const Model& m : selectedModels())
@@ -8878,9 +9451,6 @@ bool ScenePanel::linkSymmetryToSelection()
     const QString answer = m_support("profile_edit", QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)), &error);
     if (answer.isEmpty())
     {
-        // (nothing selected can be mirrored: Shift+S is the old Shift+S then; anything else that stops it is said)
-        // (a model that is in the symmetry already -- "box_2 is in the symmetry mirror already" -- has nothing to add either: Shift+S is then the symmetry in use or not, the key that closes the card and
-        // opens it again; with a notice in its place the key did nothing with the added model selected: H177)
         if (error.isEmpty() || error.contains("cannot be mirrored") || error.contains("nothing here can be mirrored") || error.contains("is in the symmetry")) return false;
         notify(error);
         return true;
@@ -9122,11 +9692,6 @@ void ScenePanel::createFromMenu(QString kind, QString name, QVector3D point, dou
         QList<Model> operands = operandsFor(line0, !(operation && isSimulation(name)));
         // (nothing selected, in the menu of empty space: the last model of the script is what the operation works on -- unless that is not what it takes, then it has none)
         if (operation && line0 < 0 && !operands.isEmpty() && selectedModels().isEmpty() && !fitsOperands(kind, name, line0)) operands.clear();
-        // The bodies that an operation is made of are drawn by the operation itself (a union is the bodies it joins, an analysis is the part it works on, a fillet is the body it rounds): they are hidden
-        // when it is made, the way the eye of their rows hides them -- two things drawn in one place hide each other (the user, 2026-10-29: "bodies that an operation is based on and uses in its
-        // own visual representation, like an analysis, a union, difference, etc. hide the bodies it was created from automatically ... things like chamfer and fillet of course should hide the body
-        // they are created from").  Not for an operation that makes a number, a field, a surface, a point or conditions, which are drawn beside what they are made of.  A fillet or a chamfer is made
-        // of an edge: the body it hides is the one the edge was taken from
         QString hideError;
         const bool hidesBodies = kind == "operation" && m_support("hides_inputs", name, &hideError) == "1";
         auto isBody = [](const QString& t) { return t == "solid" || t == "profile" || t == "lattice" || t == "simulation"; };
@@ -9245,6 +9810,15 @@ void ScenePanel::createFromMenu(QString kind, QString name, QVector3D point, dou
     request["x"] = point.x();
     request["y"] = point.y();
     request["z"] = point.z();
+    if (operation && name == "extrude")
+    {
+        const QList<Model> pulled = operandsFor(line0);
+        const QJsonArray box = pulled.isEmpty() ? QJsonArray() : pulled[0].item["bounds"].toArray();
+        double extent = 0.0;
+        for (int k = 0; box.size() == 2 && k < 3 && k < box[0].toArray().size() && k < box[1].toArray().size(); ++k)
+            extent = std::max(extent, box[1].toArray()[k].toDouble() - box[0].toArray()[k].toDouble());
+        if (extent > 1e-6) scale = extent;
+    }
     request["scale"] = scale;
     if (m_workPlaneActive && kind == "primitive")
     {
@@ -9710,8 +10284,9 @@ ScenePanel::OnPlan ScenePanel::planFill(const QList<QJsonObject>& models, const 
     }
     const QJsonObject hole = holes[which].toObject();
     const bool listed = hole["list"].toBool();           // (an input that takes conditions: one, or a list of them)
+    const bool ofModels = listed && hole["of"].toString() == QLatin1String("models");
     const QString slot = hole["param"].toString();
-    if (listed)
+    if (listed && !ofModels)
     {
         for (const auto& m : models)
         {
@@ -9729,14 +10304,14 @@ ScenePanel::OnPlan ScenePanel::planFill(const QList<QJsonObject>& models, const 
             }
         }
     }
-    else if (models.size() > 1)
+    else if (!listed && models.size() > 1)
     {
         p.why = T("A placeholder takes one model: drop one of %1 on it.").arg("'" + names.join("', '") + "'");
         return p;
     }
     // (a place that takes certain kinds of model only: another kind is not put there, whatever the run would say of it)
     const QJsonArray accepts = hole["accepts"].toArray();
-    if (!listed && !accepts.isEmpty())
+    if ((!listed || ofModels) && !accepts.isEmpty())
     {
         QStringList kinds;
         for (const auto a : accepts) kinds << a.toString();
@@ -9786,9 +10361,6 @@ ScenePanel::OnPlan ScenePanel::planDropOn(const QList<QJsonObject>& models, cons
             return p;
         }
     }
-    // A model that the call holds by a reference only (`# shadow: n` in its statement), by a model that is no call's own yet, and is dropped onto that call is the call's own now: its row moves in.  A
-    // Ctrl+drag changes nothing, it is a reference already.  This goes before the rules of each kind of model below, so that none of them answers "changes nothing" to it -- the point's did, with
-    // "'corner_1' is already the point 'radial_field_1' is given" (the user, 2026-10-28: "I thought that was a universally implemented feature? Did you just hard code it in for every single situation?")
     {
         QStringList marked, held;
         for (const auto sv : target["shadows"].toArray()) marked << sv.toString();
@@ -10113,6 +10685,29 @@ ScenePanel::OnPlan ScenePanel::planDropOn(const QList<QJsonObject>& models, cons
             return p;
         }
     }
+    for (const auto lv : target["lists"].toArray())
+    {
+        const auto l = lv.toObject();
+        QStringList kinds, there;
+        for (const auto a : l["accepts"].toArray()) kinds << a.toString();
+        for (const auto n : l["names"].toArray()) there << n.toString();
+        QStringList only, never;
+        for (const auto c : l["only"].toArray()) only << c.toString();
+        for (const auto c : l["never"].toArray()) never << c.toString();
+        bool fits = true;
+        for (const auto& m : models)
+        {
+            const QString tag = modelKindTag(m), made = m["callee"].toString();
+            fits = fits && !there.contains(m["var"].toString()) && (kinds.isEmpty() || tag.isEmpty() || kinds.contains(tag))
+                   && (only.isEmpty() || only.contains(made)) && !never.contains(made);
+        }
+        if (!fits) continue;
+        p.ok = true;
+        p.after = l["after"].toArray();
+        p.text = names.join(", ");
+        p.what = T("Use %1 in %2").arg(names.join(", "), tname);
+        return p;
+    }
     if (target["variadic"].toBool())
     {
         if (last.isEmpty())
@@ -10236,12 +10831,27 @@ ScenePanel::OnPlan ScenePanel::planReplace(const QList<QJsonObject>& models, con
     return p;
 }
 
+static bool listTakes(const QJsonObject& parent, const QJsonObject& m, const QString& relative)
+{
+    for (const auto lv : parent["lists"].toArray())
+    {
+        const auto l = lv.toObject();
+        QStringList there, kinds;
+        for (const auto n : l["names"].toArray()) there << n.toString();
+        for (const auto a : l["accepts"].toArray()) kinds << a.toString();
+        if (relative.isEmpty() || !there.contains(relative) || there.contains(m["var"].toString())) continue;
+        const QString tag = modelKindTag(m);
+        if (!kinds.isEmpty() && !tag.isEmpty() && !kinds.contains(tag)) continue;
+        return true;
+    }
+    return false;
+}
+
 bool ScenePanel::canDrop(QTreeWidgetItem* over, int at, bool copy, QString* why) const
 {
     auto refuse = [&](const QString& text) { if (why) *why = text; return false; };
     if (m_dragResultOn)
     {
-        // (an entry of the property drawer of an analysis, H103: a model of its own is written where it is dropped -- among the statements of the top level, or below the one a row belongs to)
         if (!m_source || m_textUnreadable) return false;
         if (!over) return true;
         const QString overType = over->data(COL_NAME, ROLE_TYPE).toString();
@@ -10298,8 +10908,6 @@ bool ScenePanel::canDrop(QTreeWidgetItem* over, int at, bool copy, QString* why)
     {
         if (at == DropOn)
         {
-            // dropped ON a shadow of the call with models that are inputs of that call whose rows stand elsewhere (the very model of the shadow, or several selected points of the body dropped on the shadow of one of them):
-            // the models become the call's own, their definitions move to stand above the call (H175: this refusal used to answer "changes nothing"; the second test: four selected points on one shadow were refused)
             const QString shadowName = over->data(COL_NAME, ROLE_PART).toString();
             if (!copy && claimable(models, t)) return true;
             // dropped ON a shadow: a model of its kind takes its place in the call (the reference goes)
@@ -10318,7 +10926,6 @@ bool ScenePanel::canDrop(QTreeWidgetItem* over, int at, bool copy, QString* why)
     }
     if (at == DropOn)
     {
-        // (on the row of a call that holds the dropped models as inputs whose rows are not under it: they become its own, H175)
         if (!copy && claimable(models, t)) return true;
         const bool nests = takesInput(t) || t["hole"].toBool() || (allFields(models) && takesNumber(t)) || (allPoints(models) && takesPoint(t))
                            || regionDrop(t, models);
@@ -10351,7 +10958,7 @@ bool ScenePanel::canDrop(QTreeWidgetItem* over, int at, bool copy, QString* why)
         const QString name = m["var"].toString();
         if (name == pname || dependsOn(m, parent))
             return refuse(T("'%1' is made of '%2', so it cannot also be one of its arguments: that would be a loop.").arg(name, pname));
-        if (!have.contains(name) && !parent["variadic"].toBool())
+        if (!have.contains(name) && !parent["variadic"].toBool() && !listTakes(parent, m, t["var"].toString()))
             return refuse(T("'%1' is made by %2, which works on exactly the models it is given (%3), so there is no place between them for another.")
                               .arg(pname, parent["callee"].toString().isEmpty() ? T("its call") : parent["callee"].toString() + "()", have.join(", ")));
         if (copy && have.contains(name))
@@ -10577,7 +11184,7 @@ void ScenePanel::applyLines(const QStringList& before, const QStringList& after,
         if (origin[k] >= 0 && origin[k] < n) moved[origin[k]] = k;
     }
     emit(sourceLinesMoved(moved));
-    emit(highlightLines(selectedLines()));
+    lightSelected();
 }
 
 QJsonObject ScenePanel::predictedScene(int oldCount, const QStringList& after, const QVector<int>& origin, const QList<ColShift>& shifts,
@@ -10982,10 +11589,11 @@ void ScenePanel::movePythonBlock(const QJsonObject& block, QTreeWidgetItem* over
         else after << lines[k];
     }
     const int into = dest - above;
+    const bool apart = lines[last].trimmed().isEmpty() || (first > 0 && lines[first - 1].trimmed().isEmpty());
     // (apart from the next statement by a blank line when it stands against it)
-    if (into < after.size() && !after[into].trimmed().isEmpty() && !moved.last().trimmed().isEmpty()) moved << QString();
+    if (apart && into < after.size() && !after[into].trimmed().isEmpty() && !moved.last().trimmed().isEmpty()) moved << QString();
     // (and from what stands above it, when it comes down against that)
-    if (into > 0 && !after[into - 1].trimmed().isEmpty() && !moved.first().trimmed().isEmpty()) moved.prepend(QString());
+    if (apart && into > 0 && !after[into - 1].trimmed().isEmpty() && !moved.first().trimmed().isEmpty()) moved.prepend(QString());
     for (int k = 0; k < moved.size(); ++k) after.insert(into + k, moved[k]);
     // One edit over the lines between the two places (the rest is as it was)
     const int lo = std::min(order.first(), dest), hi = std::max(order.last() + 1, dest);
@@ -11099,6 +11707,7 @@ bool ScenePanel::beginDrag(QTreeWidgetItem* row, QString* text, QIcon* icon, boo
         if (ref.isEmpty() || !ref.contains("var") || ref["failed"].toBool() || ref["kind"].toString() == "failed") return false;
         models << ref;
         m_dragSourceLine[keyOf(ref)] = stmt["line"].toInt();
+        m_dragSourceStmt = stmt;
         m_dragShadow = true;
         *text = name;
         *icon = row->icon(COL_NAME);
@@ -11142,7 +11751,11 @@ bool ScenePanel::beginDrag(QTreeWidgetItem* row, QString* text, QIcon* icon, boo
 void ScenePanel::onTreeHeld(bool down)
 {
     m_treeHeld = down;
-    if (down) return;
+    if (down)
+    {
+        m_prepareTimer.stop();
+        return;
+    }
     // The button is up.  A drag that did not edit the script, or no drag at all (a click): the selected models are made ready
     // to be dragged, as a selection always does
     if (!m_dropEdited && !selectedModels().isEmpty()) m_prepareTimer.start();
@@ -11175,7 +11788,12 @@ QJsonObject ScenePanel::itemAtLine(int line) const
 
 QJsonObject ScenePanel::sourceStatement(const QJsonObject& m) const
 {
-    if (m_dragSourceLine.contains(keyOf(m))) return itemAtLine(m_dragSourceLine.value(keyOf(m)));
+    if (m_dragSourceLine.contains(keyOf(m)))
+    {
+        const int line = m_dragSourceLine.value(keyOf(m));
+        const QJsonObject at = itemAtLine(line);
+        return at.isEmpty() && m_dragSourceStmt["line"].toInt() == line ? m_dragSourceStmt : at;
+    }
     return itemByKey(m["owner"].toString());
 }
 
@@ -11505,8 +12123,6 @@ void ScenePanel::finishDrop(const QString& overKey, int at, const QPoint& global
         }
         if (!shadowOf.isEmpty())
         {
-            // On a shadow of the call with models that are inputs of that call whose rows stand elsewhere (the very model of the shadow, or several selected points dropped on the shadow of one of them): the models
-            // become the call's own, their definitions move to stand above the call (H175)
             if (!copy && claimIntoCall(models, target)) return;
             // On a shadow: a model of its kind takes its place in the call, and the reference goes
             const OnPlan plan = planReplace(models, target, shadowOf);
@@ -11518,7 +12134,6 @@ void ScenePanel::finishDrop(const QString& overKey, int at, const QPoint& global
             dropOnModel(models, target, copy, &plan);
             return;
         }
-        // On the row of a call that holds the dropped models as inputs whose rows are not under it: they become its own (H175: "I cannot drag the points of the morph body onto its shadow references")
         if (!copy && claimIntoCall(models, target)) return;
         // On a row: what can go into it goes into it; what cannot, and is of the kind of a model a call is given, takes its place
         const bool nests = takesInput(target) || target["hole"].toBool() || (allFields(models) && takesNumber(target))
@@ -11824,7 +12439,7 @@ void ScenePanel::insertAmong(const QList<QJsonObject>& models, const QJsonObject
                    "elsewhere would give it twice. Drag the one that stands under %2 to move it.").arg(name, pname));
             return;
         }
-        if (!already && !parent["variadic"].toBool())
+        if (!already && !parent["variadic"].toBool() && !listTakes(parent, m, relative))
         {
             notify(T("%1 works on exactly the models it is given (%2), so there is no place between them "
                    "for another: a new model has to take the place of one. Drop %3 on %1 to choose which one, "
@@ -11898,13 +12513,6 @@ void ScenePanel::insertAmong(const QList<QJsonObject>& models, const QJsonObject
     m_prepareAgain = true;
 }
 
-// A model that a call holds as an input -- it stands in the call's list, and a shadow of it is a row under the call -- whose own row is not under the call (the definitions of the inputs are not directly above the call:
-// other statements stand between them, the points of two bodies written in turn) is made the call's OWN by dropping it on the call or on its shadow: its definition, and those of the other inputs of the call that are
-// made of it, move to stand directly above the call, and its row moves in under the call (H175, the user, 2026-11-12: "I cannot drag the points of the morph body onto its shadow references, to have them not be
-// exposed like they are now. Fieldes tells me that they are already there and nothing would change, which is not true.").  True when the drop is dealt with (done, or refused with the reason); false when it is not
-// this kind of drop
-// Whether the drop of these models on this call is the claim above: every one of them is an input of the call, and at least one has its row elsewhere (what canDrop asks, before the rules that answer
-// "changes nothing" to it: the drop was refused there, and claimIntoCall in finishDrop was never reached -- the first test of H175 on the build changed nothing)
 bool ScenePanel::claimable(const QList<QJsonObject>& models, const QJsonObject& target) const
 {
     if (target["var"].toString().isEmpty() || target["failed"].toBool() || models.isEmpty() || !m_source) return false;
@@ -12849,7 +13457,6 @@ void ScenePanel::openProperties(QTreeWidgetItem* row, const QPoint& global)
         glyph->setAttribute(Qt::WA_TransparentForMouseEvents);
         glyph->setFixedWidth(16);
         glyph->setAlignment(Qt::AlignCenter);
-        // (every entry of the drawer is a result of the analysis, the numbers as much as the fields (H91, H100): it carries the picture of a result, in the colour of the analysis's domain, as the row it is written to)
         glyph->setPixmap(TypeIcons::icon("result", false, it["domain"].toString()).pixmap(14, 14));
         row2->addWidget(glyph);
         auto nameLabel = new QLabel(name);
@@ -12870,7 +13477,6 @@ void ScenePanel::openProperties(QTreeWidgetItem* row, const QPoint& global)
             addProperty(it, name);
         });
         {
-            // (H103: an entry is dragged into the model tree like a row of it -- the ghost follows the mouse, the tree marks where it goes, the model is written there; a click that is no drag is the click above)
             auto* dragger = new ResultDragFilter(b);
             dragger->begin = [this, it, name](const QPoint& g) { beginResultDrag(it, name, g); };
             dragger->move = [this](const QPoint& g) { moveResultDrag(g); };
@@ -12962,8 +13568,6 @@ void ScenePanel::showPropertyTab(QTreeWidgetItem* row)
 void ScenePanel::placePropertyTab()
 {
     if (!m_propTab || !parentWidget()) return;
-    // H194 (the user, 2026-11-13: "pulling out the model tree into its own window does not make the property window come with it, that stays in the viewport"): the tab belongs to the
-    // panel's parent, wherever that is now -- the panel pulled out into a window of its own is in the window, and the tab, made as the child of the viewport, stayed in the viewport
     if (m_propTab->parentWidget() != parentWidget()) m_propTab->setParent(parentWidget());
     QTreeWidgetItem* row = nullptr;
     for (QTreeWidgetItemIterator i(m_tree); *i; ++i)
@@ -12986,9 +13590,6 @@ void ScenePanel::hidePropertyTab()
     if (m_propTab && m_propTab->isVisible() && !m_drawer) m_propTab->hide();
 }
 
-// H194 (the user, 2026-11-14: "H194 does technically work now, but the arrow obscures the trash icon, meaning we loose functionality. The trash can should OBVIOUSLY be displaced to the left left for objects that
-// have a properties arrow."): in a window of its own the tab that opens the properties stands INSIDE the right edge of the panel (placePropertyTab), over the last column of the rows -- the trash.  In the viewport it
-// sticks out of the edge and covers nothing.  The panel in a window of its own keeps a gutter as wide as the tab, so that the buttons of every row end to the left of it, and every row has its trash at the same place
 void ScenePanel::applyPropertyGutter()
 {
     QMargins m = contentsMargins();
@@ -13188,8 +13789,6 @@ void ScenePanel::finishResultDrag(const QPoint& global)
     m_dragging = false;
 }
 
-// A property of an analysis dropped into the tree (H103): a model of its own, `compliance_1 = result.compliance`, is written where it is dropped -- above the statement of the row it is dropped above, below the one it
-// is dropped on or below (a part of a call: below the call) -- and below the analysis when it is dropped on nothing
 void ScenePanel::dropResult(const QJsonObject& it, const QString& property, QTreeWidgetItem* over, int at)
 {
     int line = -1;

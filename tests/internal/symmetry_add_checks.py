@@ -1,7 +1,6 @@
 '''
 Checks of Shift+S with models selected (profile_edit.edit, op 'symmetry_add'): every selected model is added to the symmetry -- its images are made under it -- whatever it is and whether or not it
-has a mirror partner (the user, 2026-11-03: "selecting a part an pressing shift s adds it to the current symmetry", "also for shapes that do not have a mirror point partner already", "with shape I
-mean any body", "a morph shape or spline that does not have any mirror partner also gets mirrored").  Library checks, no window.  Run with FIELDES_DIR set to the folder of the program and
+has a mirror partner.  Library checks, no window.  Run with FIELDES_DIR set to the folder of the program and
 PYTHONPATH to python/.
 '''
 import json

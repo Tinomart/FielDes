@@ -47,7 +47,7 @@ Icon=fieldes
 Terminal=false
 Categories=Graphics;Engineering;Science;
 StartupWMClass=FielDes
-MimeType=application/x-fieldesapp;text/x-python;model/stl;application/sla;model/obj;model/step;application/step;model/3mf;model/gltf-binary;model/gltf+json;
+MimeType=application/x-fieldesapp;text/x-python;model/stl;application/sla;model/obj;model/step;application/step;model/3mf;model/gltf-binary;model/gltf+json;model/vnd.autodesk.fbx;model/x-off;image/vnd.dxf;
 EOF
 # (the file type of FielDes apps: a double click on a .fieldesapp opens it in its form)
 cat > "$ROOT/usr/share/mime/packages/application-x-fieldesapp.xml" <<'EOF'
@@ -57,6 +57,14 @@ cat > "$ROOT/usr/share/mime/packages/application-x-fieldesapp.xml" <<'EOF'
     <comment>FielDes app</comment>
     <glob pattern="*.fieldesapp"/>
     <icon name="fieldes"/>
+  </mime-type>
+  <mime-type type="model/vnd.autodesk.fbx">
+    <comment>FBX model</comment>
+    <glob pattern="*.fbx"/>
+  </mime-type>
+  <mime-type type="model/x-off">
+    <comment>OFF model</comment>
+    <glob pattern="*.off"/>
   </mime-type>
 </mime-info>
 EOF

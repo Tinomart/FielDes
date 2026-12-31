@@ -1,6 +1,5 @@
 '''
-The Python environment of FielDes, reached from its console (H181, the user, 2026-11-12: "I want the user to have some direct access to the python envrionment ... for installing different
-packages, switching environments, etc.").
+The Python environment of FielDes, reached from its console.
 
 FielDes runs its own Python (the one in its `runtime` folder).  The console takes two kinds of line besides Python itself -- neither is valid Python, so no code is changed by them:
 
@@ -117,8 +116,7 @@ def _bundled_pip():
 
 
 def _run(command, cwd=None, write=None):
-    ''' The text a command prints.  With `write` (a function of one text: the console's) it is passed on LINE BY LINE as the command prints it -- the steps of a `pip install`, one after another, as in a terminal (H205, the user,
-        2026-11-14: "I want the fieldes console to display things in real time like other consoles") -- and what is returned is '' (it has been written) '''
+    ''' The text a command prints.  With `write` (a function of one text: the console's) it is passed on LINE BY LINE as the command prints it -- the steps of a `pip install`, one after another, as in a terminal -- and what is returned is '' (it has been written) '''
     environment = dict(os.environ)
     for name in ('PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP'):
         environment.pop(name, None)

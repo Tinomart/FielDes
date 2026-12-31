@@ -1,5 +1,5 @@
 '''
-Checks of the surface of a body of points, the limit of a Catmull-Clark subdivision of control points made from its points (fieldes.stdlib.morph, H170, 2026-11-10): the surface goes through every spline point exactly, a moved point changes only what is near it, the rotation
+Checks of the surface of a body of points, the limit of a Catmull-Clark subdivision of control points made from its points: the surface goes through every spline point exactly, a moved point changes only what is near it, the rotation
 and the influence of a spline point are exact, the edge between two corners is straight, a sphere point is round about its axis, of about the curvature of its radius.  Library checks on plain numbers (morph_numbers), no window.
 Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''
@@ -68,7 +68,6 @@ def angle(a, b):
 
 
 def through_the_points():
-    # (the user, 2026-11-10: "The body does not go through the spline points always"): the vertex of the mesh at each point is the point, whatever the data -- also the alternating pattern of a cube, whose limit weight is 0
     for label, pts in (('a cube', CUBE),
                        ('a cube with alternating corners moved', [(x * (1.3 if i % 2 else 0.7), y, z) for i, (x, y, z) in enumerate(CUBE)]),
                        ('a cube with a corner pulled far out', [p if i != 6 else (12.0, 12.0, 12.0) for i, p in enumerate(CUBE)])):
@@ -78,7 +77,6 @@ def through_the_points():
 
 
 def local_changes():
-    # (the user: "shifting one point on one side of the geometry can COMPLETELY CHANGE THE OTHER SIDE"): the program makes the cage again from the points, so the two surfaces are compared by the nearest vertex of the other, and the surface at the far corner moves little
     base, _ = make(CUBE)
     moved_pts = [p if i != 6 else (7.0, 7.0, 7.0) for i, p in enumerate(CUBE)]
     moved, _ = make(moved_pts)
@@ -107,7 +105,6 @@ def rotation_and_influence():
 
 
 def corners_are_sharp():
-    # (the user: "CORNER POINTS STIL HAVE TO SHOW SHARP EDGES IN THEIR RANGE OF INFLUENCE"): the edge between two corners is a straight line, the corners are on the surface
     verts, tris = make(CUBE, corners=(0, 1))
     a, b = CUBE[0], CUBE[1]
     ab = [b[k] - a[k] for k in range(3)]
@@ -126,8 +123,6 @@ def corners_are_sharp():
 
 
 def corner_influence():
-    # (the user, 2026-11-10: "the influence for the corner points"; how far the sharp edges of a corner run): a cube with one corner point and seven spline points -- the three edges of the corner are sharp for part of their length and end in the smooth surface.  An influence of
-    # the corner above 1 makes the sharp run longer and sharper, below 1 shorter and softer; the points stay on the surface whatever it is.  The sharpness is the largest turn between two neighbouring triangles of the drawn mesh
     def sharpest(verts, tris):
         normals = []
         for a_, b_, c_ in tris:
@@ -158,9 +153,6 @@ def corner_influence():
 
 
 def sphere_point_is_round():
-    # (the user, 2026-11-10: a sphere point "should be round and have infinite symmetry axis at the point, so sphere like. But the curvature does not need to be that of a perfect sphere"): a sphere point of radius r at a corner of a box of 10 whose other
-    # points are corners: round about its axis -- the curvature seen from the tip, 2 h / rho^2 (h the depth below the tangent plane at the tip, rho the distance along it), is nearly the same in every direction -- and about the curvature of a sphere of its radius
-    # (0.5 for r = 2, 0.25 for r = 4) half a radius from the tip, falling steadily away from it
     corners = (0, 1, 2, 3, 4, 5, 7)
     for r in (2.0, 4.0):
         radii = [0, 0, 0, 0, 0, 0, r, 0]
@@ -209,8 +201,6 @@ def pinched_points():
 
 
 def any_number_of_pieces():
-    # (the user, 2026-11-10: the mesher has an argument that says how fine it meshes, it does not subdivide a mesh that is there): the pieces to a cage edge are any even number, the mesh is one closed piece (every edge of
-    # a triangle is shared by two, V - E + F = 2) and the surface still goes through the points
     cases = (('a cube', CUBE, None),
              ('a cube with a point pressed out of the top face (faces of three and four)', CUBE + [(0.3, -0.2, 7.5)], None),
              ('a bipyramid of valence 5 (faces of three)', [(0.0, 0.0, 6.0), (0.0, 0.0, -6.0)] + [(5 * math.cos(2 * math.pi * k / 5), 5 * math.sin(2 * math.pi * k / 5), 0.0) for k in range(5)], None))
@@ -229,8 +219,6 @@ def any_number_of_pieces():
 
 
 def scattered_bodies():
-    # (the user, 2026-11-10: a body of scattered points, 23 and their mirror images with four corners among them, was drawn by the old ribbon code when its faces were not a closed surface): the faces the program makes for such points go round the same way and close
-    # -- some points are pinched where two sheets touch, some have two edges --, the surface is one closed mesh and goes through the spline points
     import random
     for seed in (7, 8, 9, 10, 11):
         random.seed(seed)
@@ -287,11 +275,25 @@ def kernel_levels_match_the_rule():
         return out
 
     def reference(topo, level):
-        verts, faces, kind, creases = [{k: 1.0} for k in range(len(topo['v1']))], topo['f1'], topo['kind1'], topo['creases1']
-        par = [(fi, ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))) for fi in range(len(faces))]
-        for _ in range(1, level):
-            verts, faces, kind, creases, par = M._cc_step(verts, faces, kind, creases, par)
-        rows = limit(verts, faces, kind, creases)
+        def surface(kind, creases):
+            verts, faces = [{k: 1.0} for k in range(len(topo['v1']))], topo['f1']
+            par = [(fi, ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))) for fi in range(len(faces))]
+            for _ in range(1, level):
+                verts, faces, kind, creases, par = M._cc_step(verts, faces, kind, creases, par)
+            return limit(verts, faces, kind, creases), faces, par
+        rows, faces, par = surface(topo['kind1'], topo['creases1'])
+        if topo['share1'] is not None:
+            # (the creases from a corner to a point that is not one fade out, libfive_cc_levels_faded: each vertex the blend of the surface with them and the one without by a smooth step of the share of corner there, smoothed with the points of the cage held)
+            smooth = surface(topo['kind1'], topo['plain1'])[0]
+            held = [M._K_CORNER] * len(topo['orig']) + [M._K_AUTO] * (len(topo['v1']) - len(topo['orig']))
+            spread = surface(held, set())[0]
+            for i, (a, b, s) in enumerate(zip(rows, smooth, spread)):
+                u = min(1.0, max(0.0, (sum(w * topo['share1'][k] for k, w in s.items()) - 0.3) / 0.6))
+                f = u * u * (3.0 - 2.0 * u)
+                if f <= 0.0:
+                    rows[i] = b
+                elif f < 1.0:
+                    rows[i] = M._lin([(a, f), (b, 1.0 - f)])
         tris = []
         for a, b, c, d in faces:
             tris.append((a, b, c))
@@ -408,8 +410,6 @@ def controls_match_the_dense_rule():
 
 
 def more_than_240_points():
-    # (the user, 2026-11-10: "I dont see why there would a reason to restrict the user"): a body of more points than the 240 it was once limited to -- here 420, which is also more than the 400 that the kernel solves on one dense matrix, so it is made of patches -- is one closed
-    # surface and goes through its points
     import random
     random.seed(21)
     pts = []

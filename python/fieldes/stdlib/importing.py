@@ -1,5 +1,6 @@
 '''
-Importing a model: import_model(), reconstruct() and tessellate().
+Importing a model: import_model() and reconstruct().  (tessellate(), which also reads a file, is in
+fieldes.stdlib.tessellation: on a model it is an operation, not an import.)
 
     parts = import_model("bracket.step")           # STEP or mesh: each part the way that suits it
     part, bounds = parts[0]
@@ -18,31 +19,26 @@ each part placed where the file has it, in the units you ask for.  What is a fie
                             (an open sheet of faces, which has no inside) is always tessellated
     the choice is made part by part (an assembly can have both); the model tree says which each part is
 
-The other two are the same import, made one way by name when you want that:
+The same import, made one way by name when you want that:
 
     reconstruct(path)       every part rebuilt as CSG from its faces (STEP files only)
-    tessellate(source)      the exact surface as a distance field -- of a STEP file's parts, of a mesh file, of ANY
-                            field (tessellate(shape): the field's surface made a mesh and the exact distance to it,
-                            which makes offsets, shells and lattices uniform), of a list of parts
+    tessellate(path)        every part the exact triangles of its faces (see fieldes.stdlib.tessellation)
 
 This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this file,
 You can obtain one at http://mozilla.org/MPL/2.0/.
 '''
-import ctypes
 import json
 import os
 
 from fieldes import run_progress
-from fieldes.ffi import lib, libfive_region_t, libfive_interval_t, libfive_mesh_import_info_t
+from fieldes.ffi import lib
 from fieldes.shape import Shape
 from fieldes.stdlib import cad_import as _cad
 from fieldes.stdlib import mesh_import as _mesh
 from fieldes.stdlib import tessellated_import as _tess
-from fieldes.stdlib.content_cache import content_cached
-from fieldes.stdlib.fields import _s, _shape_bounds, render_mesh, _vars_key
 
-__all__ = ['import_model', 'reconstruct', 'tessellate']
+__all__ = ['import_model', 'reconstruct']
 
 _STEP = ('.step', '.stp')
 _MESH = ('.stl', '.obj', '.ply', '.3mf', '.glb', '.gltf', '.fbx', '.off', '.dxf')
@@ -189,14 +185,37 @@ def _noting_imports(function):
 
     @functools.wraps(function)
     def noted(*args, **kwargs):
-        return _cad._note_import(function(*args, **kwargs))
+        return _cad._note_import(_mark_imported(function(*args, **kwargs)))
 
     return noted
 
 
+def _marking_imports(function):
+    ''' `function` whose parts are marked as imported (see _mark_imported) '''
+    import functools
+
+    @functools.wraps(function)
+    def marked(*args, **kwargs):
+        return _mark_imported(function(*args, **kwargs))
+
+    return marked
+
+
+def _mark_imported(parts):
+    ''' The parts of a file are marked as imported -- a model made of one carries no gizmo of its parts (made_from.from_import), so moving it leaves the imported part where it is '''
+    for item in parts if isinstance(parts, (list, tuple)) else ():
+        shape = item[0] if isinstance(item, (list, tuple)) and item else item
+        if isinstance(shape, Shape):
+            try:
+                shape._imported = True
+            except AttributeError:
+                pass
+    return parts
+
+
 @_noting_imports
 def import_model(path, units='mm', file_units=None, rev=None, cache=True, threshold=THRESHOLD, quality=64,
-                 thickness=None, auto_exclude=False, exclude_threshold=1.0, exclude_quality=64, fit_tolerance=FIT_TOLERANCE):
+                 thickness=None, auto_exclude=False, exclude_threshold=1.0, exclude_quality=64, fit_tolerance=FIT_TOLERANCE, points=None, added=None):
     ''' Imports a STEP file (.step, .stp) or a triangle mesh (.stl, .obj, .ply, .3mf, .glb, .gltf, .fbx, .off, .dxf) as a list of
         (shape, (lower corner, upper corner)): one entry per part of a STEP file (an assembly comes out assembled: every
         part is where the file puts it, a part used several times has an entry for each place), one for a mesh.  Nothing
@@ -229,14 +248,21 @@ def import_model(path, units='mm', file_units=None, rev=None, cache=True, thresh
                     off by this many percent of the face's size (1.0 by default) the fit does not look like the part, and the part is
                     tessellated instead.  None keeps every reconstruction
         auto_exclude, exclude_threshold, exclude_quality
-                    for the reconstructed parts: see reconstruct() '''
+                    for the reconstructed parts: see reconstruct()
+        points, added
+                    for a closed mesh of at most 5000 corners: the corners the script has edited -- FielDes writes them when a corner of the selected mesh is pulled, so the file's own corners stay in the
+                    file.  points={corner number: (x, y, z)} moves a corner ((x, y, z, 'spline') makes it a spline point, (x, y, z, radius) a round corner, or a point() model); added=[(x, y, z, (a, b, c))]
+                    is a new corner that splits the face (a, b, c), with 'spline' or a radius as a fifth value for another kind.  The numbers are the places as the file puts them, in the length
+                    unit of the script, so they stay right when the part is placed afterwards '''
     path = _path_of(path, 'import_model')
     kind = _kind_of(path)
     if kind is None:
         raise ValueError('import_model({!r}): not a file it can read; use a STEP file (.step, .stp) or a mesh '
                          '(.stl, .obj, .ply, .3mf, .glb, .gltf, .fbx, .off, .dxf)'.format(path))
     if kind == 'mesh':
-        return [_import_mesh(path, units, file_units, rev)]
+        return [_import_mesh(path, units, file_units, rev, points, added)]
+    if points or added:
+        raise ValueError('import_model: points= and added= edit the corners of a mesh file; the faces of a STEP part are pulled with handles()')
     if file_units is not None:
         raise ValueError('import_model: file_units is for mesh files; a STEP file declares its units')
     threshold = float(threshold)
@@ -310,6 +336,7 @@ def import_model(path, units='mm', file_units=None, rev=None, cache=True, thresh
     return parts
 
 
+@_marking_imports
 def reconstruct(path, units='mm', cache=True, rev=None, auto_exclude=False, exclude_threshold=1.0,
                 exclude_quality=64):
     ''' Imports a STEP file (.step, .stp) with every part rebuilt as CSG from its faces, using FielDes's built-in reader:
@@ -338,85 +365,6 @@ def reconstruct(path, units='mm', cache=True, rev=None, auto_exclude=False, excl
                                   exclude_threshold=exclude_threshold, exclude_quality=exclude_quality)[0]
 
 
-def tessellate(source, units='mm', file_units=None, rev=None, cache=True, quality=64, thickness=None, bounds=None,
-               resolution=None):
-    ''' The exact surface, as a distance field.  `source` is
-
-        a file          a STEP file: every part as the triangles of its faces (free-form faces refined inside their
-                        outlines until no triangle turns the surface by more than 2 pi over `quality`), made the exact signed
-                        distance field -- nothing is reconstructed or fitted, so a gear, a thread, a sculpted body or a
-                        thin wall is what the file says.  A mesh file: what import_model() makes of it.
-                        Returns [(shape, bounds)] as import_model() does.  A surface body that does not close is made a
-                        sheet `thickness` thick
-        a field         any shape: its surface is meshed (`resolution` samples per unit, default about 200 along its
-                        longest side; `bounds` = ((x0, y0, z0), (x1, y1, z1)) if they cannot be found) and the result is
-                        the exact signed distance to that mesh.  Booleans, blends and warps have fields that are only
-                        roughly a distance; after this offsets and shells are uniform.  Returns a shape.  (A feature
-                        thinner than the mesh cells falls between its samples: raise `resolution`)
-        a list          of (shape, bounds) -- what import_model() returns -- or of shapes: each tessellated
-
-        What it costs: tessellating a part with many free-form faces takes seconds (done once, on all the processor's
-        threads, kept in <file>.fieldes-tessellation); the distance field a fraction of a second; meshing it 0.5 to 2.8
-        times as long as a reconstructed part.  What it is not: a rebuilt solid -- the planes of the part are triangles
-        here, and its faces cannot be dragged.  units, rev, cache: see import_model() '''
-    if isinstance(source, (str, os.PathLike)):
-        path = _path_of(source, 'tessellate')
-        kind = _kind_of(path)
-        if kind is None:
-            raise ValueError('tessellate({!r}): not a file it can read; use a STEP file or a mesh'.format(path))
-        if kind == 'mesh':
-            return [_import_mesh(path, units, file_units, rev)]
-        if file_units is not None:
-            raise ValueError('tessellate: file_units is for mesh files; a STEP file declares its units')
-        parts, names, note = _tess._tessellate_step(path, units=units, quality=quality, cache=cache, rev=rev,
-                                                    thickness=thickness)
-        print('{}: {}'.format(os.path.basename(path), note))
-        return parts
-    if isinstance(source, (list, tuple)):
-        if _is_part(source):                  # (one (shape, bounds))
-            return (tessellate(source[0], bounds=source[1], resolution=resolution), source[1])
-        return [tessellate(item, bounds=bounds, resolution=resolution) for item in source]
-    shape = _s(source)
-    if getattr(shape, '_tessellated_import', False):
-        return shape                      # (it is the distance to its own triangles already)
-    lo, hi = _shape_bounds(shape, bounds)
-    size = max(hi[i] - lo[i] for i in range(3)) or 1.0
-    res = float(resolution) if resolution else 200.0 / size
-    return _tessellate_field(shape, tuple(lo), tuple(hi), res, _vars_key())
-
-
-def _is_part(item):
-    return (isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[0], Shape)
-            and isinstance(item[1], (tuple, list)) and len(item[1]) == 2)
-
-
-@content_cached('tessellate', limit=8)
-def _tessellate_field(shape, lo, hi, resolution, script_vars):
-    ''' The signed distance to the mesh of a field's surface, '''
-    size = max(hi[i] - lo[i] for i in range(3)) or 1.0
-    pad = 0.03 * size
-    region = libfive_region_t(*[libfive_interval_t(a - pad, b + pad) for a, b in zip(lo, hi)])
-    mesh_p = render_mesh(shape, region, resolution)
-    if not mesh_p:
-        raise ValueError('tessellate: the shape could not be meshed')
-    try:
-        mesh = mesh_p[0]
-        if mesh.tri_count == 0:
-            raise ValueError('tessellate: the shape has no surface in its bounds')
-        verts = ctypes.cast(mesh.verts, ctypes.POINTER(ctypes.c_float))
-        tris = ctypes.cast(mesh.tris, ctypes.POINTER(ctypes.c_uint32))
-        info = libfive_mesh_import_info_t()
-        ptr = lib.libfive_mesh_from_arrays(verts, mesh.vert_count, tris, mesh.tri_count, 1.0, ctypes.byref(info))
-    finally:
-        lib.libfive_mesh_delete(mesh_p)
-    if not ptr:
-        raise ValueError('tessellate: ' + lib.libfive_import_mesh_last_message().decode('utf-8', 'replace'))
-    out = Shape(ptr)
-    out._bounds = (tuple(lo), tuple(hi))
-    out._tessellated_import = True
-    return out
-
-
-def _import_mesh(path, units, file_units, rev):
-    ''' (shape, bounds) of a mesh file '''
-    return _mesh._import_mesh(path, units=units, file_units=file_units, rev=rev)
+def _import_mesh(path, units, file_units, rev, points=None, added=None):
+    ''' (shape, bounds) of a mesh file; `points` and `added` edit its corners (see import_model) '''
+    return _mesh._import_mesh(path, units=units, file_units=file_units, rev=rev, points=points, added=added)

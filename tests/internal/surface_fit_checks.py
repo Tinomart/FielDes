@@ -1,6 +1,5 @@
 '''
-Checks of the argument surface_fit (H225, the user, 2026-11-15: "The threshold of when elements are removed ... sound like something that should be an argument that the user can choose to have an active choice
-between less odd elements or more surface conformity", and, when the first version had three words: "I ASKED FOR AN ARGUEMTN THAT LETS THE FUCKING USER DETERMINE THIS SO WE DONT SET IT ARBITRARILY").  The argument is a
+Checks of the argument surface_fit.  The argument is a
 NUMBER from 0 (fewest odd elements) to 1 (most surface conformity), 0.5 by default.  It sets the numbers that decide what the mesher gives up: the poorest tetrahedron and the smallest dihedral angle that a move of a
 node onto an edge may leave, how far the skin may stand off the exact surface, and the threshold under which the mender works on a tetrahedron (kernel/src/fea/tetmesh.hpp MeshLimits; python/fieldes/stdlib/sim_mesh.py,
 fit_limits).  Library checks, no window.  Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
@@ -121,9 +120,6 @@ def main():
     faces = {fit: lean[fit][1] for fit in lean}
     check('the skin has the fewest triangles at 0 (the mender takes elements out of the skin: %d), the most at 1 (%d), the default between (%d)' % (faces[MOST_ELEMENTS], faces[MOST_SURFACE], faces[DEFAULT]),
           faces[MOST_ELEMENTS] < faces[DEFAULT] <= faces[MOST_SURFACE])
-    # a ball has no edge: the number moves the skin and the elements a little, nothing is cut across
-    # (meshed whole, symmetry=None: a ball is symmetric about three planes, and an octant of a ball only 2.7 elements along its radius is a coarse half mesh with planes for walls, whose skin the mender takes much more of out
-    # at 0 -- 192 triangles against 336 at the default, 2026-11-16 -- than the whole ball's, whose skin does not change at all with the number)
     ball = {fit: mesh_tet4(sphere(8), 3.0, surface_fit=fit, symmetry=None) for fit in (MOST_SURFACE, DEFAULT, MOST_ELEMENTS)}
     ball_faces = {fit: len(boundary(ball[fit])) for fit in ball}
     print('      a ball of radius 8 at 3 mm: %s boundary triangles' % ', '.join('%s %d' % (fit, ball_faces[fit]) for fit in (MOST_SURFACE, DEFAULT, MOST_ELEMENTS)))

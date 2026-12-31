@@ -1,6 +1,5 @@
 '''
-Checks that every primitive of the menus has a picture of its own (the user, 2026-11-01: "not all new parametric shapes and such have their own unique icons.  They should.  And every new shape should
-always get its own unique icon.  And those are obviously also always shown in the model tree").  The pictures are painted in app/src/typeicons.cpp, by the name of the primitive (drawShape,
+Checks that every primitive of the menus has a picture of its own.  The pictures are painted in app/src/typeicons.cpp, by the name of the primitive (drawShape,
 drawCondition, drawMaterial; a cell by its kind, drawCell); the model tree takes the name from the function a statement calls (outline._glyph_of).  A primitive that has no block of its own there
 would be drawn with the picture of its kind, the same as every other primitive of that kind -- this check fails for it, so a new shape cannot be added to the menus without its picture.
 Library check, no window: it reads the source of the pictures.

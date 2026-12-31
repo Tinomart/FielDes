@@ -315,7 +315,7 @@ class Shape:
 
     def distance(self, resolution=None):
         ''' The signed distance from every point to the surface of this body (negative inside): its exact distance, whatever made the body -- a union, a smoothing, a blend and the rest have fields
-            that are bounds or sums, and this is the value (H190: "ALL BODIES ARE ALWAYS TRUE DISTANCE FIELDS ... as a part of the type itself").  See fieldes.stdlib.fields.exact_of.  What
+            that are bounds or sums, and this is the value: every body has a true distance field as a part of its type.  See fieldes.stdlib.fields.exact_of.  What
             is drawn is the body's own field, whose surface is the same '''
         from fieldes.stdlib.fields import exact_of
         return exact_of(self, resolution)
@@ -376,8 +376,9 @@ class Shape:
         # the array, and crashed now and then)
         ptr_array = [self.ptr, None]
         trees = (libfive_tree * len(ptr_array))(*ptr_array)
-        lib.libfive_tree_save_meshes(trees, region, resolution, quality,
-                                   filename.encode('ascii'))
+        if not lib.libfive_tree_save_meshes(trees, region, resolution, quality,
+                                            filename.encode('ascii')):
+            _end_if_stopped()
 
     def get_mesh(self, xyz_min=(-10,-10,-10), xyz_max=(10,10,10),
                  resolution=10, algorithm='dc'):
@@ -403,6 +404,8 @@ class Shape:
             algo_id = {'dc': 0, 'simplex': 1, 'hybrid': 2}[algorithm]
             mesh_p = lib.libfive_tree_render_mesh_algo(self.ptr, region, resolution,
                                                         algo_id, 1e-8, 8)
+        if not mesh_p:
+            _end_if_stopped()
         mesh = mesh_p[0]
         tris = []
         for i in range(mesh.tri_count):
@@ -416,6 +419,13 @@ class Shape:
         return verts, tris
 
 ################################################################################
+
+def _end_if_stopped():
+    ''' a mesh that was not made because the run is asked to stop ends the run as a stop, not as an error of the script '''
+    from fieldes.run_progress import _stop_asked
+    if _stop_asked():
+        raise KeyboardInterrupt
+
 
 def field_shape(ptr):
     ''' A field a solver calculated (a stress, a temperature, a speed, a density ...), made from the tree `ptr`: a FIELD, not a body -- a value at
@@ -438,24 +448,41 @@ def _pure(other):
     ''' Whether `other` is a number or a body: what arithmetic on a body is still a body with (a body with a field is a field: a value at every point, which is not a body) '''
     if isinstance(other, numbers.Number):
         return True
-    return isinstance(other, Shape) and (other._kind == 'const' or type(other) is Body)
+    return isinstance(other, Shape) and (other._kind == 'const' or isinstance(other, Body))
 
 
 def become_body(out):
     ''' `out`, a shape that something has just made, is a BODY when it is one -- of the kind 'solid' or 'lattice' (a 2D shape is drawn flat and a field, a point, a curve, a surface are what they are):
-        it is made one in place, the same object. See Body '''
-    if type(out) is Shape and out._kind in (None, 'solid', 'lattice'):
+        it is made one in place, the same object.  Every kind of Shape: a coloured shape, a level, a terrain, whatever a subclass of Shape is made for, keeps its own class as well (body_class).
+        See Body '''
+    if isinstance(out, Shape) and not isinstance(out, Body) and out._kind in (None, 'solid', 'lattice'):
         from fieldes.kinds import kind_of
         if kind_of(out) in ('solid', 'lattice'):
-            out.__class__ = Body
+            out.__class__ = body_class(type(out))
     return out
+
+
+_BODY_CLASSES = {}          # (the body class made for a subclass of Shape, by that subclass)
+
+
+def body_class(cls):
+    ''' The class of a body that is a `cls`: Body for a plain Shape; for a subclass of Shape a class that is both that subclass and a Body, made once '''
+    if cls is Shape:
+        return Body
+    made = _BODY_CLASSES.get(cls)
+    if made is None:
+        made = type(cls.__name__, (cls, Body), {'_plain_class': cls, '__module__': cls.__module__, '__qualname__': cls.__qualname__, '__doc__': cls.__doc__})
+        from fieldes.stdlib import body_law
+        body_law.install_class(made, cls)
+        _BODY_CLASSES[cls] = made
+    return made
 
 
 class Body(Shape):
     ''' A BODY: a 3D shape.  What makes it a different type from a field is its FIELD -- a field is any value at every point of space (a ramp, a stress, noise); the field of a body is always
         the TRUE SIGNED DISTANCE to its surface (negative inside, 0 on the surface, the distance to the surface outside), whatever made the body: a box, a union, a difference with a blend, a smoothing,
-        an offset, a scale that is not the same in every direction, an optimized part, an import (the user, 2026-11-12 and 2026-11-13: "A Field can be anything arbitrary, a body is always TRUE
-        SIGNED DISTANCE").  The type keeps it, and no operation can give a body that is not a distance: everything the library returns that is a body is a Body, made so by one funnel at the
+        an offset, a scale that is not the same in every direction, an optimized part, an import.  A field can be anything arbitrary; a body is always a true signed
+        distance.  The type keeps it, and no operation can give a body that is not a distance: everything the library returns that is a body is a Body, made so by one funnel at the
         library's door (fieldes.stdlib.body_law), not by each operation.
 
         `body.field` is that distance, and it is what every reading of a body is: `body(x, y, z)`, `evaluate`, `sample_grid`, `field_range`, the field viewers, and a function that makes a field from
@@ -464,6 +491,8 @@ class Body(Shape):
         distance to those triangles -- made the first time something reads it, for the numbers the body has then, and kept (see fields.exact_of).  `ptr`, the tree of the body as it is made,
         is what is MESHED (the viewport, the exports, the analyses) and what the library builds the next body from: its zero set is the surface, which is all a drawing and a boolean need, and
         it is the same surface as the zero set of `field`. '''
+
+    _plain_class = Shape          # (what a body is inside a call of the library: see body_law)
 
     @property
     def field(self):
@@ -485,7 +514,7 @@ class Body(Shape):
     def __neg__(self):
         # (the complement of a body: its distance is the negative of the body's -- exact, and it needs no extent, which the complement of a body has none of)
         out = become_body(self._unary('neg'))
-        if type(out) is Body:
+        if isinstance(out, Body):
             from fieldes.stdlib.transforms import _lazy_once
             out._distance_of = _lazy_once(lambda: Shape._unary(self.field, 'neg'))
         return out

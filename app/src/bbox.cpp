@@ -86,7 +86,7 @@ void BBox::draw(const QVector3D& min, const QVector3D& max,
 
     Shader::line->bind();
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
 
     glEnable(GL_STENCIL_TEST);
     glStencilFuncSeparate(GL_FRONT, GL_GREATER, 1, 0xFF);

@@ -1,6 +1,6 @@
 # Triangle meshes: export a part as STL, read it back in.
 #
-# import_model() turns an STL / OBJ / PLY / 3MF / glTF file into a field: the exact signed distance to
+# import_model() turns an STL / OBJ / PLY / 3MF / glTF / FBX / OFF / DXF file into a field: the exact signed distance to
 # its triangles (the mesh is cleaned first, holes are closed smoothly).  So a mesh from anywhere
 # is a shape like any other: cut it, fill it with a lattice, analyse it.  Here the imported bracket
 # is exported with save_stl and read back.

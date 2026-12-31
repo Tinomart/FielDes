@@ -18,6 +18,7 @@ uniform float range_in;     // colour scale inside (negative values)
 uniform float range_out;    // colour scale outside
 uniform float spacing;      // iso-line spacing
 uniform float fade;         // outside distance where the plane fades out
+uniform vec4 hole;
 
 in vec2 frag_uv;
 out vec4 fragColor;
@@ -45,6 +46,23 @@ vec3 resultMap(float t)
     return texture(color_lut, vec2((t * 1023.0 + 0.5) / 1024.0, 0.5)).rgb;
 }
 
+// Does the field reach `level` near this pixel: does it lie between the lowest and the highest value at the four corners
+// 1.1 pixels away?  A level line is drawn only there.  The value and its change from pixel to pixel alone are not
+// enough: next to a flat area whose value is just short of a level, the change is large at the edge of the area and the
+// value is near the level, so a line was drawn along that edge where the field has none, saw-toothed on a slant.  For a
+// field that changes evenly this keeps exactly the pixels the line width keeps
+bool reaches(float level)
+{
+    vec2 a = (dFdx(frag_uv) + dFdy(frag_uv)) * 1.1;
+    vec2 b = (dFdx(frag_uv) - dFdy(frag_uv)) * 1.1;
+    float p = texture(field, frag_uv + a).r;
+    float q = texture(field, frag_uv - a).r;
+    float s = texture(field, frag_uv + b).r;
+    float t = texture(field, frag_uv - b).r;
+    float tol = 1e-4 * spacing;
+    return min(min(p, q), min(s, t)) <= level + tol && max(max(p, q), max(s, t)) >= level - tol;
+}
+
 void main()
 {
     float d = texture(field, frag_uv).r;
@@ -54,6 +72,9 @@ void main()
     }
     // Line widths in screen pixels, from the field's screen-space gradient
     float w = max(fwidth(d), 1e-12);
+
+    // (the finer sampling of this part of the plane is drawn there instead: the same plane twice would be drawn twice as solid)
+    if (frag_uv.x > hole.x && frag_uv.x < hole.z && frag_uv.y > hole.y && frag_uv.y < hole.w) discard;
 
     if (color_mode == 4)
     {
@@ -106,8 +127,8 @@ void main()
     vec3 c = cmap(d < 0.0 ? d / range_in : d / range_out);
 
     // Iso-lines
-    float f = abs(d - spacing * floor(d / spacing + 0.5));
-    float iso = 1.0 - smoothstep(0.35 * w, 1.1 * w, f);
+    float level = spacing * floor(d / spacing + 0.5);
+    float iso = reaches(level) ? 1.0 - smoothstep(0.35 * w, 1.1 * w, abs(d - level)) : 0.0;
     c = mix(c, c * 0.68, 0.85 * iso);
 
     // The surface itself (zero contour), a little heavier

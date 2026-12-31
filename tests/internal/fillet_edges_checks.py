@@ -54,8 +54,6 @@ def box_edges():
 
 
 def ends_are_flush():
-    # A fillet of a straight edge ends flush in the end faces and touches nothing else (the user, 2026-11-02, picture of a box with a fillet along its top edge: a dome and a stub at each end -- task C18,
-    # "a fillet does not spill over neighbouring edges"): the edges that leave the corner at its ends are exactly as they were, a hair from the end
     b = box(20, position=(10, 10, 10))
     top_front = edge_at(b, (10, 0, 20))
     one = fillet(top_front, 2)

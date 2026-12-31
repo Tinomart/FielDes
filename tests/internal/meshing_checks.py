@@ -112,8 +112,6 @@ if mh is not None:
     over, one = conforming(mh)
     check('hex conforming', over == 0, str(over))
     check('hex boundary faces are quads', mh.face_count('quad4') == mh.face_count() and mh.face_count() > 0, str(mh.faces.keys()))
-    # (H193, the user, 2026-11-13: "hex is absolutely horrible": the hexahedra are on a grid that is fitted to the body, no longer the tetrahedra cut into four.  A box of 20 x 10 x 6 at 2 mm is
-    # 10 x 5 x 3 cubes -- aspect ratio 1, skewness 0, scaled Jacobian 1)
     check('hex: a box is a block of cubes (10 x 5 x 3)', mh.cell_count('hex8') == 150, str(mh.cell_count('hex8')))
     check('hex: scaled Jacobian 1 on a box', qh['scaled_jacobian'][0] > 0.999, '{:.4f}'.format(qh['scaled_jacobian'][0]))
     check('hex: aspect ratio 1 and skewness 0 on a box', qh['aspect_ratio'][2] < 1.001 and qh['skewness'][2] < 0.001, '{:.3f} {:.3f}'.format(qh['aspect_ratio'][2], qh['skewness'][2]))
@@ -123,9 +121,6 @@ if mh is not None:
         check('hex20 volume', abs(mh20.volume() - 1200.0) < 0.5, '{:.4f}'.format(mh20.volume()))
         over, one = conforming(mh20)
         check('hex20 conforming', over == 0 and one == mh20.face_count(), '{} {}'.format(over, one))
-    # H203 (the user, 2026-11-14: "This SHOULD NOT BE IN OUR PROGRAM!!" of the old hexahedra, whose skin was pushed onto the surface and patched): mesh_hex_quanta is Salome's Body Fitting with Quanta -- the cubes of a Cartesian
-    # grid, a cube the surface cuts a whole cube when `quanta` (0.5) of it is inside -- so EVERY cell is a perfect cube, whatever the body, and the boundary is a staircase
-    # a part with a hole: every cell a perfect cube, the volume within 5 % of the exact one (the staircase, at 2 mm)
     plate = difference(box((40, 20, 6), position=(0, 0, 0)), cylinder(4, 10, position=(0, 0, 0)))
     mp = run('hex plate with hole', lambda: mesh_hex_quanta(plate, 2.0))
     if mp is not None:
@@ -349,7 +344,6 @@ def closed_cells(points, faces, owner, neighbour, ncells):
 
 
 if mh20 is not None:
-    # (H193: the 20-node hexahedron is written by the formats that have it; the corners alone go to the ones that do not -- Fluent and OpenFOAM)
     base20 = os.path.join(OUT, 'hex20')
     n20 = mh20.cell_count()
     p = run('gmsh hex20', lambda: mh20.export(base20 + '.msh'))
@@ -523,7 +517,6 @@ for label, mesh in (('tet', zm), ('tet10', m10), ('hex', mh), ('layers', bm), ('
         continue
     verts, tets, faces, face_tet, text, vals, disp, hidden_bytes, cell_bytes = fm
     nt = len(tets) // 16
-    # H203: the cells are drawn as the cells they are: a hexahedron has its twelve edges and the diagonals of its tetrahedra are not drawn
     hid = _array.array('i')
     hid.frombytes(hidden_bytes)
     cell_of = _array.array('i')
@@ -604,7 +597,7 @@ if ns is not None and 'mesh' in ns:
 print(took())
 
 # ---------------------------------------------------------------- 13. what the right-click menu writes for a mesh
-stage('13. the call the Engineering > Mesh entries write (H201: every argument, like every other function -- the mesh is no exception)')
+stage('13. the call the Engineering > Mesh entries write')
 import ast
 import inspect
 import json
@@ -635,10 +628,7 @@ check('fluid_analysis from the menu has the fluid domain as a placeholder beside
 print(took())
 
 # ---------------------------------------------------------------- 14. the size of the elements is even
-stage('14. the size of the elements: even over the whole mesh, the element size fitted to the body (H202)')
-# (the user, 2026-11-13, with the picture of an analysis of a cantilever beam: "The element size varies ENOURMOUSLY ... MAXIMUM CONSISTENCY over the entire mesh. If the mesh cannot fit the exact element size, then the
-# element size are adjusted TO FIT AS BEST AS POSSIBLE": the lattice of the tetrahedra started at a corner of the region and its faces cut the cells at an arbitrary offset: the largest tetrahedron of the beam at
-# element size 4 was 24 times the smallest, 13 % of them below a fifth of the median)
+stage('14. the size of the elements: even over the whole mesh, the element size fitted to the body')
 def volume_spread(points, tets):
     vols = []
     for i in range(len(tets) // 4):
@@ -673,8 +663,6 @@ if res is not None:
     largest, low, share, filled = volume_spread(verts, tets)
     check('the analysis of the beam at element size 4: the largest tetrahedron is at most 3 times the smallest', largest <= 3.0, 'largest / smallest {:.2f} ({:,} tetrahedra)'.format(largest, len(tets) // 4))
     check('the analysis of the beam: no tetrahedron below a fifth of the median', share == 0.0, '{:.1f} % of them'.format(100 * share))
-    # (his report, 2026-11-13, of the edges of this beam in the window: "edge defects ... on pretty much every edge": the lattice cut a notch of half an element out of an edge that fell between its
-    # vertices, at the seams of the mirror planes -- the beam lost 0.67 % of its volume, and none of the four long edges had a vertex on the seam)
     check('the analysis of the beam fills the beam: its edges and corners are not cut (volume within 0.2 % of 20000)', abs(filled - 20000.0) / 20000.0 < 0.002, '{:.1f} ({:+.3f} %)'.format(filled, 100 * (filled - 20000.0) / 20000.0))
     bnd = sorted(set(_arr('i', data[2])))
     seam = [v for v in bnd if abs(verts[3 * v] - 50.0) < 1e-3 and abs(abs(verts[3 * v + 1]) - 10.0) < 1e-3 and (abs(verts[3 * v + 2]) < 1e-3 or abs(verts[3 * v + 2] - 10.0) < 1e-3)]
@@ -686,7 +674,7 @@ if hb is not None:
 print(took())
 
 # ---------------------------------------------------------------- 15. the size follows the curvature
-stage('15. curvature_size: the size asked where the surface is flat, smaller where it curves (H193, after Salome: "limit size by surface curvature")')
+stage('15. curvature_size: the size asked where the surface is flat, smaller where it curves')
 hole_plate = difference(box((40, 20, 6), position=(0, 0, 0)), cylinder(2.5, 12, position=(0, 0, 0)))
 try:
     cs = curvature_size(hole_plate, element_size=3.0, segments=16)
@@ -704,8 +692,6 @@ if cs is not None:
     m_c = run('plate with a hole, curvature_size', lambda: mesh_tet4(hole_plate, cs))
     m_u = run('plate with a hole, uniform 3.0', lambda: mesh_tet4(hole_plate, 3.0))
     if m_c is not None and m_u is not None:
-        # (the boundary area says how well the hole is represented: the chords of the 16-gon round it are the whole error.  The volume error did the job of a check until 2026-11-15 and then did not: it is the sum of a chord's loss and
-        # the bulge of the snapped nodes, two errors of nearly the same size that cancel, 0.050 % for the mesh of curvature_size and 0.009 % for the uniform one although the hole is round to 0.03 % of its area in the first and to 0.25 % in the second)
         exact_a = 2 * (40 * 20 - math.pi * 2.5 ** 2) + 2 * (40 + 20) * 6 + 2 * math.pi * 2.5 * 6
         err_c, err_u = abs(m_c.surface_area() - exact_a) / exact_a, abs(m_u.surface_area() - exact_a) / exact_a
         check('curvature_size: the mesh has the hole better than the uniform one (boundary area error {:.3f} % against {:.3f} %)'.format(100 * err_c, 100 * err_u), err_c < err_u, '{:.4f} {:.4f}'.format(err_c, err_u))
@@ -725,7 +711,7 @@ if cs is not None:
         check('curvature_size: the elements on the wall of the hole have about 2 pi R / 16 = 0.98 mm edges (mean {:.2f})'.format(mean_edge), 0.6 < mean_edge < 1.4, '{:.3f} over {} edges'.format(mean_edge, len(wall_edges)))
 print(took())
 
-stage("16. mesh_cartesian: a grid cut by the body, the cut cubes as polyhedra (H193, after Salome's Body Fitting)")
+stage("16. mesh_cartesian: a grid cut by the body, the cut cubes as polyhedra")
 plate_h = difference(box((40, 20, 6), position=(20, 10, 3)), cylinder(2.5, 8, position=(20, 10, 3)))
 exact_h = 4800.0 - math.pi * 2.5 ** 2 * 6
 mc = run('cartesian plate with a hole', lambda: mesh_cartesian(plate_h, 1.0))
@@ -735,8 +721,6 @@ if mc is not None:
     qc = mc.quality()
     check('cartesian: no cell inside out, the worst scaled Jacobian of the others above 0.7 (the old hexahedra of this plate: 0.077)', qc.negative == 0 and qc.metrics['scaled_jacobian'][0] > 0.7,
           '{} negative, {:.3f}'.format(qc.negative, qc.metrics['scaled_jacobian'][0]))
-    # (the default threshold is 4 since 2026-11-15, Salome's quarter: the cut cells under a quarter of a cube are joined, which makes polyhedra that are not convex -- the worst orthogonal quality of this plate 0.50, where
-    # threshold=10 gave 0.89 and this check asked for more than 0.85; the bound is 0.4 now, a solver wants more than 0.1)
     check('cartesian: skewness under 0.7, orthogonal quality over 0.4', qc.metrics['skewness'][2] < 0.7 and qc.metrics['orthogonal_quality'][0] > 0.4,
           'skewness {:.3f}, orthogonal {:.3f}'.format(qc.metrics['skewness'][2], qc.metrics['orthogonal_quality'][0]))
     # the nodes of the boundary lie on the surface, and the boundary is closed (every edge of its faces is shared by two)
@@ -752,9 +736,6 @@ if mc is not None:
     values = meshing._eval(plate_h, [(Pc[3 * v], Pc[3 * v + 1], Pc[3 * v + 2]) for v in sorted(boundary)])
     check('cartesian: every node of the boundary is within 0.03 mm of the surface', max(abs(v) for v in values) < 0.03, '{:.4f}'.format(max(abs(v) for v in values)))
     check('cartesian: the boundary is closed (every edge of its faces is the edge of two)', all(v == 2 for v in edge_use.values()), '{} edges, {} not twice'.format(len(edge_use), sum(1 for v in edge_use.values() if v != 2)))
-    # H223 (the user, 2026-11-16, of the default size on the real bracket: "almost half the edges are chamfered instead of clean"): the planes of the grid are put on the flat faces of the body that stand square to an axis.  A block with a
-    # smaller block on it, every face of them flat and square to an axis, but the step and the sides of the upper block off the planes of a grid of equal cubes: aligned the cells are whole bricks that hold it exactly, on equal
-    # cubes the faces cut cells and every cut across an edge is a bevel
     step_lower = box((40.0, 30.0, 20.0), position=(0.0, 0.0, 10.0))
     step_upper = box((14.3, 11.7, 20.0), position=(5.1, 2.3, 30.0))
     step_body = union(step_lower, step_upper)
@@ -805,7 +786,6 @@ if mc is not None:
         qt = mt.quality()
         check('cartesian: a tilted cylinder (edges off the grid): volume within 3 %, no cell inside out, scaled Jacobian above 0.3', abs(mt.volume() - exact_t) / exact_t < 0.03 and qt.negative == 0
               and qt.metrics['scaled_jacobian'][0] > 0.3, '{:+.2f} %, {} negative, {:.3f}'.format(100 * (mt.volume() - exact_t) / exact_t, qt.negative, qt.metrics['scaled_jacobian'][0]))
-        # (H223, 2026-11-15, "MILES worse than the tet mesher": a small cut cell is JOINED to a neighbour and not left out, which opened the surface up to 0.65 of a cube; the nodes the snap took for on the surface are put ON it)
         Pt = mt.nodes
         skin_t = set()
         for kind in list(mt.faces):
@@ -815,7 +795,6 @@ if mc is not None:
         check('cartesian: a tilted cylinder: every node of the boundary is within 0.01 mm of the surface (the nodes the snap took for on it are put on it)', max(abs(v) for v in vt) < 0.01, '{:.4f} mm'.format(max(abs(v) for v in vt)))
         vols_t = [meshing._cell_volume(Pt, kind, mt.corners(kind, i)) for kind in meshing.SOLIDS for i in range(mt.cell_count(kind))] + [meshing._poly_volume(Pt, fcs) for fcs in mt.polyhedra()]
         check('cartesian: a tilted cylinder: no cell holds less than a tenth of a cube (the small cut cells are joined to a neighbour, not left out)', min(vols_t) >= 0.095 * mt.element_size ** 3, '{:.3f} of a cube'.format(min(vols_t) / mt.element_size ** 3))
-        # (H223, 2026-11-15: the tetrahedra's collapse for the cut cells -- two nodes that stand beside each other are one node --, and no node on a side of a face of the grid, which left faces whose outline doubles back on itself)
         short_t = []
         for kind in meshing.SOLIDS:
             for i in range(mt.cell_count(kind)):
@@ -839,17 +818,12 @@ if mc is not None:
             vols_j = [meshing._cell_volume(mj.nodes, kind, mj.corners(kind, i)) for kind in meshing.SOLIDS for i in range(mj.cell_count(kind))] + [meshing._poly_volume(mj.nodes, fcs) for fcs in mj.polyhedra()]
             check('cartesian: threshold=4 makes no cell smaller than a quarter of a cube (a tilted cylinder), the volume stays within 3 %', min(vols_j) >= 0.24 * mj.element_size ** 3 and abs(mj.volume() - exact_t) / exact_t < 0.03,
                   '{:.3f} of a cube, {:+.2f} %'.format(min(vols_j) / mj.element_size ** 3, 100 * (mj.volume() - exact_t) / exact_t))
-    # a body is meshed the same wherever it stands (found by the element types walkthrough, 2026-11-14): the volume of a cut cell was taken from the origin of the coordinates, which is the same for a closed cell and not for
-    # the flat piece of two quadrilaterals that a face lying on the grid leaves in a cube -- its volume was its distance from the origin: the plate 120 mm along y got 50 such cells (13,388 mm3 for 4,498) and, with mesh_hex_quanta,
-    # 50 cubes too many (+4.1 %)
     plate_far = difference(box((40, 20, 6), position=(50, 130, -67)), cylinder(2.5, 8, position=(50, 130, -67)))
     mcf = run('cartesian plate with a hole 140 mm from the origin', lambda: mesh_cartesian(plate_far, 1.0))
     if mcf is not None:
         flat_cells = sum(1 for faces in mcf.polyhedra() if len(faces) < 4)
         check('cartesian: the same plate 140 mm from the origin has the same cells and volume, and no flat cell of two faces', mcf.cell_count() == mc.cell_count() and abs(mcf.volume() - mc.volume()) < 1e-4 * mc.volume() and flat_cells == 0,
               '{} against {} cells, volume {:.2f} against {:.2f}, {} flat'.format(mcf.cell_count(), mc.cell_count(), mcf.volume(), mc.volume(), flat_cells))
-    # the field is evaluated in single precision, so a point on a face of a body 70 mm from the origin reads +4e-6 and not 0: the crossing search of the grid found no sign change along the links in a face that lies on a plane of
-    # the grid, the cube lost its face on the surface and was half a cube or was left out -- an L of two boxes (found by the fuzz of the hexahedra, 2026-11-14) had 153 cubes there and 171 at the origin
     La, Lb, Lc = 11.553526645110923, 19.66757147830088, 4.465826806177563
 
     def L_at(ox, oy, oz):
@@ -864,7 +838,6 @@ if mc is not None:
     if mhn is not None and mhf is not None:
         check('hex: the same plate 140 mm from the origin has the same cubes and volume ({} against {})'.format(mhf.cell_count(), mhn.cell_count()), mhf.cell_count() == mhn.cell_count() and abs(mhf.volume() - mhn.volume()) < 1e-6 * mhn.volume(),
               '{:.2f} against {:.2f}'.format(mhf.volume(), mhn.volume()))
-    # a thin wall with the default size of the grids (H193, 2026-11-14): a tube with a wall of 0.6 mm and a length of 40 was meshed at 1 mm and held 22 % of its volume with hexahedra, 61 % with the cartesian cells
     tube_t = difference(cylinder(10, 40, position=(0, 0, 20)), cylinder(9.4, 50, position=(0, 0, 20)))
     exact_tube = math.pi * (100 - 9.4 ** 2) * 40
     mtc = run('cartesian thin tube, the default size', lambda: mesh_cartesian(tube_t))
@@ -876,7 +849,7 @@ if mc is not None:
 print(took())
 
 # ---------------------------------------------------------------- 17. Extrusion 3D
-stage("17. mesh_hex_extrusion: the end face meshed with quadrilaterals and swept (Salome's Extrusion 3D, H203)")
+stage("17. mesh_hex_extrusion: the end face meshed with quadrilaterals and swept")
 plate_e = difference(box((40, 20, 6), position=(20, 10, 3)), cylinder(2.5, 8, position=(20, 10, 3)))
 exact_e = 4800.0 - math.pi * 2.5 ** 2 * 6
 me = run('extrusion of a plate with a hole', lambda: mesh_hex_extrusion(plate_e, 1.0))
@@ -884,9 +857,6 @@ if me is not None:
     qe = me.quality()
     check('extrusion: hexahedra only', me.cell_count() == me.cell_count('hex8') > 1000, repr(me)[:120])
     check('extrusion: the surface is fitted, the volume within 0.5 % ({:+.2f} %)'.format(100 * (me.volume() - exact_e) / exact_e), abs(me.volume() - exact_e) / exact_e < 0.005, '')
-    # (H226: the end face of a symmetric plate is made on one side of each mirror plane and mirrored.  The four quadrilaterals at the two points where the rim of the hole meets a plane have a corner of 36 degrees, the corner
-    # of the triangle of the tetrahedral mesh there, which a node on the rim and on the plane cannot move off: scaled Jacobian 0.594 where the whole end face (symmetry=None) has 0.707.  The bound is the program's own limit of a
-    # good mesh, 0.5 -- the quality table calls a worst scaled Jacobian of 0.5059 "good" -- not 0.6)
     check('extrusion: no cell inside out, the worst scaled Jacobian above 0.5 (good), the mean above 0.9 (the old hexahedra of this plate: 0.077)',
           qe.negative == 0 and qe.metrics['scaled_jacobian'][0] > 0.5 and qe.metrics['scaled_jacobian'][1] > 0.9, '{} negative, {:.3f}, {:.3f}'.format(qe.negative, qe.metrics['scaled_jacobian'][0], qe.metrics['scaled_jacobian'][1]))
     check('extrusion: no cell stretched beyond an aspect ratio of 4', qe.metrics['aspect_ratio'][2] < 4.0, '{:.2f}'.format(qe.metrics['aspect_ratio'][2]))
@@ -920,7 +890,6 @@ if mh_layers is not None:
     check('extrusion: the layers asked for (1, 2, 3 of 6 mm: faces at 0, 1, 3, 6)', len(zs) == 4 and abs(zs[1] - 1.0) < 1e-6 and abs(zs[2] - 3.0) < 1e-6, str(zs))
 print(took())
 
-# ---------------------------------------------------------------- 18. the 10-node tetrahedra at a curved boundary (H193: "EVERY type good")
 stage('18. tet10 at a curved boundary: no element turned inside out by the nodes put on the surface')
 
 
@@ -994,7 +963,7 @@ check('axes: tetrahedra have no grid to turn: mesh_tet4 has no axes argument', r
 print(took())
 
 # ---------------------------------------------------------------- 21. Netgen's optimization of the tetrahedra, in the kernel
-stage("21. the mender of the tetrahedra in the kernel after Netgen's open source (H193): the split of an edge, the smoothing of a node, the mended mesh against the raw lattice, the volume note")
+stage("21. the mender of the tetrahedra in the kernel after Netgen's open source: the split of an edge, the smoothing of a node, the mended mesh against the raw lattice, the volume note")
 S3 = math.sqrt(3.0)
 
 
@@ -1079,7 +1048,7 @@ check('volume note: a cube meshed whole has no note, a cube with a plate thinner
 print(took())
 
 # ---------------------------------------------------------------- 22. thin parts: the default element size holds them
-stage("22. a body with thin walls keeps them at its default element size (H193: the lattice loses a wall thinner than about 0.7 of its spacing; the kernel's probe says where, the size follows)")
+stage("22. a body with thin walls keeps them at its default element size")
 from fieldes.stdlib.element_size import default_element_size as _default_size
 thin_parts = [
     # (the label, the body, its box, its volume, whether it is meshed: the shell box of the examples of the report has 600,000 tetrahedra and is looked at in a window; here its size is looked at)
@@ -1104,8 +1073,7 @@ given_ = run('a size that is given', lambda: mesh_tet4(sheet_, 1.0))
 check('thin parts: an element size that is given is used as it is ({} mm; the volume note says what the mesh lost)'.format(given_.element_size if given_ is not None else None), given_ is not None and given_.element_size == 1.0 and any('holds' in n_ for n_ in given_.quality().notes), '')
 print(took())
 
-# ---------------------------------------------------------------- 24. layers of hexahedra on a wall (Salome's Viscous Layers on Extrusion 3D, H213)
-stage("24. boundary_layers on mesh_hex_extrusion: hexahedra swept from the quadrilaterals of the core to the wall (H213)")
+stage("24. boundary_layers on mesh_hex_extrusion: hexahedra swept from the quadrilaterals of the core to the wall")
 pin_ = cylinder(3, 10)
 le = run('plate with layers', lambda: mesh_hex_extrusion(difference(box((16, 16, 4)), pin_), 1.0, boundary_layers=inflation_layers(pin_, first_height=0.2, growth_rate=1.3, layers=4)))
 if le is not None:
@@ -1122,7 +1090,6 @@ for function_ in (mesh_hex_quanta, mesh_hex20_quanta, mesh_cartesian, mesh_tet10
 check('layers: the grids of cubes and the 10-node tetrahedra have no boundary_layers argument (a staircase and a quadratic tetrahedron have no layer to follow)', not no_layers, str(no_layers))
 print(took())
 
-# ---------------------------------------------------------------- 27. the meshing section of the Engineering menu: Volume and Surface (the user, 2026-11-14)
 stage("27. the meshing section of the Engineering menu has two sections, Volume and Surface, and a function of its own for every element type")
 import json as json_
 from fieldes import menu_catalog as menu_catalog_

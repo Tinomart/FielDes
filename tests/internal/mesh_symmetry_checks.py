@@ -1,6 +1,5 @@
 '''
-Checks of the symmetry of meshes (H226; the user, 2026-11-16: "I meshed the bracket myself from a file and the mesh is just not symmetrical, despite the part being symmetrical"; "THAT APPLIES FOR ALL MESHING CORRECT?";
-"this should certainly be an argument for each meshing that can turn it off. But I would definitely have it on by default").  A part that is symmetric about a plane through the middle of its box is meshed as the mirror image of
+Checks of the symmetry of meshes.  A part that is symmetric about a plane through the middle of its box is meshed as the mirror image of
 a half, by every meshing function, and `symmetry=None` turns it off.  Every mesh is compared with ITS OWN MIRROR IMAGE: the nodes, and the cells and boundary faces by their nodes, about the middle plane of the mesh -- a mesh that is
 symmetric has no node, cell or face without its image.  Run as a FielDes file in the window (the part is then in the viewport as well).
 '''

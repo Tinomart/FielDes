@@ -11,11 +11,11 @@ loads, for a lattice that follows it, for colouring — without leaving the idea
 
 ## In the viewport
 
-**Right-click a model**, then **Select Surface** (the other entry, **Operation**, writes an operation on the model: see [the interface](interface.md#the-viewport)). A menu offers the variables of the flood fill:
+**Right-click a model**, then **Select surface** (the other entry, **Operation**, writes an operation on the model: see [the interface](interface.md#the-viewport)). A menu offers the variables of the flood fill:
 
 | | |
 |---|---|
-| **Spread** | *Flat face*: the patch spreads while the surface faces the way it does at your click (a flat face, or a gently curved one). *Round / smooth faces*: it spreads over round faces — a cylinder, a fillet, a rounded skin — until the surface bends tighter than the angle allows, or to a sharp edge |
+| **Spread** | *Flat face*: the patch spreads while the surface faces the way it does at your click (a flat face, or a gently curved one). *Round faces*: it spreads over round faces — a cylinder, a fillet, a rounded skin — until the surface bends tighter than the angle allows, or to a sharp edge |
 | **Angle** | flat: how far from the click's direction the surface may face; smooth: how much the surface may turn within 10 mm of the walk — a limit on how tightly it bends (30° per 10 mm: a bend of radius under about 19 mm stops it). Default 10° (flat) and 35° (smooth) |
 | **Radius** | stop this far from the click (no limit by default) |
 
@@ -111,19 +111,19 @@ See [Analysis](analysis.md#boundary-conditions) and [Lattices](lattices.md#latti
 
 ## Corners and edges
 
-A right-click on a body adds entries to the menu, below *Select Surface*: *Point at the centre of this face* wherever the click is on a surface, and -- **near one of its edges or corners**
+A right-click on a body adds entries to the menu, below *Select surface*: *Face centre point* wherever the click is on a surface, and -- **near one of its edges or corners**
 (within about thirty pixels), and only where it is true -- the ones that follow. A click on a face far from any edge offers only the first:
 
 | Entry | Writes | Makes |
 |---|---|---|
-| **Point at the centre of this face** | `face_center_1 = face_center(select_surface(part, (x, y, z)))` | a point at the middle of the face the click is on (the mean of the places it was sampled at: the centre of a disc, the centre of the area of an L) |
-| **Point at the centre of the circle** | `circle_center_1 = circle_center_at(part, (x, y, z))` | a point at the centre of the circular edge nearest the click -- the rim of a cylinder or a hole, the base of a cone (offered only for an edge that is a circle) |
-| **Point at the rounded corner** | `corner_1 = corner_at(part, (x, y, z), rounded=True)` | a rounded corner has no corner: this is the corner the rounding replaced, where the flat faces round it meet (offered where there is no sharp corner but a rounding) |
-| **Point on the rounded edge** | `edge_point_1 = edge_point_at(part, (x, y, z), rounded=True)` | a point of the sharp edge the rounding of an edge replaced, where the flat faces on both sides meet |
-| **Point at the corner** | `corner_1 = corner_at(part, (x, y, z))` | a point, exactly where three faces of the body meet, the corner nearest the click |
-| **Point on the edge** | `edge_point_1 = edge_point_at(part, (x, y, z))` | a point of the edge nearest the click -- any edge, a circle too (the rim of a cylinder) |
-| **Line along the edge** | `edge_1 = edge_at(part, (x, y, z))` | the straight edge nearest the click as a `polyline` of two points, from its corner to its corner (offered only for an edge that is a straight line) |
-| **Lines along connected edges** | `edge_1 = edge_at(part, (x, y, z))`, `edge_2 = edge_at(part, (x, y, z))`, ... one for each edge | every straight edge that is joined to the edge nearest the click through its corners, in every direction (a cube gives its twelve): each is the line of Line along the edge, made at the middle of its edge, so each follows the body and fillet and chamfer take them; offered beside Line along the edge. An edge that is not a straight line is not followed (`fieldes.stdlib.features.connected_edges` does the search) |
+| **Face centre point** | `face_center_1 = face_center(select_surface(part, (x, y, z)))` | a point at the middle of the face the click is on (the mean of the places it was sampled at: the centre of a disc, the centre of the area of an L) |
+| **Circle centre point** | `circle_center_1 = circle_center_at(part, (x, y, z))` | a point at the centre of the circular edge nearest the click -- the rim of a cylinder or a hole, the base of a cone (offered only for an edge that is a circle) |
+| **Rounded corner point** | `corner_1 = corner_at(part, (x, y, z), rounded=True)` | a rounded corner has no corner: this is the corner the rounding replaced, where the flat faces round it meet (offered where there is no sharp corner but a rounding) |
+| **Rounded edge point** | `edge_point_1 = edge_point_at(part, (x, y, z), rounded=True)` | a point of the sharp edge the rounding of an edge replaced, where the flat faces on both sides meet |
+| **Corner point** | `corner_1 = corner_at(part, (x, y, z))` | a point, exactly where three faces of the body meet, the corner nearest the click |
+| **Edge point** | `edge_point_1 = edge_point_at(part, (x, y, z))` | a point of the edge nearest the click -- any edge, a circle too (the rim of a cylinder) |
+| **Edge line** | `edge_1 = edge_at(part, (x, y, z))` | the straight edge nearest the click as a `polyline` of two points, from its corner to its corner (offered only for an edge that is a straight line) |
+| **Connected edge lines** | `edge_1 = edge_at(part, (x, y, z))`, `edge_2 = edge_at(part, (x, y, z))`, ... one for each edge | every straight edge that is joined to the edge nearest the click through its corners, in every direction (a cube gives its twelve): each is the line of Edge line, made at the middle of its edge, so each follows the body and fillet and chamfer take them; offered beside Edge line. An edge that is not a straight line is not followed (`fieldes.stdlib.features.connected_edges` does the search) |
 
 Like `select_surface`, they are made from the body's **field** alone -- its value and its gradient, which is the surface normal --, and no mesh of the body is made or read: the surface
 round the click is sampled and its normals are sorted into faces; two faces that meet at a sharp angle make an edge, three make a corner, and the place is where the planes of the faces

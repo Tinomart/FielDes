@@ -39,6 +39,9 @@ Syntax::Syntax(QTextDocument* doc)
         // (only where an argument goes: after a bracket, a comma, an `=` or the indentation of its own line, and before a comma or a closing
         // bracket -- not the `...` that is the whole body of a stub function)
         m_rules << Rule(R"((?:(?<=[(\[,=])|(?<=\s))\.\.\.(?=\s*[,)\]]))", hole_format);
+        // (the placeholders of a Python block: `___` where a name goes, and `...` as a value, in a header or as the code of a block)
+        m_rules << Rule(R"(\b___\b)", hole_format);
+        m_rules << Rule(R"((?<==\s)\.\.\.|(?<=return\s)\.\.\.|(?<=if\s)\.\.\.|(?<=while\s)\.\.\.|(?<=in\s)\.\.\.|(?<=except\s)\.\.\.|(?<={)\.\.\.|(?<=:\s)\.\.\.|^\s+\.\.\.\s*$|(?<=[\[(])\.\.\.(?=\s+for\b))", hole_format);
     }
 
     {   // Strings

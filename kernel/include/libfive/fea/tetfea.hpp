@@ -67,11 +67,6 @@ public:
 
     const TetMesh& mesh() const { return *m_mesh; }
 
-    /*  H160 (the user, 2026-11-09, of the optimised rifle: "THE FIELD IS FUCKING IMPORTANT ... THE FIELD IS FUCKING BROKEN"): a DESIGN field -- the density of a topology optimisation -- is defined on the elements and nowhere
-     *  else: it is VOID (0) where no tetrahedron holds the point.  `locate` gave such a point the value of the nearest tetrahedron, which is right for a stress drawn on a surface that the tetrahedra only approximate, and wrong
-     *  for a density: material appeared outside the design space, as slabs past the walls of the mesh and as scraps in its bays.  How far the box [lower, upper] is from the box of the mesh (0 where they meet), and whether
-     *  some point of the box may lie outside every tetrahedron (it reaches out of the mesh's box, or overlaps a grid cell that holds a piece of the mesh's boundary or none of the mesh at all): what an interval of a
-     *  design field has to hold, 0, besides the values of the nodes  */
     double outsideDistance(const Eigen::Vector3d& lower, const Eigen::Vector3d& upper) const;
     bool boxMayHaveVoid(const Eigen::Vector3d& lower, const Eigen::Vector3d& upper) const;
 
@@ -80,8 +75,6 @@ private:
     void buildClasses() const;
     mutable std::once_flag m_classOnce;
     mutable std::vector<uint8_t> m_cellClass;           // per cell: 0 wholly outside the mesh, 1 wholly inside it, 2 holds a piece of its boundary (built on the first use, see buildClasses)
-    /*  H193 (a thin plate's result took the viewer 44 s to draw: a point outside the mesh cost 60 to 430 us to locate, 2 us inside): the nearest point of a mesh to a point outside it lies on a
-     *  BOUNDARY face (one that belongs to a single tetrahedron), so only those are projected on.  Built on the first point that no tetrahedron holds.  */
     void buildBoundary() const;
     mutable std::once_flag m_boundaryOnce;
     mutable std::vector<uint8_t> m_boundaryFaces;       // per tetrahedron: bit q set when its face opposite corner q is a boundary face
@@ -143,8 +136,6 @@ public:
      *  rest of the part, a modal analysis holds the part still (the displacement means nothing to a vibration), and a topology optimization
      *  refuses it  */
     void addSupport(const Tree& region, bool x, bool y, bool z, int loadCase = -1, Eigen::Vector3d displacement = Eigen::Vector3d::Zero());
-    /*  A restraint of the turning of the part where `region` is (H192): the mean turn of the nodes there about an axis through their centre -- about x, y and z where the flag is
-     *  set -- is held at `angle` (radians; 0 does not let the region turn), see TurnConstraint.  For a static analysis on linear tetrahedra; the others refuse it  */
     void addTurn(const Tree& region, bool x, bool y, bool z, Eigen::Vector3d angle);
     /*  A load in a load case (0, 1, ...): topology optimization makes the part stiff for each
      *  case on its own; a static analysis applies every load together  */
@@ -152,9 +143,6 @@ public:
     /*  The same, with the total spread over the region's surface in proportion to a field (taken at the centres of the boundary
      *  triangles; not negative) instead of evenly by area: a pressure that is not the same everywhere  */
     void addForceProfile(const Tree& region, Eigen::Vector3d total, int loadCase, const Tree& profile);
-    /*  A PRESSURE (the user, 2026-11-14: "Implement pressure then as a boundary condition ... It takes a surface always"): `value` (MPa) acts at right angles on every boundary face of the part inside the
-     *  region -- positive pushes into the part, negative pulls on it (a traction) --, each face taking value x its area (x the profile there, when one is given) along its own normal, shared by its corners.
-     *  Unlike a force, whose total is spread evenly in one direction, it follows a curved surface  */
     void addPressure(const Tree& region, double value, int loadCase, const Tree& profile);
 
     /*  The supports and loads act on the body only: a node farther outside it than `slack` is never held, and a boundary face with a corner farther

@@ -321,7 +321,7 @@ struct Tutorial::Step
     std::function<QRect()> aim;                         // what the arrow ends at, and is framed: a row of the tree (the arrow ends at its edge that faces
                                                         // the card, so it never crosses what it points at)
     std::function<QVector<QRect>()> aims;               // every row of the tree the step asks the user to select, all of them framed (a step that needs four clicks shows four frames; the arrow ends at `aim`, the first)
-    bool dragFocus = false;                             // `focus` is the row that is dragged onto `aim`: a thin dashed outline and ONE curved arrow from it to the target, not two equal frames (the user, 2026-10-27 and 28, of the step
+    bool dragFocus = false;
                                                         // "One model, two places": "this does not require you to select both of those object, being confusing to the user")
     std::function<QRect()> cardNear;                    // the card stands beside this (default: everything the user may touch in the step)
     bool closeRows = false;                             // the tree shows only what the step is about: every row with rows under it is closed ...
@@ -377,9 +377,6 @@ Tutorial::Tutorial(QMainWindow* window, View* view, Editor* editor, std::functio
         "#TourCard QPushButton#TourSkip { background: transparent; border: none; color: #93a1a1; padding: 5px 4px; }"
         "#TourCard QPushButton#TourSkip:hover { color: #eee8d5; text-decoration: underline; }"
         "#TourCard QPushButton#TourChapters { padding: 5px 10px; }"
-        // The card that ends a chapter is not a step, and does not look like one (the user, 2026-10-27: "I also don't like how the chapter completion look so similar to the regular prompts. Make it
-        // different in visual style, so that the user knows that when this is not just a regular step"): a light card on the dimmed window, where every step is a dark one, with a banner that says
-        // the chapter is done and the buttons of the chapter that comes
         "#TourCard[milestone=\"true\"] { background: #fdf6e3; border: 3px solid #ffcc33; border-radius: 14px; }"
         "#TourCard[milestone=\"true\"] QLabel { color: #073642; }"
         "#TourCard[milestone=\"true\"] QPushButton { color: #073642; background: rgba(7, 54, 66, 20); border: 1px solid rgba(7, 54, 66, 110); }"
@@ -432,8 +429,6 @@ Tutorial::Tutorial(QMainWindow* window, View* view, Editor* editor, std::functio
     buttons->addStretch(1);
     buttons->addWidget(m_back);
     buttons->addWidget(m_show);
-    // The last card leads on to the examples (the user, 2026-10-27: "The end of the tour should lead the user to the example files again, if they want to check out more"): a button that ends the tour
-    // and opens the list of the examples, as File > Open example file does
     m_examples = new QPushButton(T("Open the examples"));
     m_examples->setObjectName("TourNext");
     m_examples->setCursor(Qt::PointingHandCursor);
@@ -443,8 +438,6 @@ Tutorial::Tutorial(QMainWindow* window, View* view, Editor* editor, std::functio
     buttons->addWidget(m_next);
     col->addLayout(buttons);
     for (auto b : {m_back, m_show, m_next}) b->setCursor(Qt::PointingHandCursor);
-    // (the buttons of the card are clicked, not tabbed to: one that had the keyboard was drawn with a dark focus box round it -- the user, 2026-10-28: "this ugly weird box around every single one of these that
-    // shouldn't be there" --, and the keys belong to the viewport and the editor, not to the card)
     for (auto b : {m_chapters, m_skipTour, m_back, m_show, m_next, m_examples}) b->setFocusPolicy(Qt::NoFocus);
     connect(m_chapters, &QPushButton::clicked, this, [this] { showChapters(); });
     connect(m_skipTour, &QPushButton::clicked, this, [this] { skip(); });
@@ -637,7 +630,6 @@ QAction* Tutorial::sectionAction() const
 ////////////////////////////////////////////////////////////////////////////////
 // The state of a step
 
-// A step that is reached again (Back, or forward again) puts its own base model there, whatever the user made in it before: ensureModel does not keep the user's work then (the user, 2026-11-04, H85: "EVERY STEP HAS A STATE THAT IT IS RESET TO WHEN THE STEP BEGINS")
 static bool s_freshModel = false;
 
 Tutorial::State Tutorial::capture() const
@@ -1218,15 +1210,17 @@ void Tutorial::buildSteps()
                 *choose = [this, walk, entry, over, menu, tries, choose] {
                     if (!menu) { over(); return; }
                     bool there = false;
-                    for (QAction* a : menu->actions()) there = there || QString(a->text()).remove('&') == entry;
+                    for (QAction* a : menu->actions())
+                        if (a->menu() && QString(a->text()).remove('&') == T("Selection"))
+                            for (QAction* b : a->menu()->actions()) there = there || QString(b->text()).remove('&') == entry;
                     if (!there && ++*tries < 40) { after(250, *choose); return; }
-                    (*walk)(menu.data(), menu.data(), QStringList{entry}, [this, over] { after(1500, over); });
+                    (*walk)(menu.data(), menu.data(), QStringList{T("Selection"), entry}, [this, over] { after(1500, over); });
                 };
                 (*choose)();
             });
         });
     };
-    // (a face of a body selected as a hand does it: the viewport is right-clicked on the face, Select Surface is chosen, and Select is pressed in the form that opens -- the flat face under the click is
+    // (a face of a body selected as a hand does it: the viewport is right-clicked on the face, Select surface is chosen, and Select is pressed in the form that opens -- the flat face under the click is
     // written as a model of its own)
     auto pickFace = [this, walk](QVector3D at, std::function<void()> over) {
         const QPoint where = m_view->screenPoint(at);
@@ -1237,7 +1231,7 @@ void Tutorial::buildSteps()
             fakeClick(m_view, where, Qt::RightButton, [this, walk, over] {
                 auto root = qobject_cast<QMenu*>(openMenu());
                 if (!root) { m_busy = false; hideCursor(); over(); return; }
-                (*walk)(root, root, QStringList{T("Select Surface")}, [this, over] {
+                (*walk)(root, root, QStringList{T("Selection"), T("Select surface")}, [this, over] {
                     // (the form of the selection opens a moment after the menu has gone)
                     after(700, [this, over] {
                         QWidget* form = QApplication::activePopupWidget();
@@ -1324,7 +1318,7 @@ void Tutorial::buildSteps()
                    "in FielDes itself. The data from those steps creates fields that can directly improve your designs.")
                  + "\n\n" + T("Happy designing, and I hope FielDes can make your workflows faster and more intuitive.")
                  + "\n\n" + "-Tino";
-        s.hint = T("The tour has twelve chapters. Each ends with a choice: go on, or explore on your own. Help ▸ Guided tour starts it again where you stopped.");
+        s.hint = T("The tour has %1 chapters. Each ends with a choice: go on, or explore on your own. Help ▸ Guided tour starts it again where you stopped.").arg(chapterCount());
         s.welcome = true;
         s.place = Center;
         add(s);
@@ -1950,8 +1944,6 @@ void Tutorial::buildSteps()
         // (the step is about the GAP above drilled -- the thin place between two rows where the + in a circle shows --, not about the row: the frame and the arrow are at the gap, so that
         // nothing says "click drilled")
         s.aim = [this, scene]() -> QRect {
-            // (once the section is there the gap is gone: "drilled" stands under the new row, and a frame and an arrow at the place of the gap crossed the field where its name is typed -- the user,
-            // 2026-10-28, of this step: "this is still visually broken")
             static const QRegularExpression made(R"(^\s*#\s*SECTION\b)", QRegularExpression::MultilineOption);
             if (made.match(m_editor->getScript()).hasMatch()) return QRect();
             const QRect r = scene()->visibleRowRect("drilled", m_window);
@@ -2186,8 +2178,6 @@ void Tutorial::buildSteps()
             scene()->clearSelection();
         };
         s.done = [this] { return m_editor->getScript().contains(QRegularExpression("#\\s*shadow:\\s*knob")); };
-        // (the step asks for one drag, of knob onto capped, and nothing is to be selected: what the drag left selected is put away, so that two rows in the tree do not read as "select both" --
-        // the user, 2026-10-27, of this step: "this does not require you to select both of those objects, being confusing to the user")
         s.onDone = [this, scene] { scene()->clearSelection(); };
         s.doneNote = T("Nice. knob did not move: capped only holds a reference to it.");
         s.show = [this, scene](std::function<void()> over) {
@@ -2205,7 +2195,7 @@ void Tutorial::buildSteps()
         Step s;
         s.title = T("Points, edges and faces");
         s.text = T("A right-click on a body offers more than operations. Close to a corner it offers a point at the corner, close to an edge a point on it or the edge as a line, and on a face a point "
-                   "at its centre -- and Select Surface makes the whole face a model. Right-click base close to one of its top corners and choose Point at the corner.");
+                   "at its centre -- and Select surface makes the whole face a model. Right-click base close to one of its top corners and choose Selection, then Corner point.");
         s.hint = T("The point is written under the base: corner_1 = corner_at(base, (x, y, z)). It is found from the field of base, so it follows the base when the base changes. Or press Show me.");
         s.code = linesWith("^base =|^corner_\\d+ =");
         s.holes = both;
@@ -2224,7 +2214,7 @@ void Tutorial::buildSteps()
         };
         s.done = [this] { return m_editor->getScript().contains(QRegularExpression(R"(^\w+ = corner_at\(base)", QRegularExpression::MultilineOption)); };
         s.doneNote = T("Nice. The corner is a point of its own, and the line follows the base.");
-        s.show = [=](std::function<void()> over) { rightClickBody(QVector3D(22.5, -12.5, 6), T("Point at the corner"), over); };
+        s.show = [=](std::function<void()> over) { rightClickBody(QVector3D(22.5, -12.5, 6), T("Corner point"), over); };
         add(s);
     }
     // 19b: snapping one body onto another (chapter 3: the S key moves a body so that the points, edges or faces selected on two bodies meet)
@@ -2234,7 +2224,7 @@ void Tutorial::buildSteps()
         s.title = T("Snap one body onto another");
         s.text = T("base and peg are two bodies, and each carries a point: corner on the base, tip at the foot of the peg. Select tip, then Ctrl+click corner, and press S. The peg moves until "
                    "its tip is on the corner. Nothing new is made: the peg's own position is written into its line, as the gizmo does.");
-        s.hint = T("The first point selected is on the body that moves. Points, edges and faces of a body are made with right-click ▸ Select Surface and the corner and edge entries. "
+        s.hint = T("The first point selected is on the body that moves. Points, edges and faces of a body are made with right-click ▸ Selection ▸ Select surface and the corner and edge entries. "
                    "S is also View ▸ Snap. Or press Show me.");
         s.code = linesWith("^(base|peg|corner|tip) =");
         s.holes = both;
@@ -2315,8 +2305,6 @@ void Tutorial::buildSteps()
             scene()->clearSelection();
             m_view->setWorkPlaneOpen(false);
             m_view->standardView(View::VIEW_TOP);              // (the plane that opens is parallel to the view: the one the points go on)
-            // (the plane is kept between two openings: one made earlier, from another view, came back turned -- normal (0.67, -0.59, 0.45) in the picture of the user, 2026-10-27: "why the hell is the
-            // workplane rotated right now" --, and the camera is still turning to the top view here, so the plane is not asked of it: it is the pad's own, flat, through the origin)
             m_view->setWorkPlaneFrame(QVector3D(0, 0, 0), QVector3D(1, 0, 0), QVector3D(0, 1, 0));
             m_view->setFocus(Qt::OtherFocusReason);            // (Shift+W acts while the viewport has the keyboard)
         };
@@ -2349,7 +2337,7 @@ void Tutorial::buildSteps()
         s.title = T("Stop drawing, start again");
         s.text = T("While you draw, every click puts down a point. Right-click in the viewport to stop drawing: clicks select, move, turn and scale things as usual again. Press E to start "
                    "again where you were; E also goes on to the next kind of drawing: line, spline, point.");
-        s.hint = T("The View menu has the same: Work plane: select, do not draw. A right click and drag still pans the view. Or press Show me.");
+        s.hint = T("The View menu has the same: Select only. A right click and drag still pans the view. Or press Show me.");
         s.holes = holesOf(viewWidget);
         s.place = InsideBottom;
         s.keys = true;
@@ -2577,9 +2565,6 @@ void Tutorial::buildSteps()
         s.keys = true;
         s.group = "copies";
         s.closeRows = true;
-        // The step is done when what it teaches is done, not when its first key is pressed (the user, 2026-10-27: "this step should only count as complete once you have moved and edited them after
-        // creating the copy"): the copy is made, it has been moved or turned -- a position or a rotation of its own is written into its call --, and the shape of bolt has been changed after the
-        // copy was made (its numbers, or a handle pulled: not its own place).  What is still missing is said in the note under the text
         auto shapeAtCopy = std::make_shared<QString>();
         auto shapeOfBolt = [statementAt] {
             QString t = statementAt("bolt =").text + "\n" + statementAt("bolt = handles(").text;
@@ -2713,8 +2698,6 @@ void Tutorial::buildSteps()
         };
         add(s);
     }
-    // 25a2: the symmetry one key makes is one plane; a table needs two (the user, 2026-10-27: "the symmetry created here is not the same as used in the next step. You should prompt the user to adjust
-    // the symmetry settings to match what we need for the table on their own"): the user sets the planes in the card of the symmetry, and the next step goes on with that symmetry
     {
         currentChapter = 5;                 // (chapter 5: symmetry)
         Step s;
@@ -2773,8 +2756,6 @@ void Tutorial::buildSteps()
         s.group = "symmetry";
         s.closeRows = true;
         s.showView = true;
-        // The symmetry of the step before stays, with the table and the selection as the user left them: nothing is thrown away and made again (the user, 2026-10-27: "not close the symmetry in the
-        // next step and have them reopen it ... it should be there in the next step, ready to roll").  A tour that comes here by the chapters menu, with no such symmetry, has the table with its own
         s.enter = [this, scene, symmetryModel] {
             while (auto m = QApplication::activePopupWidget()) m->close();
             static const QRegularExpression sym(R"(^(\w+)\s*=\s*symmetry_planes\()", QRegularExpression::MultilineOption);
@@ -2923,13 +2904,11 @@ void Tutorial::buildSteps()
         currentChapter = 3;
         Step s;
         s.title = T("Save it as a block");
-        // (a window asks for the name -- the user, 2026-10-28: "Save as custom block should prompt the user to insert a file name. That is also something that should then be shown in the tutorial and for the
-        // user to see the actual name that they typed in": the next steps show the name that was typed)
-        s.text = T("A model you made can become a block of your own. Click File, then Save as custom block: a window asks for its name -- the name of its file in the blocks folder and of the function "
+        s.text = T("A model you made can become a block of your own. Click File, then Save as block: a window asks for its name -- the name of its file in the blocks folder and of the function "
                    "that makes the model. Type a name, or keep the one it suggests, and press OK: the whole model is saved, in one call.");
         s.hint = T("A block is a Python function in a file of the blocks folder. Every function in that folder is there in every script, and in the right-click menu. Saving again updates the file.");
         s.menuTitle = "File";
-        s.menuEntry = "Save as custom block";
+        s.menuEntry = "Save as block";
         s.place = Right;
         s.needsTourModel = true;
         s.enter = [this] {
@@ -2945,7 +2924,7 @@ void Tutorial::buildSteps()
         Step s;
         s.title = T("Your file is in the folder");
         // (the name the user typed in the step before)
-        const QString fileText = T("The block is a file. Click Settings, then Show the blocks folder: the folder opens, and %1.py is in it. Close that window to come back.");
+        const QString fileText = T("The block is a file. Click Settings, then Blocks folder: the folder opens, and %1.py is in it. Close that window to come back.");
         s.text = fileText.arg(QString("drilled_block"));
         s.textNow = [this, fileText] {
             const QString n = m_window->property("lastBlockName").toString();
@@ -2953,7 +2932,7 @@ void Tutorial::buildSteps()
         };
         s.hint = T("The file is plain Python, and can be edited: every Python file in this folder is a set of blocks.");
         s.menuTitle = "Settings";
-        s.menuEntry = "Show the blocks folder";
+        s.menuEntry = "Blocks folder";
         s.place = Right;
         s.needsTourModel = true;
         s.enter = [] { while (auto m = QApplication::activePopupWidget()) m->close(); };
@@ -2964,10 +2943,6 @@ void Tutorial::buildSteps()
         currentChapter = 3;
         Step s;
         s.title = T("It is in the menu now");
-        // (the block is saved by the step before this one; a tour that skipped it, or was started at this step, saves it here: the same file, for the same model -- so that the entry the step
-        // asks for is in the menu.  And then the model is taken away again: the viewport is empty, and the drilled plate is what the user makes from the menu -- the user, 2026-10-27, of this step:
-        // "this should be an empty viewport that only gets the drilled wall, by the user selecting it")
-        // (the name the user typed when the block was saved, which the step before showed: the menu lists it, and the call that makes the model is its name)
         auto blockName = [this]() {
             const QString n = m_window->property("lastBlockName").toString();
             return n.isEmpty() ? QString("drilled_block") : n;
@@ -3220,11 +3195,6 @@ void Tutorial::buildSteps()
         };
         add(s);
     }
-    // ---- Chapters 8 to 13: each builds a small version of one of the special features with the right-click menus, step by step.  The models are what the menus write, so that a step
-    // starts from the same model whether the user did the step before or not: a step that finds what it needs missing puts it there
-    // (`from`: the side the camera looks at the model from, when the step is about a place that has to face the user -- a face that is right-clicked; else the standard view from the corner)
-    // (every step has a state of its own: the work of the step before is kept when it is what the step starts from and the script runs -- and when the user has broken it, the step puts its own model there,
-    // and does not go on from an error: the user, 2026-10-27, of a script that stopped with "name 'faces' is not defined" and was still broken in the next step)
     auto ensureModel = [this, scene](bool have, const QString& text, const QVector3D& from = QVector3D()) {
         while (auto m = QApplication::activePopupWidget()) m->close();
         const bool replace = !have || m_scriptBroken || s_freshModel;
@@ -3233,7 +3203,7 @@ void Tutorial::buildSteps()
         else if (replace) m_view->standardView(View::VIEW_ISO);
         scene()->clearSelection();
     };
-    // (the face a right-click ▸ Select Surface wrote at the end of a bar along x: a select_surface of `body` whose seed is at that x, give or take a millimetre or two)
+    // (the face a right-click ▸ Selection ▸ Select surface wrote at the end of a bar along x: a select_surface of `body` whose seed is at that x, give or take a millimetre or two)
     auto seedNear = [this](const QString& body, double x) {
         const QRegularExpression re("select_surface\\(" + QRegularExpression::escape(body) + ",\\s*seed=\\(\\s*(-?[\\d.]+(?:e[+-]?\\d+)?)\\s*,");
         auto it = re.globalMatch(m_editor->getScript());
@@ -3268,11 +3238,6 @@ void Tutorial::buildSteps()
         };
     };
 
-    // (the step after a result: the result is drawn with the models it was made from, and they cover it -- the user isolates it, as the I key does: only the selected model is shown, the others are
-    // hidden with a `# hidden:` line, and the key brings them back.  The step puts them back when it is left)
-    // A step that makes a result is done when the result is shown alone -- it is drawn under the models it comes from, and they cover it -- and says so in its own text: it is not a step of its
-    // own after it (the user, 2026-10-27, of "Run the analysis": "I told you to not count this step as completed until the part is isolated and to instruct the user to isolate it first ... You
-    // just made it a next step. it should be the same step").  The result is isolated as the hand does it: its row is clicked, and I is pressed
     auto isolateDemo = [this, scene, clickRow](const QString& row, std::function<void()> over) {
         clickRow(row, [this, scene, over] {
             after(900, [this, scene, over] {
@@ -3457,7 +3422,6 @@ void Tutorial::buildSteps()
         s.group = "foam";
         s.openRows = QStringList{"random_points_1"};
         s.code = callLines("random_points");
-        // (the user, 2026-10-27: "have you never seen anyone use Voronoi in nTop? That is exactly what it should be like", "I told you to not clip it off": the surface closes the cells, nothing is cut off)
         s.enter = [=] { ensureModel(made("voronoi_lattice"), foamModel(2)); openCall("random_points"); };
         s.done = [callAt] { return callAt("random_points").text.contains(QRegularExpression(R"(surface\s*=\s*True)")); };
         s.doneNote = T("Nice. The cells are closed by the surface now: nothing is cut off, and the surface is a net of beams.");
@@ -3466,11 +3430,6 @@ void Tutorial::buildSteps()
         };
         add(s);
     }
-    // (the block, faint, with a cell of one's own and the lattice made with it, as the menus write them: 0 the block, 1 the cell of any geometry -- cell_custom: a box of 5 and a sphere in its middle --, 2 the
-    // lattice that fills the block with it, 3 the cell with the sphere made larger.  The cell size is a tenth of the block across, rounded to 1, 2 or 5.  The cell is the true custom cell, cell_custom(region,
-    // geometry), and not custom_tpms or custom_truss: the user, 2026-10-27, twice: "NO CUSTOM TPMS LATTICE, TRUE CUSTOM LATTICE INSTEAD")
-    // (a flat bar, 40 across: the menu writes a cell of 5 and beams of 0.625 for it -- eight cells along it, two across, beams of three samples at 5 to the mm.  A block 20 across got cells of 2 and beams of
-    // 0.25 -- one sample, in ten times ten times seven cells: a noise, not a picture)
     auto cellModel = [](int stage) {
         QString s = tourHeader("[-24, -9, -4], [24, 9, 14]", 25) + "part = box((40, 10, 10), position=(0, 0, 5), alpha=0.2)\npart\n";
         if (stage >= 1)
@@ -3552,15 +3511,12 @@ void Tutorial::buildSteps()
     // ---- Chapter 9: a static analysis
     const QString beamHead = tourHeader("[-5, -12, -12], [65, 22, 20]", 20);
     // (the beam as the menus write it, stage by stage: 0 the beam, 1 with the face at its left end selected, 2 held there, 3 with the face at its right end selected, 4 pulled there, 5 with its material,
-    // 6 analysed.  A face is what a right-click on the beam ▸ Select Surface writes: the flat face under the click, made of the field of the beam)
+    // 6 analysed.  A face is what a right-click on the beam ▸ Select surface writes: the flat face under the click, made of the field of the beam)
     auto beamModel = [beamHead](int stage, const QString& vector, const QString& elementSize) {
         // (the beam and the faces are hidden once it is analysed: they are drawn over its own analysis, and the stress is seen on the part that is left uncovered only -- the example files hide the body the same way)
         // (stage 7 is stage 6 as the menus leave it, with nothing hidden: the beam and the faces are drawn over the analysis, as they are for the user who made it)
         const QString hidden = stage == 6 ? "# hidden: " : QString();
         QString s = beamHead + "beam = box((60, 10, 8), position=(30, 5, 4))\n" + QString(stage == 6 ? "# hidden: beam\n" : "beam\n");
-        // (the faces are right under the beam, above the conditions that are made of them: the rows that the analysis takes -- the beam, the support, the load and the material -- are then the beam and
-        // one block under the faces, and it is clear that the faces are not among them; the user, 2026-10-27: "order the surfaces on top, so that it is visually clear that they are not included
-        // and then the user can also select them all with shift click from top to bottom")
         if (stage >= 1) s += "selection_1 = select_surface(beam, seed=(0.0, 5.0, 4.0), angle=10)\n" + hidden + "selection_1\n";
         if (stage >= 3) s += "selection_2 = select_surface(beam, seed=(60.0, 5.0, 4.0), angle=10)\n" + hidden + "selection_2\n";
         // (a support or a load made from a face is written as the menu writes it: the face says where it acts, and has no body in it -- `body=None`, a shadow of the face alone -- so that what the user makes
@@ -3578,7 +3534,7 @@ void Tutorial::buildSteps()
         currentChapter = 8;
         Step s;
         s.title = T("Select the end that is held");
-        s.text = T("To hold a beam at one end, that end has to be a model of its own. Right-click the left end of the beam in the viewport, choose Select Surface and press Select: "
+        s.text = T("To hold a beam at one end, that end has to be a model of its own. Right-click the left end of the beam in the viewport, choose Selection ▸ Select surface and press Select: "
                    "the flat face under your click is lit in magenta and written as selection_1.");
         s.hint = T("selection_1 = select_surface(beam, seed=..., angle=10): the face is found from the field of the beam, by spreading from the point you clicked over everything that faces "
                    "the same way. It is a model in the tree. Or press Show me.");
@@ -3614,7 +3570,7 @@ void Tutorial::buildSteps()
         currentChapter = 8;
         Step s;
         s.title = T("Select the end that is pulled");
-        s.text = T("The same for the other end. Right-click the right end of the beam in the viewport, choose Select Surface and press Select: that face is selection_2.");
+        s.text = T("The same for the other end. Right-click the right end of the beam in the viewport, choose Selection ▸ Select surface and press Select: that face is selection_2.");
         s.hint = T("A face is selected from the side it faces: the view is turned so that the right end is in front. Or press Show me.");
         buildLook(s);
         s.group = "static";
@@ -3713,8 +3669,6 @@ void Tutorial::buildSteps()
             ensureModel(made("static_analysis"), beamModel(6, "(0, 0, -100)", "None"));
             openCall("force");
             after(500, [=] { hideModel("beam"); });             // (the beam that is still shown is drawn over its analysis: the stress is drawn on its own)
-            // (the analysis is isolated, as the step before left it -- the user, 2026-10-28, of this step: "the analysis is not isolated, like was performed in the last step": the conditions and the
-            // faces were drawn over the stress once the step's own model had been put there.  Once the result is there and drawn it is isolated; the step's leave puts everything back)
             (*whenResult)([made] { return made("static_analysis"); }, [scene] {
                 scene()->clearSelection();
                 if (!scene()->isolated() && scene()->selectModel("static_analysis_1")) scene()->toggleIsolation();
@@ -3737,14 +3691,8 @@ void Tutorial::buildSteps()
     const QString flowHead = tourHeaderFixed("[-4, -4, -4], [44, 24, 14]");
     // (the channel as the menus write it, stage by stage, in the order of the static analysis: 0 the post and the water around it, 1 with the face the water comes in at selected, 2 the inlet, 3 with the face it
     // leaves at selected, 4 the outlet, 5 with the top and the front of the water selected, 6 with the bottom and the back as well, 7 the slip made of the four, 8 the fluid, 9 solved with everything shown as
-    // the menus leave it.  A face is what a right-click on the water ▸ Select Surface writes: the flat face under the click, made of the field of the water)
+    // the menus leave it.  A face is what a right-click on the water ▸ Select surface writes: the flat face under the click, made of the field of the water)
     auto flowModel = [flowHead](int stage, const QString& speed, const QString& boundaries, const QString& radius) {
-        // (the post is drawn, and the water round it faint while its ends are picked on it; once the flow is solved the water is not drawn at all: a faint box over the result of the flow turns it brown)
-        // (the stages: 0 the post and the water, 1 the face the water comes in at, 2 the inlet, 3 the face it leaves at, 4 the outlet, 5 the top and the front of the water, 6 the bottom and the back as well,
-        // 7 the slip made of the four, 8 the fluid, 9 analysed)
-        // (nothing is made for the user that the menus do not write: every model is one that a step of the chapter makes by hand, and the slip is above the fluid and the flow, so that the flow -- which the
-        // menu writes under the last model it takes -- never stands above a model it names.  Every surface that is in no region is a wall at rest: the slip has to go ROUND THE WHOLE CHANNEL, the top, the
-        // bottom and both sides, for the flow to be the one of a free channel with only the post sticking -- the user, 2026-10-28: "Slip has to be surrounding the entire channel")
         const bool quiet = stage == 9;
         const QString hidden = quiet ? "# hidden: " : QString();
         QString s = flowHead + "post = cylinder(" + radius + ", 12, position=(14, 10, 5))\npost\nslab = box((40, 20, 10), position=(20, 10, 5)" + QString(!quiet ? ", alpha=0.15" : "") + ")\n" +
@@ -3774,7 +3722,7 @@ void Tutorial::buildSteps()
         Step s;
         s.title = T("Select where the water comes in");
         s.text = T("A channel of water, with a post standing in it: post is the body, and slab is the water around it, drawn faint. The water comes in at one end of the channel, and that face has to be a model "
-                   "of its own. Right-click the left end of the water, the faint box, choose Select Surface and press Select: the face under your click is selection_1.");
+                   "of its own. Right-click the left end of the water, the faint box, choose Selection ▸ Select surface and press Select: the face under your click is selection_1.");
         s.hint = T("selection_1 = select_surface(slab, seed=..., angle=10): a face of the water, found from its field. The view is turned so that the left end is in front. Or press Show me.");
         buildLook(s);
         s.group = "flow";
@@ -3790,8 +3738,6 @@ void Tutorial::buildSteps()
         currentChapter = 9;
         Step s;
         s.title = T("Where the water comes in");
-        // (only the face is selected: it says where the condition acts, and that is all the call needs -- the user, 2026-10-27: "The user should be prompted TO ONLY SELECT THE SURFACE FOR THE
-        // BOUNDARY CONDITIONS. That is the simplest and most standard way to do it")
         s.text = T("Click selection_1 in the model tree, right-click it and choose Engineering ▸ Fluid ▸ New flow condition ▸ inlet. Then type the speed over the placeholder: 5, millimetres per "
                    "second.");
         s.hint = T("The face says where the condition acts, and that is all the call needs: the water does not have to be selected too. Or press Show me.");
@@ -3813,7 +3759,7 @@ void Tutorial::buildSteps()
         currentChapter = 9;
         Step s;
         s.title = T("Select where it leaves");
-        s.text = T("The same for the other end. Right-click the right end of the water, choose Select Surface and press Select: that face is selection_2.");
+        s.text = T("The same for the other end. Right-click the right end of the water, choose Selection ▸ Select surface and press Select: that face is selection_2.");
         s.hint = T("The view is turned so that the right end is in front. Or press Show me.");
         buildLook(s);
         s.group = "flow";
@@ -3847,19 +3793,13 @@ void Tutorial::buildSteps()
         currentChapter = 9;
         Step s;
         s.title = T("Select the four walls");
-        // (a wall the water slides along is a boundary condition like the inlet and the outlet, so it is made the same way, by the user, before the fluid: its face is selected by hand and the condition is
-        // made of that face -- the user, 2026-10-28: "I asked for it to be done like the other boundary conditions, by selecting surfaces manually ... those steps should come obviously before creating the
-        // fluid, as they are boundary conditions, just like inlet and outlet", and "They can easily make it from scratch, that's how the program was designed")
         s.text = T("The water slides along the walls of the channel instead of sticking to them: along the top, the bottom and both sides, all the way round -- only the post is a wall that it sticks to. "
-                   "Each of those faces has to be a model of its own, like the two ends. Right-click the top of the water, the faint box, choose Select Surface and press Select: the face under your click is "
+                   "Each of those faces has to be a model of its own, like the two ends. Right-click the top of the water, the faint box, choose Selection ▸ Select surface and press Select: the face under your click is "
                    "selection_3. The view turns to the next wall each time one is made -- the front, the bottom, the back -- and the arrow shows where to click: selection_4 to selection_6.");
         s.hint = T("selection_3 = select_surface(slab, seed=..., angle=10): a face of the water, found from its field. The view turns to the next wall by itself. Or press Show me.");
         buildLook(s);
         s.group = "flow";
         s.code = linesWith("^selection_[3456] =");
-        // (the four walls, in the order they are asked for, each with where on it the arrow points and the side the camera looks from, straight at it: the top, the front, the bottom, the back.  `axis` and
-        // `at` say which seed a face has once it is selected.  Once a wall is made the view turns to the next -- the user, 2026-10-28: "Just in one step have the user select all 4, every time one is created
-        // rotate and have them select the next")
         struct Wall { int axis; double at; QVector3D seed, from; };
         const QVector<Wall> walls = {
             {2, 10.0, QVector3D(28, 5, 10), QVector3D(-0.15f, -0.25f, 1.0f)},
@@ -3953,8 +3893,6 @@ void Tutorial::buildSteps()
         currentChapter = 9;
         Step s;
         s.title = T("Solve the flow");
-        // (the slip is selected with the others and the menu puts it into the boundaries of the call: nothing is typed over a placeholder -- the user, 2026-10-28: "telling the user again to type down code. If they
-        // created the slip conditions manually, then they can just select them")
         s.text = T("Select post, then Ctrl+click slab, inlet_1, outlet_1, slip_1 and water_1, right-click post and choose Engineering ▸ Fluid ▸ fluid_analysis. The streams are drawn with the water round "
                    "the post, and it tints them: click fluid_analysis_1 in the model tree and press I, so that only the flow is shown.");
         s.hint = T("Everything that is not named is a wall at rest; walls, slips, inlets and outlets are the boundaries of a flow. The flow is solved in a few seconds. Or press Show me.");
@@ -4017,8 +3955,6 @@ void Tutorial::buildSteps()
         add(s);
     }
 
-    // ---- Chapter 11: a topology optimization, asked for with conditions made from the results of the analysis (the user, 2026-11-03: "the tutorial needs to be restructured around this")
-    // (the results of the analysis the beam of chapter 9 has, as lines of the script: a result is hidden, it draws nothing; the conditions are what the user makes of them)
     const QString resultLines = QString("max_displacement_1 = static_analysis_1.max_displacement\n# hidden: max_displacement_1\nmass_1 = static_analysis_1.mass\n# hidden: mass_1\n");
     const QString keepBelowLines = QString("keep_below_1 = keep_below(\n    max_displacement_1,\n    limit=0.4,\n)\n# hidden: keep_below_1\n");
     const QString minimizeLines = QString("minimize_1 = minimize(mass_1)\n# hidden: minimize_1\n");
@@ -4028,9 +3964,6 @@ void Tutorial::buildSteps()
     {
         currentChapter = 10;
         Step s;
-        // (H99, the user, 2026-11-03: "The analysis results in the tutorial come out of absolutely thin air and the suer has no idea what is going on.  In an earlier step, the user should have been guided to create
-        // them out of the static analysis by going to the arrow and clicking one of them": the results are made by the user, from the drawer of the analysis, as the step Properties of chapter 2 asks for a field.
-        // The state of the step is the model with its analysis and no result: a step starts from what it needs, whatever the step before did)
         s.title = T("Ask the analysis for its results");
         s.text = T("An analysis gives results. Point at static_analysis_1: a tab comes out at the edge of the tree. Click it, scroll the drawer all the way down, and click max_displacement and mass in the NUMBERS list. Each is written under the analysis as a model of its own.");
         s.hint = T("The drawer lists the fields and the numbers of the analysis; the one you click is written under it as a model of its own: max_displacement_1 = static_analysis_1.max_displacement. "
@@ -4170,7 +4103,6 @@ void Tutorial::buildSteps()
             std::function<QRect()> before = holeOrRow("static_analysis_1"), after = rowAim("topology_optimization_1");
             return madeAndFilled("topology_optimization") ? after() : before();
         };
-        // (three rows are asked for -- the analysis, then Ctrl+click on both conditions --: all three are framed, not only the first; the user, 2026-11-04, H85, "WHEN A MULTI SELECT IS NEEDED, ALL OBJECTS TO BE SELECTED ARE HIGHLIGHTED")
         s.aims = [=]() -> QVector<QRect> {
             std::function<QVector<QRect>()> before = aimRows({"static_analysis_1", "minimize_1", "keep_below_1"}), after = aimRows({"topology_optimization_1"});
             return madeAndFilled("topology_optimization") ? after() : before();
@@ -4397,7 +4329,7 @@ void Tutorial::buildSteps()
         s.title = T("Send it as a file");
         s.text = T("Click File, then Export as app...: it bundles the script, the blocks it uses and the files it needs into one .fieldesapp file. Whoever receives it double-clicks it, fills in the form "
                    "and presses Run -- FielDes does the rest. In the tour nothing is written: the window that asks where to save it does not open, so no file is made on your computer.");
-        s.hint = T("Settings ▸ Open .fieldesapp files with FielDes makes the double-click work. The examples 24_app_bracket_maker and 25_app_beam_load_case are apps.");
+        s.hint = T("Settings ▸ Open app files makes the double-click work. The examples 24_app_bracket_maker and 25_app_beam_load_case are apps.");
         s.menuTitle = "File";
         s.menuEntry = "Export as app...";
         s.place = Right;
@@ -4500,6 +4432,14 @@ void Tutorial::buildSteps()
                 e.text = chapterTitle(c + 1) + "\n\n" + chapterAbout(c + 1);
                 e.hint = T("Continue goes on with it. Explore on my own leaves the tour here: Help ▸ Guided tour brings it back at the next chapter.");
                 e.place = Center;
+                for (const Step& next : body)
+                    if (next.chapter == c + 1)
+                    {
+                        e.group = next.group;
+                        e.enter = next.enter;
+                        e.needsTourModel = next.needsTourModel;
+                        break;
+                    }
                 ordered << e;
             }
         }
@@ -4521,9 +4461,15 @@ void Tutorial::buildSteps()
 ////////////////////////////////////////////////////////////////////////////////
 // Chapters, and where the user was
 
-int Tutorial::chapterCount() { return 13; }
+// The tour has as many chapters as there are titles: a chapter is added by giving it one
+int Tutorial::chapterCount()
+{
+    int count = 0;
+    while (!chapterTitle(count).isEmpty()) ++count;
+    return count;
+}
 
-QString Tutorial::chapterTitle(int c) const
+QString Tutorial::chapterTitle(int c)
 {
     switch (c)
     {
@@ -4721,7 +4667,6 @@ void Tutorial::start(int chapter)
     m_view->standardView(View::VIEW_ISO);       // (the faces the steps point at are the ones that face the camera)
     // (the model is loaded and runs: the tour begins once it is drawn)
     ++m_generation;
-    // (where the user was -- or, for a chapter that was asked for, its first step)
     const int index = chapter >= 0 && chapterStep(chapter) >= 0 ? chapterStep(chapter) : resumeIndex();
     m_modelTries = 0;
     after(900, [this, index] { goTo(std::max(1, index)); });
@@ -4797,9 +4742,6 @@ void Tutorial::goTo(int index, bool viaBack)
             m_view->scenePanel()->clearSelection();         // (a model that stays selected would write its placement arguments again)
             useScript(m_stepScript, false);
         }
-        // The steps of a group work on models of their own: when the group is left the user's model is back -- except from one showcase to the next, each of which puts a model of its own there at
-        // once: the user's model back for the moment between them was a picture of a model that neither shows (the user, 2026-10-27: "in the transition from 4 to 5 there is a weird visual
-        // glitch going on with the whole thing spazzing out for like a frame").  It comes back when a step that is no showcase is reached, or when the tour ends
         toShowcase = (*m_steps)[index].group.startsWith("showcase") && old.group.startsWith("showcase");
         if (!old.group.isEmpty() && old.group != (*m_steps)[index].group && m_hasGroup && !toShowcase)
         {
@@ -4824,9 +4766,6 @@ void Tutorial::goTo(int index, bool viaBack)
     // (Back, or forward again): the step asks for something to be done, and it can be done again
     if (index >= 1 && index < m_entry.size())
     {
-        // (a showcase puts a model of its own there at once, when its step opens: the state it was entered from, put back first, was one more frame of a model that neither shows, drawn before it -- the user,
-        // 2026-10-28, of the step from "Flows" to "Manufacturing": "Transition 3 to 4 here still spaz out for one frame when clicking back and next ... This was also an old fix".  The same as going forward
-        // from one showcase to the next, which did not put the user's model back either)
         if (m_hasEntry[index])
         {
             if (!toShowcase) restore(m_entry[index]);
@@ -4854,7 +4793,6 @@ void Tutorial::next()
 void Tutorial::skip()
 {
     if (!m_active) return;
-    // The card that ends a chapter has "Explore on my own" where the other cards have "Quit the tour": the tour is left at the next chapter
     if (m_index >= 0 && m_index < m_steps->size() && (*m_steps)[m_index].chapterEnd && !(*m_steps)[m_index].last)
     {
         exploreAlone();
@@ -4998,7 +4936,6 @@ void Tutorial::showStep()
         if (at.chapter >= 0)
             m_text->setText(s.text + "\n\n" + T("It goes on where you stopped: chapter %1, %2.").arg(at.chapter + 1).arg(chapterTitle(at.chapter)));
     }
-    // (the welcome card is the one place the button is orange: it is what the user is asked to choose, and the other way out is quiet)
     m_next->setStyleSheet(s.welcome
         ? "QPushButton { background: #ff8a1f; color: #2b1500; border: 1px solid #ff8a1f; border-radius: 6px; padding: 6px 16px; font-size: 10pt; font-weight: bold; }"
           "QPushButton:hover { background: #ffa347; border-color: #ffa347; }"
@@ -5284,10 +5221,6 @@ void Tutorial::refresh()
         trackChanges();
         layer->lit.clear();
         layer->changes.clear();
-        // The bar of a calculation: while the run goes on NOTHING but it is lit and framed -- the rows, the lines of the script, the viewport and the arrow are dimmed, so that the eye goes to the
-        // calculation and its time and not to a small frame among larger ones (the user, 2026-10-27: "During calculation, nothing but the calculation time is relevant and should be paid
-        // attention to") --, and once it is over its frame is gone: it was kept at the place where the bar had been, and stood on whatever came there (a green box over the card of the result that
-        // highlighted nothing)
         if (s.calculates)
         {
             QWidget* runRow = m_editor->runRow();
@@ -5299,17 +5232,12 @@ void Tutorial::refresh()
                 if (!drawn.isEmpty()) bar = QRect(m_view->mapTo(m_window, drawn.topLeft()), drawn.size()).adjusted(-6, -4, 6, 4);
             }
             if (!bar.isEmpty()) m_calcBarRect = bar;
-            // (the solve itself and nothing else -- the user, 2026-10-28, of a screen that went dark at every render: "I MEANT ONLY WHEN THE FLOW ANALYSIS IS RUNNING": a script that is only evaluated, a
-            // result that is drawn, a picture that is made again do not dim anything)
             const bool running = m_editor->operationRunning();
             if (running && !m_calcBarRect.isNull())
             {
                 calcOnly = true;
                 layer->frames.clear();
                 layer->sources.clear();
-                // (the panes the step lets the user act in are holes in the dimming, drawn with a glowing edge: the tree, the editor and the viewport stayed lit and framed while the bar ran -- the user, 2026-10-28, of
-                // "Change the post": "while the calculation is running, only the calculation should be highlighted, everything else greyed out ... this obviously goes for all simulation tutorials".  They are dimmed
-                // like the rest for as long as the calculation runs; the mouse mask (m_holes) is not touched)
                 layer->holes.clear();
                 dragFrom = QRect();
                 layer->lit << m_calcBarRect;
@@ -5610,8 +5538,6 @@ bool Tutorial::eventFilter(QObject* obj, QEvent* e)
         QTimer::singleShot(0, this, [this] { refresh(); });
         return false;
     }
-    // A tooltip is a window of its own above everything, and one that stands on the card hides its text and its buttons (the user, 2026-10-27, a tooltip of a row of the model tree over the card of
-    // the step "Sections": only "Skip step" was left of it): where the card is, no tooltip of another widget is shown.  The card's own tooltips are, and the ones elsewhere
     if (e->type() == QEvent::ToolTip && m_card->isVisible())
     {
         auto* w = qobject_cast<QWidget*>(obj);

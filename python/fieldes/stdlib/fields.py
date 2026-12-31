@@ -105,33 +105,54 @@ def _dist(v):
     return s
 
 
+def _op_dist(v):
+    ''' The distance that an offset, a shell, a thickening, a smoothing or a field of a body reads: the one it carries (_dist), but its surface where an unequal scale has stretched that one.
+    Blends keep _dist: what they build stays as it was '''
+    return exact_of(v) if getattr(_s(v), '_loose_distance', False) else _dist(v)
+
+
 _BODY_KINDS = ('solid', 'profile', 'lattice', 'import', 'simulation')
+
+# (what a shape says of its distance: kept by a copy that has the same surface -- coloured, with a UV map)
+_DISTANCE_MARKS = ('_distance_of', '_exact', '_loose_distance', '_combined_distance', '_reach_limited', '_tessellated_import')
+
+
+def _only_a_bound(d):
+    ''' Whether the distance `d` is one only in places: the walk of exact_distance past its reach, the min or max of distances, one that an unequal scale has stretched '''
+    return bool(getattr(d, '_reach_limited', False) or getattr(d, '_combined_distance', False) or getattr(d, '_loose_distance', False))
 
 
 def exact_of(v, resolution=None):
-    ''' THE FIELD OF A BODY (H190, the user, 2026-11-12, capitals: "ALL BODIES ARE ALWAYS TRUE DISTANCE FIELDS. THAT IS THE DEFINITION OF THE TYPE ... HAVE IT ENFORCED EVERYWHERE AS A REQUIREMENT as a part
-        of the type itself"; 2026-11-13: "MAKE A BODYS FIELD ALWAYS A TRUE SIGNED DISTANCE FIELD"): the signed distance (mm, negative inside) from every point to the surface of the body -- its value, not a
+    ''' THE FIELD OF A BODY -- every body has a true signed distance field, as a part of its type: the signed distance (mm, negative inside) from every point to the surface of the body -- its value, not a
         bound of it.  This is `Body.field` (fieldes.shape.Body), and what every reading of a body is.  The tree a body is made as is not always it: the min and max of a boolean are bounds (inside a
         union, outside an intersection or a difference), the weighted sum of a smoothing, the field of a cylinder outside its rim, a scale that is not the same in all directions, a blend are not -- and
         that tree is what is meshed (the surface of the two is the same) and what the next body is built from.
-        In order: the distance the body carries (`_distance_of`: an optimized part, an imported one, a part whose faces are pulled, a combination of those), the body itself when it says it is exact
-        (`_exact`), and else the distance to the body's own surface -- the surface of the body meshed finely (200 samples across it, a cell of a half percent of its size: the edges and corners
+        In order: the distance the body carries (`_distance_of`: an optimized part, an imported one, a part whose faces are pulled -- not a combination of those, whose min and max of distances are only bounds),
+        the body itself when it says it is exact (`_exact`), and else the distance to the body's own surface -- the surface of the body meshed finely (200 samples across it, a cell of a half percent of its size: the edges and corners
         are kept) and the exact distance to those triangles, which the kernel makes (a closest-point search, nothing sampled onto a grid), made once for the body and kept.  A field that is not a body
         (a ramp, a noise) is itself.  `resolution` samples per mm for that surface, when it is to be finer '''
     s = _s(v)
     get = getattr(s, '_distance_of', None)
-    if get is not None and not os.environ.get('FIELDES_NO_EXACT_OFFSETS'):
+    loose = getattr(s, '_loose_distance', False) or getattr(s, '_combined_distance', False)
+    if get is not None and not loose and not os.environ.get('FIELDES_NO_EXACT_OFFSETS'):
         try:
-            return get()
+            d = get()
+            if not _only_a_bound(d):
+                return d
         except Exception as e:
             from fieldes.stdlib.result_cache import _log
             _log("fieldes: the exact distance of this part could not be made (%s); its surface is used\n" % e)
-    if getattr(s, '_exact', False) or getattr(s, '_tessellated_import', False):
+    if not loose and not _only_a_bound(s) and (getattr(s, '_exact', False) or getattr(s, '_tessellated_import', False)):
         return s                    # (the distance to its own triangles already)
+    return _meshed_distance(s, resolution)
+
+
+def _meshed_distance(s, resolution=None):
+    ''' The distance to the surface of the body `s` (a Shape) meshed finely: the last way of exact_of, and what an unequal scale carries (transforms).  `s` itself where that cannot be made '''
     from fieldes.kinds import kind_of
     if kind_of(s) not in _BODY_KINDS:
         return s
-    from fieldes.stdlib.importing import _tessellate_field
+    from fieldes.stdlib.tessellation import _tessellate_field
     box = getattr(s, '_bounds', None)
     if not box:
         box = find_extent(s)
@@ -155,10 +176,15 @@ def exact_of(v, resolution=None):
         # (200 samples across the longest side, and for a thin body -- a row of small copies, a plate with a thin rim -- fine enough across the thinnest: 40 samples, as far as eight million cells of its box go)
         thin = min(40.0 / dims[0], (8.0e6 / (dims[0] * dims[1] * dims[2])) ** (1.0 / 3.0))
         res = max(200.0 / size, thin)
+    shown = getattr(s, '_display_field', None)
+    if getattr(s, '_reach_limited', False) and shown is not None:
+        s = shown
     oracle = _tessellate_field(s, lo, hi, res, _vars_key())
-    # (the SIZE of the distance is the surface's, meshed; the SIDE is the body's own tree's, which a mesh that is too coarse for a thin or a small piece cannot lose: a point inside a copy of a row of copies
-    # is inside, whatever the mesh made of the copy)
-    out = abs(oracle) * Shape.compare(s, 0)
+    cell = 1.0 / res
+    edge = 0.1 * cell
+    lost = (oracle - cell).max(0) * (-s / edge).max(0).min(1)
+    filled = (-oracle - cell).max(0) * (s / edge).max(0).min(1)
+    out = oracle - 2 * lost + 2 * filled
     out._bounds = oracle._bounds
     out._exact = True
     out._display_field = s          # (what is drawn is the body's own tree: the same surface, a cheaper evaluation)
@@ -187,8 +213,14 @@ def render_mesh(shape, region, res):
         var()s is meshed with the numbers they have in the script. '''
     known = _script_vars() if hasattr(lib, 'libfive_tree_render_mesh_vars') else None
     if known is not None:
-        return lib.libfive_tree_render_mesh_vars(shape.ptr, region, res, known[0], known[1], known[2]) or None
-    return lib.libfive_tree_render_mesh(shape.ptr, region, res) or None
+        mesh = lib.libfive_tree_render_mesh_vars(shape.ptr, region, res, known[0], known[1], known[2]) or None
+    else:
+        mesh = lib.libfive_tree_render_mesh(shape.ptr, region, res) or None
+    if mesh is None:
+        from fieldes.run_progress import _stop_asked
+        if _stop_asked():
+            raise KeyboardInterrupt
+    return mesh
 
 
 def _coords(p, n=3):
@@ -568,7 +600,7 @@ def field_from_body(body):
     s = _s(body)
     # (the field of a part imported from a STEP file is exact in sign only -- outside it is the distance to the infinite surfaces of its
     # faces, the boxy mitres of a CSG field -- so the field is its exact distance: what "its distance to its surface" says)
-    out = Shape(lib.libfive_tree_copy(_dist(s).ptr))
+    out = Shape(lib.libfive_tree_copy(_op_dist(s).ptr))
     out._kind = 'field'
     out._field_origin = s._field_origin if s._field_origin is not None else s       # (the viewer starts at the body)
     return out
@@ -684,18 +716,18 @@ def thicken(field, thickness):
     ''' A solid wall of the given thickness centred on a field's zero
         surface (e.g. a plane, a TPMS surface, a shape's skin); the
         thickness may be a field '''
-    return abs(_dist(field)) - _s(thickness) / 2
+    return abs(_op_dist(field)) - _s(thickness) / 2
 
 
 def shell_inside(shape, thickness):
     ''' A hollow shell: the part of `shape` within `thickness` of its surface '''
-    s = _dist(shape)
+    s = _op_dist(shape)
     return s.max(-(s + thickness))
 
 
 def shell_outside(shape, thickness):
     ''' A skin grown outwards from the surface by `thickness` '''
-    s = _dist(shape)
+    s = _op_dist(shape)
     return (s - thickness).max(-s)
 
 
@@ -707,7 +739,7 @@ def shell_centered(shape, thickness):
 def offset_by(shape, distance):
     ''' Offsets a shape by a distance -- which may be a field, e.g. grow a
         part by 0.02 mm per MPa of stress: offset_by(part, 0.02 * stress) '''
-    return _dist(shape) - distance
+    return _op_dist(shape) - distance
 
 
 def smooth_union(a, b, radius):
@@ -961,15 +993,30 @@ def find_extent(shape, budget=200000, resolution=2.0, half=1.0e6):
     if key is not None:
         hit, found = memory.get(key)
         if hit:
-            return found
+            return _held_to(shape, found)
     found = _search_extent(shape, budget, resolution, half)
     if key is not None:
         memory.put(key, found)
-    return found
+    return _held_to(shape, found)
+
+
+def _held_to(shape, found):
+    ''' The searched box of a shape, cut to what is known to hold it: a search that stops early comes
+        out far wider than the shape, and what the shape was made of -- turned, scaled, mirrored, combined -- says where
+        it can be.  That box alone where the search found none '''
+    held = getattr(shape, '_held_box', None)
+    if not held:
+        return found
+    held = (tuple(float(v) for v in held[0]), tuple(float(v) for v in held[1]))
+    if not found:
+        return held
+    lo = tuple(max(held[0][i], float(found[0][i])) for i in range(3))
+    hi = tuple(min(held[1][i], float(found[1][i])) for i in range(3))
+    return (lo, hi) if all(lo[i] < hi[i] for i in range(3)) else held
 
 
 def tight_extent(shape):
-    ''' The box round a shape that a MESH is fitted to (H202, the user, 2026-11-13: the element size is adjusted to fit the body, which a lattice or a grid can only do against the true faces of the
+    ''' The box round a shape that a MESH is fitted to (the element size is adjusted to fit the body, which a lattice or a grid can only do against the true faces of the
         body).  find_extent's box comes out up to a tenth of a millimetre larger than the body on each side (interval arithmetic stops at a tolerance); here every face of the box that is a flat face
         of the body, square to an axis -- a box, a plate, a prism, the end of a bar -- is put on the face itself: along a grid of 15 x 15 lines across the face the place where the body begins
         is found within the margin, and the face is taken only when the lines that find it agree to a hundredth of the margin and no point of the grid just outside it is inside the body.  A face
@@ -1102,6 +1149,7 @@ def exact_distance(shape, reach=None, bounds=None):
     # the distances themselves -- what a tool or a field viewer reads -- are the walk's, as they always were: `_distance_of` is the walk itself, see app_support.exact_view_tree)
     out._display_field = f
     out._distance_of = lambda: out
+    out._reach_limited = True
     return out
 
 
@@ -1208,6 +1256,22 @@ def _edge_vertices(edge, what, most):
         raise ValueError('%s: the edge has no length' % what)
     if closed and vertices[0] == vertices[-1]:
         vertices = vertices[:-1]
+    circle = getattr(edge, '_edge_circle', None)
+    if closed and circle is not None and len(vertices) > 2:
+        centre, axis, radius = circle
+
+        def parts(p):
+            rel = tuple(p[j] - centre[j] for j in range(3))
+            up = sum(rel[j] * axis[j] for j in range(3))
+            flat = tuple(rel[j] - up * axis[j] for j in range(3))
+            return up, flat, math.sqrt(sum(x * x for x in flat))
+        if all(abs(up) < 0.02 * radius and abs(far - radius) < 0.02 * radius for up, _flat, far in map(parts, vertices)):
+            u = tuple(x / parts(vertices[0])[2] for x in parts(vertices[0])[1])
+            w = (axis[1] * u[2] - axis[2] * u[1], axis[2] * u[0] - axis[0] * u[2], axis[0] * u[1] - axis[1] * u[0])
+            if sum(w[j] * parts(vertices[1])[1][j] for j in range(3)) < 0:
+                w = tuple(-x for x in w)                        # (the same way round as the curve)
+            count = min(most, 96)
+            vertices = [tuple(centre[j] + radius * (math.cos(2.0 * math.pi * k / count) * u[j] + math.sin(2.0 * math.pi * k / count) * w[j]) for j in range(3)) for k in range(count)]
     if len(vertices) > most:
         every = -(-len(vertices) // most)
         vertices = vertices[::every]
@@ -1216,8 +1280,8 @@ def _edge_vertices(edge, what, most):
 
 def _edge_call(what, given):
     ''' The arguments of `fillet(edge, radius)` and `chamfer(edge, size)` -- and of the older `fillet(body, edge, radius)` -- in whatever order they stand: (body, the edges, the radius or size).  Any number of
-        edges may be given (`fillet(edge_1, edge_2, edge_3, 2)`: the user, 2026-10-29, "if they can only take one, I want them to be able to use multiple").  The body is left out when the edges are all there is:
-        an edge you selected knows the body it was made on (`edge_at(body, ...)`: `_on`), so the edges alone are enough for the menu (the user, 2026-10-28: "you just take the edge and that's that") '''
+        edges may be given.  The body is left out when the edges are all there is:
+        an edge you selected knows the body it was made on (`edge_at(body, ...)`: `_on`), so the edges alone are enough for the menu '''
     from fieldes.stdlib.curves import Curve
     from fieldes.kinds import kind_of, BODIES
     amount_name = 'radius' if what == 'fillet' else 'size'
@@ -1330,8 +1394,7 @@ def _face_traces(f, stations, h, rays=24, steps=16):
 def _straight_cutter(f, piece, frame, r, rmax, rays=24):
     ''' What a fillet takes off a STRAIGHT convex edge between two flat faces, made exactly: a field that is above 0 where material goes -- the room between the two faces' tangent lines and the ball of radius r
         that rolls along the edge, along the whole edge and a hair past its two ends, where there is air.  The body is cut with it (`body.max(cutter)`), so the rounding ends flush in the end faces and touches
-        nothing else: the edges that leave the corner at its ends are not its to round (the user's picture, 2026-11-02, a fillet along the top edge of a box with a dome and a stub at each end: task C18, "a fillet does
-        not spill over neighbouring edges").  The faces are read at three places along the edge, as the angles at which they cross a ring round it; the cutter is made only when they are the same at all three --
+        nothing else: the edges that leave the corner at its ends are not its to round.  The faces are read at three places along the edge, as the angles at which they cross a ring round it; the cutter is made only when they are the same at all three --
         two flat faces --, else None (a curved face has the rolling ball of the body's field instead).  The radius r is what it was given: a number, a var() or a field, and the cutter follows it '''
     a, b, t, length, before, after = piece
     middle, u, w = frame
@@ -1357,29 +1420,398 @@ def _straight_cutter(f, piece, frame, r, rmax, rays=24):
         n = math.hypot(x, y)
         return x / n, y / n
     n1, n2 = toward(d1), toward(d2)
-    c = n1[0] * n2[0] + n1[1] * n2[1]
     dx, dy, dz = X() - middle[0], Y() - middle[1], Z() - middle[2]
     pu = dx * u[0] + dy * u[1] + dz * u[2]
     pw = dx * w[0] + dy * w[1] + dz * w[2]
     along = dx * t[0] + dy * t[1] + dz * t[2]
     k = r / math.sin(half)                       # (how far the middle of the ball is from the edge)
     qu, qw = pu - k * bis[0], pw - k * bis[1]
+    over = 0.02 * rmax
+    along_edge = (0.5 * length + over) - along.abs()
+    return _rounded_corner(qu, qw, n1, n2, r, k, rmax).min(along_edge)
+
+
+def _rounded_corner(qu, qw, n1, n2, r, k, rmax):
+    ''' One section of an edge, with (qu, qw) from the middle of the rolling ball and n1, n2 from it to where it touches the two faces (k: how far the middle is from the corner): above 0 where the
+    corner is rounded away -- between the two faces, beyond the ball, near the corner.  Where the ball touches a face the field goes over into the distance to that face without a break, so the round
+    runs into the face with no line or tear; nothing outside the two faces is touched '''
+    c = n1[0] * n2[0] + n1[1] * n2[1]
     s1 = qu * n1[0] + qw * n1[1]
     s2 = qu * n2[0] + qw * n2[1]
     left = (s1 - s2 * c) * (1.0 / (1.0 - c * c))
     right = (s2 - s1 * c) * (1.0 / (1.0 - c * c))
-    outside_ball = (qu * qu + qw * qw).sqrt() - r
-    over = 0.02 * rmax
-    along_edge = (0.5 * length + over) - along.abs()
-    return left.min(right).min(outside_ball).min(along_edge)
+    across = (qu * qu + qw * qw).sqrt()
+    beyond = s1.max(s2).max(across.min(left * 1000.0).min(right * 1000.0)) - r
+    hair = 0.05 * rmax
+    return beyond.min(r + hair - s1).min(r + hair - s2).min(k * 1.02 + 0.02 * rmax - across)
+
+
+def _edge_corners(f, vertices, closed, rmax, rays=24):
+    ''' The corner and the directions of the two faces at every place of an edge, read from where rings round the place cross the surface, so that the places stand on the edge exactly (the points of a
+    traced edge are off it by a few hundredths).  ([(corner, along the one face, along the other)], convex), or None -- a face curved across the edge, or no clean edge there '''
+    n = len(vertices)
+    if n < 2:
+        return None
+
+    def sub(a, b):
+        return tuple(a[j] - b[j] for j in range(3))
+
+    def dot(a, b):
+        return sum(a[j] * b[j] for j in range(3))
+
+    stations, tangents = [], []
+    for i in range(n):
+        before = vertices[(i - 1) % n] if (closed or i > 0) else vertices[i]
+        after = vertices[(i + 1) % n] if (closed or i < n - 1) else vertices[i]
+        t = _unit3(sub(after, before))
+        if t is None:
+            return None
+        here = vertices[i]
+        if not closed and i in (0, n - 1):
+            other = after if i == 0 else before          # (an end may be a corner where more faces meet: read a quarter of a piece in)
+            here = tuple(here[j] + 0.25 * (other[j] - here[j]) for j in range(3))
+        ref = (1.0, 0.0, 0.0) if abs(t[0]) < 0.9 else (0.0, 1.0, 0.0)
+        u = _unit3((t[1] * ref[2] - t[2] * ref[1], t[2] * ref[0] - t[0] * ref[2], t[0] * ref[1] - t[1] * ref[0]))
+        w = (t[1] * u[2] - t[2] * u[1], t[2] * u[0] - t[0] * u[2], t[0] * u[1] - t[1] * u[0])
+        stations.append((here, u, w))
+        tangents.append(t)
+    radii = (0.25 * rmax, 0.6 * rmax, rmax)
+    read = []
+    for h in radii:
+        traces = _face_traces(f, stations, h, rays)
+        if traces is None:
+            return None
+        read.append(traces)
+    rows, convex = [], None
+    for i in range(n):
+        p, u, w = stations[i]
+        first, last = read[0][i]
+        here_convex = (last - first) % (2.0 * math.pi) < math.pi
+        if convex is None:
+            convex = here_convex
+        elif convex != here_convex:
+            return None
+        crossings = [[(h * math.cos(a), h * math.sin(a)) for a in read[level][i]] for level, h in enumerate(radii)]
+        a1, a2, b1, b2 = crossings[0][0], crossings[1][0], crossings[0][1], crossings[1][1]
+        da, db = (a2[0] - a1[0], a2[1] - a1[1]), (b2[0] - b1[0], b2[1] - b1[1])
+        turn = da[0] * db[1] - da[1] * db[0]
+        if abs(turn) < 1e-9 * rmax * rmax:
+            return None
+        s = ((b1[0] - a1[0]) * db[1] - (b1[1] - a1[1]) * db[0]) / turn
+        corner = (a1[0] + s * da[0], a1[1] + s * da[1])
+        directions = []
+        for face in (0, 1):
+            d = (crossings[1][face][0] - corner[0], crossings[1][face][1] - corner[1])
+            size = math.hypot(*d)
+            if size < 1e-9:
+                return None
+            d = (d[0] / size, d[1] / size)
+            far = (crossings[2][face][0] - corner[0], crossings[2][face][1] - corner[1])
+            if abs(far[0] * d[1] - far[1] * d[0]) > 0.01 * rmax:
+                return None                          # (the face curves across the round: not this way)
+            directions.append(tuple(u[j] * d[0] + w[j] * d[1] for j in range(3)))
+        place = tuple(p[j] + u[j] * corner[0] + w[j] * corner[1] for j in range(3))
+        along = dot(sub(vertices[i], place), tangents[i])
+        place = tuple(place[j] + along * tangents[i][j] for j in range(3))
+        rows.append((place, directions[0], directions[1]))
+    for i in range(1, n):
+        place, d1, d2 = rows[i]
+        _, e1, e2 = rows[i - 1]
+        if dot(d1, e1) + dot(d2, e2) < dot(d1, e2) + dot(d2, e1):
+            rows[i] = (place, d2, d1)
+    return rows, convex
+
+
+def _edge_runs(points, tol):
+    ''' The places of a closed edge as straight runs and circular arcs that run into one another at their tangent points: a list of {kind, a, b, members, point/direction or centre/axis/radius}, or
+    None when the edge is not made of such runs (a spline, a sharp turn, a faceted body) '''
+    n = len(points)
+    if n < 8:
+        return None
+
+    def sub(a, b):
+        return tuple(a[j] - b[j] for j in range(3))
+
+    def add(a, b):
+        return tuple(a[j] + b[j] for j in range(3))
+
+    def mul(a, k):
+        return tuple(a[j] * k for j in range(3))
+
+    def dot(a, b):
+        return sum(a[j] * b[j] for j in range(3))
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    def norm(a):
+        return math.sqrt(dot(a, a))
+
+    local = []
+    for i in range(n):
+        A, B, C = points[i - 1], points[i], points[(i + 1) % n]
+        u, v = sub(B, A), sub(C, B)
+        turn = cross(u, v)
+        size = norm(u) * norm(v)
+        if size < 1e-18:
+            return None
+        if norm(turn) < 2e-3 * size:
+            local.append(('line', _unit3(add(u, v))))
+        else:
+            a, b = sub(A, C), sub(B, C)
+            ab = cross(a, b)
+            O = add(C, mul(cross(sub(mul(b, dot(a, a)), mul(a, dot(b, b))), ab), 0.5 / dot(ab, ab)))
+            local.append(('arc', O, norm(sub(A, O)), _unit3(turn)))
+
+    def same(p, q):
+        if p[0] != q[0]:
+            return False
+        if p[0] == 'line':
+            return dot(p[1], q[1]) > 1.0 - 1e-5
+        return norm(sub(p[1], q[1])) < 0.02 * p[2] + 10 * tol and abs(p[2] - q[2]) < 0.02 * p[2] + 10 * tol and dot(p[3], q[3]) > 0.99
+
+    first = next((i for i in range(n) if not same(local[i - 1], local[i])), None)
+    if first is None:
+        return None
+    groups = []
+    for k in range(n):
+        i = (first + k) % n
+        if groups and same(local[groups[-1][-1]], local[i]):
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    runs = []
+    for group in groups:
+        if len(group) < 2:
+            continue
+        if local[group[0]][0] == 'line':
+            members = [(group[0] - 1) % n] + group + [(group[-1] + 1) % n]
+            point = mul(tuple(sum(points[i][j] for i in members) for j in range(3)), 1.0 / len(members))
+            direction = _unit3(sub(points[members[-1]], points[members[0]]))
+            runs.append({'kind': 'line', 'point': point, 'direction': direction, 'members': group})
+        else:
+            members = [(group[0] - 1) % n] + group + [(group[-1] + 1) % n]
+            fit = _circle_of([points[i] for i in members]) if len(members) >= 8 else None
+            if fit is None:
+                O = mul(tuple(sum(local[i][1][j] for i in group) for j in range(3)), 1.0 / len(group))
+                fit = (O, _unit3(tuple(sum(local[i][3][j] for i in group) for j in range(3))), sum(local[i][2] for i in group) / len(group))
+            centre, axis, radius = fit
+            if dot(axis, local[group[0]][3]) < 0:
+                axis = mul(axis, -1.0)
+            runs.append({'kind': 'arc', 'centre': centre, 'axis': axis, 'radius': radius, 'members': group})
+    if len(runs) < 2:
+        return None
+
+    def off(run, p):
+        if run['kind'] == 'line':
+            v = sub(p, run['point'])
+            return norm(sub(v, mul(run['direction'], dot(v, run['direction']))))
+        rel = sub(p, run['centre'])
+        h = dot(rel, run['axis'])
+        return math.hypot(h, norm(sub(rel, mul(run['axis'], h))) - run['radius'])
+
+    if any(min(off(run, p) for run in runs) > tol for p in points):
+        return None
+
+    def joint(one, two):
+        if one['kind'] == 'line' and two['kind'] == 'line':
+            return None
+        if one['kind'] == 'line' or two['kind'] == 'line':
+            line, arc = (one, two) if one['kind'] == 'line' else (two, one)
+            foot = add(line['point'], mul(line['direction'], dot(sub(arc['centre'], line['point']), line['direction'])))
+            return foot if abs(norm(sub(arc['centre'], foot)) - arc['radius']) < 20 * tol else None
+        u = _unit3(sub(two['centre'], one['centre']))
+        if u is None:
+            return None
+        for s in (1.0, -1.0):
+            q = add(one['centre'], mul(u, s * one['radius']))
+            if abs(norm(sub(q, two['centre'])) - two['radius']) < 20 * tol:
+                return q
+        return None
+
+    joints = [joint(runs[k], runs[(k + 1) % len(runs)]) for k in range(len(runs))]
+    if any(j is None for j in joints):
+        return None
+    for k, run in enumerate(runs):
+        run['a'], run['b'] = joints[k - 1], joints[k]
+    return runs
+
+
+def _run_sections(rows, runs, over):
+    ''' For every run of _edge_runs: the coordinates of its cross section as fields, the two face directions in them, and a field that is above 0 along the run (an arc in sweeps of 120 degrees at
+    the most): [(u, w, d1, d2, limit)] '''
+    def sub(a, b):
+        return tuple(a[j] - b[j] for j in range(3))
+
+    def dot(a, b):
+        return sum(a[j] * b[j] for j in range(3))
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    out = []
+    for run in runs:
+        members = run['members']
+        a, b = run['a'], run['b']
+        if run['kind'] == 'line':
+            t = _unit3(sub(b, a))
+            length = math.sqrt(dot(sub(b, a), sub(b, a)))
+            faces = []
+            for side in (1, 2):
+                d = tuple(sum(rows[i][side][j] for i in members) for j in range(3))
+                faces.append(_unit3(tuple(d[j] - dot(d, t) * t[j] for j in range(3))))
+            e1 = faces[0]
+            e2 = _unit3(tuple(faces[1][j] - dot(faces[1], e1) * e1[j] for j in range(3)))
+            cos = max(-1.0, min(1.0, dot(faces[0], faces[1])))
+            dx, dy, dz = X() - a[0], Y() - a[1], Z() - a[2]
+            u = dx * e1[0] + dy * e1[1] + dz * e1[2]
+            w = dx * e2[0] + dy * e2[1] + dz * e2[2]
+            along = dx * t[0] + dy * t[1] + dz * t[2]
+            out.append((u, w, (1.0, 0.0), (cos, math.sqrt(1.0 - cos * cos)), (along + over).min(length + over - along)))
+        else:
+            centre, axis, radius = run['centre'], run['axis'], run['radius']
+            sums = [[0.0, 0.0], [0.0, 0.0]]
+            for i in members:
+                rel = sub(rows[i][0], centre)
+                h = dot(rel, axis)
+                er = _unit3(tuple(rel[j] - h * axis[j] for j in range(3)))
+                for side in (0, 1):
+                    sums[side][0] += dot(rows[i][side + 1], er)
+                    sums[side][1] += dot(rows[i][side + 1], axis)
+            d1, d2 = (tuple(x / math.hypot(*s) for x in s) for s in sums)
+            radial, height = _round_coordinates(centre, axis, radius)
+            rel = sub(a, centre)
+            e1 = _unit3(tuple(rel[j] - dot(rel, axis) * axis[j] for j in range(3)))
+            e2 = cross(axis, e1)
+            rel_b = sub(b, centre)
+            sweep = math.atan2(dot(rel_b, e2), dot(rel_b, e1)) % (2.0 * math.pi)
+            parts = max(1, int(math.ceil(sweep / (2.0 * math.pi / 3.0))))
+            for part in range(parts):
+                limit = None
+                for sign, angle in ((1.0, sweep * part / parts), (-1.0, sweep * (part + 1) / parts)):
+                    along = tuple(-e1[j] * math.sin(angle) + e2[j] * math.cos(angle) for j in range(3))
+                    g = ((X() - centre[0]) * along[0] + (Y() - centre[1]) * along[1] + (Z() - centre[2]) * along[2]) * sign + over
+                    limit = g if limit is None else limit.min(g)
+                out.append((radial, height, d1, d2, limit))
+    return out
+
+
+def _run_chamfer(f, vertices, closed, c, rays=24):
+    ''' The cut of a chamfer along a closed edge made of straight runs and arcs: (field below 0 in the cut, convex), or None for any other edge '''
+    if not closed:
+        return None
+    corners = _edge_corners(f, vertices, closed, c, rays)
+    if corners is None:
+        return None
+    rows, convex = corners
+    runs = _edge_runs([row[0] for row in rows], 1e-3 * c)
+    if runs is None:
+        return None
+    out = None
+    for u, w, d1, d2, limit in _run_sections(rows, runs, 0.002 * c):
+        middle = (d1[0] + d2[0], d1[1] + d2[1])
+        size = math.hypot(*middle)
+        if size < 1e-6:
+            return None
+        p1, p2 = (c * d1[0], c * d1[1]), (c * d2[0], c * d2[1])
+        triangle = ((-0.5 * c * middle[0] / size, -0.5 * c * middle[1] / size),
+                    (p1[0] + 0.3 * (p1[0] - p2[0]), p1[1] + 0.3 * (p1[1] - p2[1])),
+                    (p2[0] + 0.3 * (p2[0] - p1[0]), p2[1] + 0.3 * (p2[1] - p1[1])))
+        piece = -limit
+        for k in range(3):
+            a, b, other = triangle[k], triangle[(k + 1) % 3], triangle[(k + 2) % 3]
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            nr, nh = (b[1] - a[1]) / length, -(b[0] - a[0]) / length
+            if nr * (other[0] - a[0]) + nh * (other[1] - a[1]) > 0:
+                nr, nh = -nr, -nh
+            piece = piece.max((u - a[0]) * nr + (w - a[1]) * nh)
+        out = piece if out is None else out.min(piece)
+    return (out, convex) if out is not None else None
+
+
+def _swept_rounding(f, vertices, closed, r, rmax, rays=24):
+    ''' What a fillet takes off a convex edge, or adds in a concave one, that is neither straight-and-convex nor a circle, when its two faces are flat across the round (a stadium, a slot, a rounded
+    rectangle): the section of _rounded_corner swept along the edge piece by piece.  The corner and the two faces are read at every place from where rings round it cross the surface, so the places
+    stand on the edge exactly.  (cutter, convex), or None -- a face curved across the round, or no clean edge there '''
+    def sub(a, b):
+        return tuple(a[j] - b[j] for j in range(3))
+
+    def dot(a, b):
+        return sum(a[j] * b[j] for j in range(3))
+
+    corners = _edge_corners(f, vertices, closed, rmax, rays)
+    if corners is None:
+        return None
+    rows, convex = corners
+    runs = _edge_runs([row[0] for row in rows], 1e-3 * rmax) if closed else None
+    if runs is not None:
+        out = None
+        for u, w, d1, d2, limit in _run_sections(rows, runs, 0.002 * rmax):
+            wedge = math.acos(max(-1.0, min(1.0, d1[0] * d2[0] + d1[1] * d2[1])))
+            if not 0.2 < wedge < math.pi - 0.02:
+                return None
+            half = 0.5 * wedge
+            size = math.hypot(d1[0] + d2[0], d1[1] + d2[1])
+            bis = ((d1[0] + d2[0]) / size, (d1[1] + d2[1]) / size)
+
+            def toward(d):
+                x, y = d[0] / math.tan(half) - bis[0] / math.sin(half), d[1] / math.tan(half) - bis[1] / math.sin(half)
+                length = math.hypot(x, y)
+                return x / length, y / length
+            k = r / math.sin(half)
+            piece = _rounded_corner(u - k * bis[0], w - k * bis[1], toward(d1), toward(d2), r, k, rmax).min(limit)
+            out = piece if out is None else out.max(piece)
+        return (out, convex) if out is not None else None
+    sections = [(c, tuple(c[j] + rmax * d1[j] for j in range(3)), tuple(c[j] + rmax * d2[j] for j in range(3))) for c, d1, d2 in rows]
+    sections = _finer_sections(_smooth_sections(sections, closed), closed)
+    m = len(sections)
+    pieces = m if closed else m - 1
+    along_pieces = [_unit3(sub(sections[(i + 1) % m][0], sections[i][0])) for i in range(pieces)]
+    if any(t is None for t in along_pieces):
+        return None
+    out = None
+    for i in range(pieces):
+        a, b, t = sections[i], sections[(i + 1) % m], along_pieces[i]
+        faces = []
+        for side in (1, 2):
+            d = tuple(a[side][j] - a[0][j] + b[side][j] - b[0][j] for j in range(3))
+            d = _unit3(tuple(d[j] - dot(d, t) * t[j] for j in range(3)))
+            if d is None:
+                return None
+            faces.append(d)
+        d1, d2 = faces
+        wedge = math.acos(max(-1.0, min(1.0, dot(d1, d2))))
+        if not 0.2 < wedge < math.pi - 0.02:
+            return None
+        half = 0.5 * wedge
+        ex = d1
+        ey = _unit3(tuple(d2[j] - dot(d2, d1) * d1[j] for j in range(3)))
+        n1, n2 = (0.0, -1.0), (-math.sin(wedge), math.cos(wedge))
+        k = r / math.sin(half)
+        dx, dy, dz = X() - a[0][0], Y() - a[0][1], Z() - a[0][2]
+        qu = dx * ex[0] + dy * ex[1] + dz * ex[2] - k * math.cos(half)
+        qw = dx * ey[0] + dy * ey[1] + dz * ey[2] - k * math.sin(half)
+        piece = _rounded_corner(qu, qw, n1, n2, r, k, rmax)
+        # (the pieces end on the planes half way between them, overlapping by a hair so that no skin is left between two; at the end of an open edge a cut goes a hair past and a fill stops a hair short:
+        # a fill that ran past left a thin sheet standing out of the end face)
+        first_plane = t if (not closed and i == 0) else _unit3(tuple(along_pieces[i - 1][j] + t[j] for j in range(3)))
+        last_plane = t if (not closed and i == pieces - 1) else _unit3(tuple(t[j] + along_pieces[(i + 1) % pieces][j] for j in range(3)))
+        past = 0.02 * rmax if convex else -3e-5 * rmax
+        over_first = past if (not closed and i == 0) else 0.002 * rmax
+        over_last = past if (not closed and i == pieces - 1) else 0.002 * rmax
+        piece = piece.min(dx * first_plane[0] + dy * first_plane[1] + dz * first_plane[2] + over_first)
+        piece = piece.min(over_last - ((X() - b[0][0]) * last_plane[0] + (Y() - b[0][1]) * last_plane[1] + (Z() - b[0][2]) * last_plane[2]))
+        out = piece if out is None else out.max(piece)
+    return (out, convex) if out is not None else None
 
 
 def fillet(edge, *more, radius=None, bounds=None):
     ''' Rounds edges of a body: `fillet(edge, radius)` -- the edge you selected (`edge_at(body, (x, y, z))`: a line for a straight edge, a closed curve for a circular one, a cylinder's rim; it knows its body), with a
         fillet of the given radius (a number, a `var()` its handle drags, or a field), exactly that edge and no other: `fillet(edge_1, edge_2, edge_3, radius)` rounds all of them.  A convex edge is rounded off and a
-        concave one is filled, as the ball of that radius rolls along it (see round_edges and distance_field.py: exact for two flat faces at any angle): made from the body's own field and limited to the room that
-        edge's own rounding needs -- a tube round it as wide as the ball touches the two faces from it, which is the radius for a right angle, more for a sharper edge, less for a blunter one --, so it follows the
-        body when a handle of the body is dragged and leaves the other edges near it as they are (the tube was four radii wide, and rounded every edge in it).
+        concave one is filled, as the ball of that radius rolls along it.  Where the two faces are flat across the round -- a box edge, a rim, the mouth of a hole, a stadium, a slot -- the rounded corner is exact:
+        turned about the axis of a circular edge, run along straight runs and arcs, swept along any other line.  Where a face curves across the round it is made from the body's own field, in a tube round the edge
+        as wide as the ball touches the faces from it (see round_edges and distance_field.py).  Like a chamfer, the rounding is made from the numbers of the edge as the script last ran: a dragged handle of the
+        body moves it when the script runs again, at the end of the drag.
         The body may be named as well, in any place: `fillet(body, edge, radius)`.
         `fillet(body, radius)` -- with no edge -- fills every concave edge of the body '''
     from fieldes.stdlib.curves import Curve
@@ -1399,9 +1831,17 @@ def fillet(edge, *more, radius=None, bounds=None):
         raise ValueError('fillet: the radius must be above 0 (mm)')
     rays = 24
     zone_round, zone_fill = None, None
-    cutters = []
+    cutters, fillers = [], []
     for e in edges:
         vertices, closed = _edge_vertices(e, 'fillet', 96)
+        ring = _ring_rounding(f, vertices, r, rmax, rays) if closed else None
+        if ring is not None:
+            (cutters if ring[1] else fillers).append(ring[0])
+            continue
+        swept = _swept_rounding(f, vertices, closed, r, rmax, rays)
+        if swept is not None and (len(vertices) > 2 or not swept[1]):           # (a straight convex edge keeps its own exact cut, below)
+            (cutters if swept[1] else fillers).append(swept[0])
+            continue
         pieces = _along_edge(vertices, closed, 4.0 * rmax)
         if not pieces:
             raise ValueError('fillet: the edge has no length')
@@ -1441,12 +1881,14 @@ def fillet(edge, *more, radius=None, bounds=None):
         z = _edge_zone(pieces, rho_fill, trim)
         if z is not None:
             zone_fill = z if zone_fill is None else zone_fill.min(z)
-    if zone_round is None and zone_fill is None and not cutters:
+    if zone_round is None and zone_fill is None and not cutters and not fillers:
         print('fillet: the edge is not an edge that a ball of radius %.4g rounds (a flat place, or no sharp edge there): the body is left as it is' % rmax)
         return f * 1.0
     out = f
     for cutter in cutters:
         out = out.max(cutter)
+    for filler in fillers:
+        out = out.min(-filler)
     if zone_round is not None:
         # (on the edge itself the body is rounded off where it is convex: the ball rolls in the material -- the opened body --)
         opened = _distance_field.opening(f, r, size, rmax)
@@ -1459,77 +1901,458 @@ def fillet(edge, *more, radius=None, bounds=None):
     return out
 
 
+def _unit3(v):
+    n = math.sqrt(sum(x * x for x in v))
+    return tuple(x / n for x in v) if n > 1e-12 else None
+
+
+def _chamfer_frames(f, vertices, closed, c, rays):
+    ''' At each vertex of the edge: [the vertex, the direction along the one face, along the other, convex], from where the field changes sign on a ring round the edge there.  Vertices where the ring
+    shows no edge take the nearest vertex's directions; None for the whole edge when no vertex shows one.  The two faces are kept in the same order all along, and each direction is averaged with its
+    neighbours' (the facets of a meshed face turn what a ring reads from one vertex to the next) '''
+    n = len(vertices)
+    h = 0.25 * c
+    rings, places = [], []
+    for i in range(n):
+        here = vertices[i]
+        before = vertices[i - 1] if (closed or i > 0) else here
+        after = vertices[(i + 1) % n] if (closed or i < n - 1) else here
+        t = _unit3(tuple(after[k] - before[k] for k in range(3))) or (0.0, 0.0, 1.0)
+        # (an end of an open edge may be a corner where more faces meet: its ring is taken a quarter of the piece in from it)
+        centre = here
+        if not closed and i == 0:
+            centre = tuple(here[k] + 0.25 * (after[k] - here[k]) for k in range(3))
+        if not closed and i == n - 1:
+            centre = tuple(here[k] + 0.25 * (before[k] - here[k]) for k in range(3))
+        ref = (1.0, 0.0, 0.0) if abs(t[0]) < 0.9 else (0.0, 1.0, 0.0)
+        u = _unit3((t[1] * ref[2] - t[2] * ref[1], t[2] * ref[0] - t[0] * ref[2], t[0] * ref[1] - t[1] * ref[0]))
+        w = (t[1] * u[2] - t[2] * u[1], t[2] * u[0] - t[0] * u[2], t[0] * u[1] - t[1] * u[0])
+        rings.append((u, w))
+        places += [tuple(centre[j] + h * (math.cos(2.0 * math.pi * k / rays) * u[j] + math.sin(2.0 * math.pi * k / rays) * w[j]) for j in range(3)) for k in range(rays)]
+    values = evaluate(f, places)
+    frames = []
+    for i in range(n):
+        u, w = rings[i]
+        v = values[i * rays:(i + 1) * rays]
+        inside = sum(1 for x in v if x < 0)
+        angles = [2.0 * math.pi * (k + v[k] / (v[k] - v[(k + 1) % rays])) / rays for k in range(rays) if (v[k] < 0) != (v[(k + 1) % rays] < 0)]
+        if inside == 0 or inside == rays or len(angles) != 2:
+            frames.append(None)
+            continue
+        d1, d2 = (tuple(math.cos(q) * u[j] + math.sin(q) * w[j] for j in range(3)) for q in angles)
+        if sum(d1[j] * d2[j] for j in range(3)) < math.cos(math.radians(170.0)):
+            frames.append(None)                     # (the two faces run on into each other: no edge to cut here)
+            continue
+        frames.append([vertices[i], d1, d2, inside < 0.5 * rays])
+    if not any(frames):
+        return None
+    last = None
+    for fr in frames:
+        if fr is None:
+            continue
+        if last is not None and sum(fr[1][j] * last[1][j] + fr[2][j] * last[2][j] for j in range(3)) < sum(fr[1][j] * last[2][j] + fr[2][j] * last[1][j] for j in range(3)):
+            fr[1], fr[2] = fr[2], fr[1]
+        last = fr
+    for i in range(n):
+        if frames[i] is None:
+            near = min((k for k in range(n) if frames[k] is not None), key=lambda k: min(abs(k - i), n - abs(k - i)) if closed else abs(k - i))
+            frames[i] = [vertices[i], frames[near][1], frames[near][2], frames[near][3]]
+    for _ in range(2):
+        smoothed = []
+        for i in range(n):
+            near = [(frames[i], 2.0)]
+            if closed or i > 0:
+                near.append((frames[i - 1], 1.0))
+            if closed or i < n - 1:
+                near.append((frames[(i + 1) % n], 1.0))
+            d1 = _unit3(tuple(sum(w * fr[1][j] for fr, w in near) for j in range(3))) or frames[i][1]
+            d2 = _unit3(tuple(sum(w * fr[2][j] for fr, w in near) for j in range(3))) or frames[i][2]
+            smoothed.append([frames[i][0], d1, d2, frames[i][3]])
+        frames = smoothed
+    return frames
+
+
+def _edge_reach(f, vertices, c, rays):
+    ''' The line of an open edge carried on past an end where its crease goes on: points up to `c` past the end that lie on the surface, with a ring round them that shows an edge of the same kind.
+    Gives the line, and whether it was carried on at its start and at its end '''
+    out = list(vertices)
+    grown = [False, False]
+    for first in (True, False):
+        end = out[0] if first else out[-1]
+        inner = out[min(3, len(out) - 1)] if first else out[max(0, len(out) - 4)]
+        t = _unit3(tuple(end[k] - inner[k] for k in range(3)))
+        if t is None:
+            continue
+        ref = (1.0, 0.0, 0.0) if abs(t[0]) < 0.9 else (0.0, 1.0, 0.0)
+        u = _unit3((t[1] * ref[2] - t[2] * ref[1], t[2] * ref[0] - t[0] * ref[2], t[0] * ref[1] - t[1] * ref[0]))
+        w = (t[1] * u[2] - t[2] * u[1], t[2] * u[0] - t[0] * u[2], t[0] * u[1] - t[1] * u[0])
+        places = []
+        steps = [-0.25 * c, 0.25 * c, 0.5 * c, 0.75 * c, c]          # (the first one is inside the edge: what kind of edge it is)
+        for d in steps:
+            middle = tuple(end[k] + d * t[k] for k in range(3))
+            places.append(middle)
+            places += [tuple(middle[j] + 0.25 * c * (math.cos(2.0 * math.pi * k / rays) * u[j] + math.sin(2.0 * math.pi * k / rays) * w[j]) for j in range(3)) for k in range(rays)]
+        values = evaluate(f, places)
+        # (and a small ring at each place: the crease runs THROUGH it -- where the crease bends away the wide ring still sees it beside the place, and the cut carried straight on cut a slot into a face)
+        small = [tuple(end[j] + d * t[j] + 0.08 * c * (math.cos(2.0 * math.pi * k / rays) * u[j] + math.sin(2.0 * math.pi * k / rays) * w[j]) for j in range(3)) for d in steps for k in range(rays)]
+        close = evaluate(f, small)
+
+        def turns(ring):
+            changes = [k for k in range(rays) if (ring[k] < 0) != (ring[(k + 1) % rays] < 0)]
+            if len(changes) != 2:
+                return False
+            at = [2.0 * math.pi * (k + ring[k] / (ring[k] - ring[(k + 1) % rays])) / rays for k in changes]
+            return math.cos(at[1] - at[0]) > -math.cos(math.radians(25.0))
+        kind, reach = None, None
+        for number, d in enumerate(steps):
+            block = values[number * (rays + 1):(number + 1) * (rays + 1)]
+            at, ring = block[0], block[1:]
+            inside = sum(1 for x in ring if x < 0)
+            changes = sum(1 for k in range(rays) if (ring[k] < 0) != (ring[(k + 1) % rays] < 0))
+            edge = 0 < inside < rays and changes == 2 and 2 * inside != rays
+            if edge:
+                turned = [2.0 * math.pi * (k + ring[k] / (ring[k] - ring[(k + 1) % rays])) / rays for k in range(rays) if (ring[k] < 0) != (ring[(k + 1) % rays] < 0)]
+                edge = math.cos(turned[1] - turned[0]) > -math.cos(math.radians(25.0))
+            if number == 0:
+                if not edge:
+                    break
+                kind = 2 * inside < rays
+                continue
+            if not edge or (2 * inside < rays) != kind or abs(at) > 0.05 * c or not turns(close[number * rays:(number + 1) * rays]):
+                break
+            reach = tuple(end[k] + d * t[k] for k in range(3))
+        if reach is not None:
+            out = [reach] + out if first else out + [reach]
+            grown[0 if first else 1] = True
+    return out, grown[0], grown[1]
+
+
+def _hull_field(points, grow):
+    ''' The field of the convex hull of a few points (grown outwards by `grow`): the largest of its faces' planes; None for points in one plane '''
+    size = max(max(abs(p[j] - points[0][j]) for j in range(3)) for p in points) or 1.0
+    tol = 1e-7 * size
+    planes = []
+    n = len(points)
+    for i in range(n):
+        for k in range(i + 1, n):
+            for l in range(k + 1, n):
+                a, b, d = points[i], points[k], points[l]
+                ab = tuple(b[j] - a[j] for j in range(3))
+                ad = tuple(d[j] - a[j] for j in range(3))
+                normal = _unit3((ab[1] * ad[2] - ab[2] * ad[1], ab[2] * ad[0] - ab[0] * ad[2], ab[0] * ad[1] - ab[1] * ad[0]))
+                if normal is None:
+                    continue
+                at = sum(normal[j] * a[j] for j in range(3))
+                side = [sum(normal[j] * p[j] for j in range(3)) - at for p in points]
+                if min(side) >= -tol:
+                    normal, at = tuple(-x for x in normal), -at
+                elif max(side) > tol:
+                    continue
+                if max(side) <= tol and min(side) >= -tol:
+                    continue
+                if not any(sum(normal[j] * m[j] for j in range(3)) > 1.0 - 1e-9 and abs(at - e) < 10.0 * tol for m, e in planes):
+                    planes.append((normal, at))
+    if len(planes) < 4:
+        return None
+    out = None
+    for normal, at in planes:
+        g = X() * normal[0] + Y() * normal[1] + Z() * normal[2] - (at + grow)
+        out = g if out is None else out.max(g)
+    return out
+
+
+def _circle_of(points):
+    ''' (centre, axis, radius) of the circle that a closed line of at least 8 points lies on, within a thousandth of the radius; None when it lies on none '''
+    n = len(points)
+    if n < 8:
+        return None
+    mean = tuple(sum(p[j] for p in points) / n for j in range(3))
+    normal = [0.0, 0.0, 0.0]
+    for i in range(n):
+        a = tuple(points[i][j] - mean[j] for j in range(3))
+        b = tuple(points[(i + 1) % n][j] - mean[j] for j in range(3))
+        normal[0] += a[1] * b[2] - a[2] * b[1]
+        normal[1] += a[2] * b[0] - a[0] * b[2]
+        normal[2] += a[0] * b[1] - a[1] * b[0]
+    axis = _unit3(tuple(normal))
+    if axis is None:
+        return None
+    ref = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
+    u = _unit3((axis[1] * ref[2] - axis[2] * ref[1], axis[2] * ref[0] - axis[0] * ref[2], axis[0] * ref[1] - axis[1] * ref[0]))
+    w = (axis[1] * u[2] - axis[2] * u[1], axis[2] * u[0] - axis[0] * u[2], axis[0] * u[1] - axis[1] * u[0])
+    flat = [(sum((p[j] - mean[j]) * u[j] for j in range(3)), sum((p[j] - mean[j]) * w[j] for j in range(3))) for p in points]
+    # the circle through the points, by least squares: x^2 + y^2 = D x + E y + F
+    rows = [(x, y, 1.0, x * x + y * y) for x, y in flat]
+    m = [[sum(r[i] * r[k] for r in rows) for k in range(4)] for i in range(3)]
+    for i in range(3):
+        pivot = max(range(i, 3), key=lambda k: abs(m[k][i]))
+        m[i], m[pivot] = m[pivot], m[i]
+        if abs(m[i][i]) < 1e-12:
+            return None
+        for k in range(3):
+            if k != i:
+                factor = m[k][i] / m[i][i]
+                m[k] = [m[k][j] - factor * m[i][j] for j in range(4)]
+    D, E, F = (m[i][3] / m[i][i] for i in range(3))
+    squared = F + 0.25 * (D * D + E * E)
+    if not squared > 0:
+        return None
+    radius = math.sqrt(squared)
+    centre = tuple(mean[j] + 0.5 * D * u[j] + 0.5 * E * w[j] for j in range(3))
+    tolerance = 1e-3 * radius
+    for p in points:
+        rel = tuple(p[j] - centre[j] for j in range(3))
+        up = sum(rel[j] * axis[j] for j in range(3))
+        far = math.sqrt(sum((rel[j] - up * axis[j]) ** 2 for j in range(3)))
+        if abs(up) > tolerance or abs(far - radius) > tolerance:
+            return None
+    return centre, axis, radius
+
+
+def _round_coordinates(centre, axis, radius):
+    ''' For a circle: (how far a place is from it across its axis, outwards positive; how far along the axis) as fields '''
+    dx, dy, dz = X() - centre[0], Y() - centre[1], Z() - centre[2]
+    height = dx * axis[0] + dy * axis[1] + dz * axis[2]
+    rx, ry, rz = dx - height * axis[0], dy - height * axis[1], dz - height * axis[2]
+    return (rx * rx + ry * ry + rz * rz).sqrt() - radius, height
+
+
+def _ring_cut(frames, closed, c):
+    ''' A closed edge that is a circle, with the same faces all round it (the rim of a cylinder, of a hole): the cut is the solid of revolution of its section -- an exact cone, not flat pieces.  None
+    when the edge is no such circle '''
+    circle = _circle_of([fr[0] for fr in frames]) if closed else None
+    if circle is None:
+        return None
+    centre, axis, radius = circle
+    faces = []
+    for here, d1, d2, _convex in frames:
+        rel = tuple(here[j] - centre[j] for j in range(3))
+        up = sum(rel[j] * axis[j] for j in range(3))
+        out = _unit3(tuple(rel[j] - up * axis[j] for j in range(3)))
+        faces.append(tuple((sum(d[j] * out[j] for j in range(3)), sum(d[j] * axis[j] for j in range(3))) for d in (d1, d2)))
+    n = len(faces)
+    mean_faces = []
+    for k in range(2):
+        a, b = sum(fc[k][0] for fc in faces) / n, sum(fc[k][1] for fc in faces) / n
+        size = math.hypot(a, b)
+        if size < 0.9 or max(math.hypot(fc[k][0] - a, fc[k][1] - b) for fc in faces) > 0.08:
+            return None                         # (the faces change round the circle: it is cut piece by piece)
+        mean_faces.append((a / size, b / size))
+    one, two = mean_faces
+    middle = (one[0] + two[0], one[1] + two[1])
+    size = math.hypot(*middle)
+    if size < 1e-6:
+        return None
+    p1, p2 = (c * one[0], c * one[1]), (c * two[0], c * two[1])
+    triangle = ((-0.5 * c * middle[0] / size, -0.5 * c * middle[1] / size),
+                (p1[0] + 0.3 * (p1[0] - p2[0]), p1[1] + 0.3 * (p1[1] - p2[1])),
+                (p2[0] + 0.3 * (p2[0] - p1[0]), p2[1] + 0.3 * (p2[1] - p1[1])))
+    radial, height = _round_coordinates(centre, axis, radius)
+    out = None
+    for k in range(3):
+        a, b, other = triangle[k], triangle[(k + 1) % 3], triangle[(k + 2) % 3]
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        if length < 1e-9:
+            return None
+        nr, nh = (b[1] - a[1]) / length, -(b[0] - a[0]) / length
+        if nr * (other[0] - a[0]) + nh * (other[1] - a[1]) > 0:
+            nr, nh = -nr, -nh
+        g = (radial - a[0]) * nr + (height - a[1]) * nh
+        out = g if out is None else out.max(g)
+    return out
+
+
+def _ring_rounding(f, vertices, r, rmax, rays=24):
+    ''' What a fillet takes off a round convex edge, or adds in a round concave one, when the faces that meet there are the same all round (the rim of a cylinder, the foot of a boss), made exactly:
+    the section of _straight_cutter turned about the axis of the circle, a torus -- not pieced from the body's field, which left a torn seam where the round met the flat face.  (cutter,
+    convex): the body is `body.max(cutter)` for a convex edge and `body.min(-cutter)` for a concave one.  None for any other edge '''
+    circle = _circle_of(vertices)
+    if circle is None:
+        return None
+    centre, axis, radius = circle
+    n = len(vertices)
+    stations = []
+    for k in (0, n // 3, 2 * n // 3):
+        rel = tuple(vertices[k][j] - centre[j] for j in range(3))
+        up = sum(rel[j] * axis[j] for j in range(3))
+        out = _unit3(tuple(rel[j] - up * axis[j] for j in range(3)))
+        if out is None:
+            return None
+        stations.append((vertices[k], out, axis))
+    traces = _face_traces(f, stations, 0.2 * rmax, rays)
+    if traces is None:
+        return None
+    turn = 2.0 * math.pi
+    first, last = traces[0]
+    for p, q in traces:
+        if abs((p - first + math.pi) % turn - math.pi) > 0.004 or abs((q - last + math.pi) % turn - math.pi) > 0.004:
+            return None
+    wedge = (last - first) % turn
+    convex = wedge < math.pi
+    if not convex:
+        first, last, wedge = last, first, turn - wedge          # (a concave edge: the same rounding, of the air)
+    if not 0.2 < wedge < math.pi - 0.02:
+        return None
+    half = 0.5 * wedge
+    d1, d2 = (math.cos(first), math.sin(first)), (math.cos(last), math.sin(last))
+    bis = (math.cos(first + half), math.sin(first + half))
+    if radius + (rmax / math.sin(half)) * bis[0] < 0:
+        return None                         # (a ball too large for the circle: its middle would cross the axis)
+
+    def toward(d):
+        x, y = d[0] / math.tan(half) - bis[0] / math.sin(half), d[1] / math.tan(half) - bis[1] / math.sin(half)
+        size = math.hypot(x, y)
+        return x / size, y / size
+    n1, n2 = toward(d1), toward(d2)
+    pu, pw = _round_coordinates(centre, axis, radius)
+    k = r / math.sin(half)                       # (how far the middle of the ball is from the edge)
+    return _rounded_corner(pu - k * bis[0], pw - k * bis[1], n1, n2, r, k, rmax), convex
+
+
+def _smooth_sections(sections, closed):
+    ''' The points of the triangles averaged with their neighbours' (the two ends of an open edge staying): an edge read from a faceted body wiggles by hundredths of a millimetre, a rib per piece.
+    What the averaging takes from a curve is averaged the same way and given back, so a curved edge is not drawn towards its middle '''
+    def passes(rows):
+        for _ in range(4):
+            out = list(rows)
+            count = len(rows)
+            for i in range(count):
+                if not closed and (i == 0 or i == count - 1):
+                    continue
+                a, b, d = rows[i - 1], rows[i], rows[(i + 1) % count]
+                if a is None or b is None or d is None:
+                    continue
+                out[i] = tuple(tuple(0.25 * a[k][j] + 0.5 * b[k][j] + 0.25 * d[k][j] for j in range(3)) for k in range(3))
+            rows = out
+        return rows
+
+    first = passes(sections)
+    taken = [None if a is None or b is None else tuple(tuple(a[k][j] - b[k][j] for j in range(3)) for k in range(3)) for a, b in zip(sections, first)]
+    back = passes(taken)
+    return [b if t is None else tuple(tuple(b[k][j] + t[k][j] for j in range(3)) for k in range(3)) for b, t in zip(first, back)]
+
+
+def _finer_sections(sections, closed):
+    ''' More sections between the ones read from the edge where it curves (a smooth curve through them), so that two flat pieces next to each other turn by no more than 3 degrees and the cut shows no
+    bands '''
+    n = len(sections)
+    if n < 3 or any(s is None for s in sections):
+        return sections
+
+    def at(i):
+        return sections[i % n] if closed else sections[max(0, min(n - 1, i))]
+
+    def turn(i):
+        if not closed and (i <= 0 or i >= n - 1):
+            return 0.0
+        worst = 0.0
+        for k in range(3):
+            a = _unit3(tuple(at(i)[k][j] - at(i - 1)[k][j] for j in range(3)))
+            b = _unit3(tuple(at(i + 1)[k][j] - at(i)[k][j] for j in range(3)))
+            if a is not None and b is not None:
+                worst = max(worst, math.acos(max(-1.0, min(1.0, sum(a[j] * b[j] for j in range(3))))))
+        return worst
+
+    segments = n if closed else n - 1
+    counts = [max(1, int(math.ceil(max(turn(i), turn((i + 1) % n if closed else i + 1)) / math.radians(3.0)))) for i in range(segments)]
+    total = sum(counts)
+    if total > 192:
+        counts = [max(1, int(k * 192.0 / total)) for k in counts]
+    out = []
+    for i in range(segments):
+        p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+        for s in range(counts[i]):
+            t = s / float(counts[i])
+            out.append(tuple(tuple(0.5 * (2.0 * p1[k][j] + (p2[k][j] - p0[k][j]) * t + (2.0 * p0[k][j] - 5.0 * p1[k][j] + 4.0 * p2[k][j] - p3[k][j]) * t * t
+                                          + (3.0 * p1[k][j] - p0[k][j] - 3.0 * p2[k][j] + p3[k][j]) * t * t * t) for j in range(3)) for k in range(3)))
+    if not closed:
+        out.append(sections[-1])
+    return out
+
+
 def chamfer(edge, *more, size=None, bounds=None):
     ''' Chamfers edges of a body: `chamfer(edge, size)` -- the edge you selected (`edge_at(body, (x, y, z))`: a line, or a closed curve for a circular edge; it knows its body), with a flat cut that goes `size`
         along each of the two faces from the edge (a convex edge is cut off, a concave one is filled), exactly that edge and no other: `chamfer(edge_1, edge_2, edge_3, size)` cuts all of them.  The body may be named
         as well, in any place: `chamfer(body, edge, size)`.
-        Each piece of the edge has the cut through the two faces as they are there, so the cut of a circular edge is a cone.  The cut is made from the numbers of the edge as it was when the script last ran: a handle
-        of the body that is dragged moves the cut with it when the script runs again, at the end of the drag '''
+        At every point of the edge the cut runs through the two faces as they are there, and from point to point it is joined, so the cut is one continuous surface: of a circular edge a cone.  The cut is made
+        from the numbers of the edge as it was when the script last ran: a handle of the body that is dragged moves the cut with it when the script runs again, at the end of the drag '''
     from fieldes.stdlib.curves import value_of
     shape, edges, size = _edge_call('chamfer', (edge,) + more + (() if size is None else (size,)))
     c = float(value_of(size) if isinstance(size, Shape) else size)
     if not c > 0:
         raise ValueError('chamfer: the size must be above 0 (mm)')
     f = _s(shape)
-    pieces = []
+    cuts, fills = None, None
     for e in edges:
         vertices, closed = _edge_vertices(e, 'chamfer', 48)
-        found = _along_edge(vertices, closed, 2.0 * c)
-        if not found:
+        if len(vertices) < 2:
             raise ValueError('chamfer: the edge has no length')
-        pieces += found
-    rays = 24
-    h = 0.25 * c
-    places = []
-    frames = []
-    for a, b, t, length, before, after in pieces:
-        middle = tuple(0.5 * (a[k] + b[k]) for k in range(3))
-        ref = (1.0, 0.0, 0.0) if abs(t[0]) < 0.9 else (0.0, 1.0, 0.0)
-        u = (t[1] * ref[2] - t[2] * ref[1], t[2] * ref[0] - t[0] * ref[2], t[0] * ref[1] - t[1] * ref[0])
-        un = math.sqrt(sum(x * x for x in u))
-        u = tuple(x / un for x in u)
-        w = (t[1] * u[2] - t[2] * u[1], t[2] * u[0] - t[0] * u[2], t[0] * u[1] - t[1] * u[0])
-        frames.append((middle, u, w))
-        for k in range(rays):
-            ph = 2.0 * math.pi * k / rays
-            places.append(tuple(middle[j] + h * (math.cos(ph) * u[j] + math.sin(ph) * w[j]) for j in range(3)))
-    values = evaluate(f, places)
-    cuts, fills = None, None
-    for index, (a, b, t, length, before, after) in enumerate(pieces):
-        middle, u, w = frames[index]
-        v = values[index * rays:(index + 1) * rays]
-        inside = sum(1 for x in v if x < 0)
-        if inside == 0 or inside == rays:
+        grown_first = grown_last = False
+        if not closed:
+            vertices, grown_first, grown_last = _edge_reach(f, vertices, c, 24)
+        frames = _chamfer_frames(f, vertices, closed, c, 24)
+        if frames is None:
             continue
-        # (the two faces seen along the edge: where the field changes its sign on the ring round it, a ray from the edge each; the way through the inside says whether the edge is convex)
-        angles = []
-        for k in range(rays):
-            k2 = (k + 1) % rays
-            if (v[k] < 0) != (v[k2] < 0):
-                angles.append(2.0 * math.pi * (k + v[k] / (v[k] - v[k2])) / rays)
-        if len(angles) != 2:
+        convex = sum(1 for fr in frames if fr[3]) * 2 >= len(frames)
+        ring = _ring_cut(frames, closed, c)
+        if ring is None:
+            run_cut = _run_chamfer(f, vertices, closed, c)
+            if run_cut is not None:
+                ring, convex = run_cut
+        if ring is not None:
+            if convex:
+                cuts = ring if cuts is None else cuts.min(ring)
+            else:
+                fills = ring if fills is None else fills.min(ring)
             continue
-        d1 = tuple(math.cos(angles[0]) * u[j] + math.sin(angles[0]) * w[j] for j in range(3))
-        d2 = tuple(math.cos(angles[1]) * u[j] + math.sin(angles[1]) * w[j] for j in range(3))
-        p1 = tuple(middle[j] + c * d1[j] for j in range(3))
-        p2 = tuple(middle[j] + c * d2[j] for j in range(3))
-        chord = tuple(p2[j] - p1[j] for j in range(3))
-        m = (t[1] * chord[2] - t[2] * chord[1], t[2] * chord[0] - t[0] * chord[2], t[0] * chord[1] - t[1] * chord[0])
-        mn = math.sqrt(sum(x * x for x in m))
-        if mn < 1e-12:
-            continue
-        m = tuple(x / mn for x in m)
-        if sum(m[j] * (middle[j] - p1[j]) for j in range(3)) < 0:
-            m = tuple(-x for x in m)                    # (the normal points to the side the edge is on)
-        g = (X() - p1[0]) * m[0] + (Y() - p1[1]) * m[1] + (Z() - p1[2]) * m[2]
-        dx, dy, dz = X() - a[0], Y() - a[1], Z() - a[2]
-        s = dx * t[0] + dy * t[1] + dz * t[2]
-        dist = (dx * dx + dy * dy + dz * dz - s * s).max(0.0).sqrt()
-        piece = (-g).max((dist - 2.0 * c)).max(-s - before).max(s - length - after)
-        if inside * 2.0 * math.pi / rays < math.pi:
-            cuts = piece if cuts is None else cuts.min(piece)                 # (a convex edge: the corner of the body is cut off)
-        else:
-            fills = piece if fills is None else fills.min(piece)              # (a concave one: the corner of the air is filled)
+        sections = []
+        for here, d1, d2, _convex in frames:
+            middle = _unit3(tuple(d1[j] + d2[j] for j in range(3)))
+            if middle is None:
+                sections.append(None)
+                continue
+            p1 = tuple(here[j] + c * d1[j] for j in range(3))
+            p2 = tuple(here[j] + c * d2[j] for j in range(3))
+            sections.append((tuple(here[j] - 0.5 * c * middle[j] for j in range(3)),
+                             tuple(p1[j] + 0.3 * (p1[j] - p2[j]) for j in range(3)),
+                             tuple(p2[j] + 0.3 * (p2[j] - p1[j]) for j in range(3))))
+        sections = _finer_sections(_smooth_sections(sections, closed), closed)
+        ends = [(vertices[0], vertices[1]), (vertices[-1], vertices[-2])]
+        for which, grown in ((0, grown_first), (1, grown_last)):
+            if closed or grown or not convex:
+                continue
+            here, inner = ends[which]
+            t = _unit3(tuple(here[j] - inner[j] for j in range(3)))
+            section = sections[0 if which == 0 else -1]
+            if t is None or section is None:
+                continue
+            inside = tuple(0.5 * (section[1][j] + section[2][j]) for j in range(3))
+            beyond = tuple(here[j] + 0.5 * c * t[j] + 0.4 * (inside[j] - here[j]) for j in range(3))
+            if evaluate(f, [beyond])[0] <= 0:
+                continue
+            on = tuple(tuple(q[j] + c * t[j] for j in range(3)) for q in section)
+            sections = [on] + sections if which == 0 else sections + [on]
+            ends[which] = (tuple(here[j] + c * t[j] for j in range(3)), here)
+        for i in range(len(sections) if closed else len(sections) - 1):
+            a, b = sections[i], sections[(i + 1) % len(sections)]
+            if a is None or b is None:
+                continue
+            piece = _hull_field(list(a) + list(b), 0.002 * c)          # (grown by a hair: neighbours overlap, so no skin is left between them)
+            if piece is None:
+                continue
+            if not closed:
+                # (at the two ends a cut goes a hair past and a fill stops a hair short: neither lies flush on a face of the body, which draws a line or a skin there)
+                hair = (-3e-5 if convex else 3e-5) * c          # (relative: the units may be any)
+                at_piece = tuple(sum(s[k][j] for s in (a, b) for k in range(3)) / 6.0 for j in range(3))          # (every piece near an end is held at it: next to an end the pieces can be very short)
+                for there, end, inward in ((math.dist(at_piece, ends[0][0]) < 2.0 * c, ends[0][0], (ends[0][1], ends[0][0])), (math.dist(at_piece, ends[1][0]) < 2.0 * c, ends[1][0], (ends[1][1], ends[1][0]))):
+                    if there:
+                        t = _unit3(tuple(inward[0][j] - inward[1][j] for j in range(3)))
+                        if t is not None:
+                            piece = piece.max(-((X() - end[0]) * t[0] + (Y() - end[1]) * t[1] + (Z() - end[2]) * t[2]) + hair)
+            if convex:
+                cuts = piece if cuts is None else cuts.min(piece)       # (a convex edge: the corner of the body is cut off)
+            else:
+                fills = piece if fills is None else fills.min(piece)    # (a concave one: the corner of the air is filled)
     if cuts is None and fills is None:
         print('chamfer: no edge of the body at the line it was given: the body is left as it is')
         return f * 1.0
@@ -1543,29 +2366,26 @@ def chamfer(edge, *more, size=None, bounds=None):
         out._bounds = box
     return out
 
-
 _SIX_NEIGHBOURS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+
+
 def smooth(shape, radius, steps=1):
-    ''' Smooths the surface of a body without taking material off it (H178, the user, 2026-11-12: "the smooth operaitons took off material that made smoothing the topology optimization ... become a
-        disconnected mesh, instead of getting cleanly smoother"): bumps, dents, ridges and stair-steps smaller than about `radius` mm are smoothed away, edges and corners are eased, and a flat or
+    ''' Smooths the surface of a body without taking material off it: bumps, dents, ridges and stair-steps smaller than about `radius` mm are smoothed away, edges and corners are eased, and a flat or
         gently curved face stays where it is (unlike offset() or thicken(), which move or grow the surface).  The field of the body is averaged over the points a `radius` away on all six sides --
         the smoothing of a mesh's Laplacian, done on the field -- and `steps` of those are one smoothing: more steps smooth further (the reach grows as the square root of the number of steps).
         What took the material off the optimized part was the field the average was taken of -- a density, which rises 0 to 11 times as fast as a distance and saturates a few millimetres from
         the surface -- and not the average: of the DISTANCE of the part (fields._dist: the primitives and what is made of them are one; a part imported from STEP or an optimized part is replaced by
-        its exact distance, as offset() does) the average keeps the volume (measured on his bowl: +0.1 %, one piece, where the average of the density took 4.5 %).  What is thinner than about the radius
+        its exact distance, as offset() does) the average keeps the volume (measured on a test bowl: +0.1 %, one piece, where the average of the density took 4.5 %).  What is thinner than about the radius
         is smoothed away.  The radius is a number or a field (smoothed more where the field is large, not at all where it is 0).
 
-        The result is a field like any other, the average of SIX copies of the body's distance moved by the radius (H188, the user: "nothing over a marginal performance loss (below 10%) ... it would be better
-        if it ran even faster": the average of two steps took 19 copies, a shrink-free version of it 25 and 12, and a smoothing inside a smoothing multiplies the copies: his bowl nests one in another, 19 times 6
+        The result is a field like any other, the average of SIX copies of the body's distance moved by the radius (the average of two steps took 19 copies, a shrink-free version of it 25 and 12, and a smoothing inside a smoothing multiplies the copies: the test bowl nests one in another, 19 times 6
         copies and then 12 times 12; more steps are one smoothing at a larger radius, which smooths as far -- the reach of n steps of a radius is that of one step of the radius times the square root of n --,
         so six copies whatever the steps), so nothing is measured or meshed here: the surface is found when it is drawn, and the cost is that of the field times the copies.
 
-        The optimized part of a topology optimization is a SURFACE already, and it is smoothed as one (H178, the user, 2026-11-14: "The smoothing still separated different parts at even small radii like
-        3 mm"): an average of copies of its distance eats what is thinner than the radius (on his bowl at 2 mm smooth(3, 2) kept half of the volume, in four pieces) and only copies the bumps round.  Its
+        The optimized part of a topology optimization is a SURFACE already, and it is smoothed as one: an average of copies of its distance eats what is thinner than the radius (on the test bowl at 2 mm smooth(3, 2) kept half of the volume, in four pieces) and only copies the bumps round.  Its
         surface is smoothed by a balanced pair of steps -- a step towards the average of the neighbours and a step back by the same weight, which does not grow it and shrinks it only slowly --, the vertices on
         a border are held, and the result is the exact distance of the smoothed surface, moved out by the volume the smoothing took: no copies, so it costs what the part itself costs.  The number of
-        pairs follows the radius as the FOURTH power of (radius over the length of an edge of the surface), because that is how such a pair takes a bump away (H178, the user, 2026-11-14: "I input an extreme radius of 10
-        mm here and I see barely ANY difference to 1 mm": the number of pairs went as the square, and radius 10 got 42 of them on his bowl): on his bowl the angle between neighbouring triangles falls from 6.8 degrees
+        pairs follows the radius as the FOURTH power of (radius over the length of an edge of the surface), because that is how such a pair takes a bump away (a number of pairs that goes as the square gives radius 10 only 42 of them on the test bowl): on that bowl the angle between neighbouring triangles falls from 6.8 degrees
         (mean) to 6.1 at radius 1, 5.1 at 3 and 3.9 at 10, in one piece, with 0.4 %, 1 % and 6 % less volume (the surface cannot grow past what the design may fill). '''
     r = number_or_field(radius, 'the radius')
     n = int(steps)
@@ -1573,10 +2393,6 @@ def smooth(shape, radius, steps=1):
         raise ValueError('smooth: the radius must be positive (mm)')
     if n < 1:
         raise ValueError('smooth: steps is at least 1')
-    # A part that is a SURFACE already -- the optimized part of a topology optimization -- is smoothed as a surface (H178, the user, 2026-11-14: "The smoothing still separated different parts at even small
-    # radii like 3 mm and DID NOT ACTUALLY SMOOTH IT IN GENERAL and made the topology optimizations edges SUPER JAGGED, POINT AND FUCKED UP. But at least it runs very fast now."): an average of copies of
-    # its distance is a diffusion in space that eats what is thinner than the radius (measured on his bowl at 2 mm: smooth(3, 2) kept half of the volume, in four pieces) and, with six copies, only copies
-    # the bumps smaller than the radius round.  The surface is smoothed by Taubin's filter and its exact distance is the result: no copies, so as fast as the part itself
     hook = getattr(_s(shape), '_smooth_distance', None)
     if hook is not None and isinstance(r, (int, float)) and not isinstance(r, bool):
         try:
@@ -1587,7 +2403,7 @@ def smooth(shape, radius, steps=1):
             return made
     if n > 1:
         r *= math.sqrt(n)
-    field = _dist(shape)
+    field = _op_dist(shape)
     x, y, z = X(), Y(), Z()
     terms = []
     for index, (a, b, c) in enumerate(_SIX_NEIGHBOURS, 1):
@@ -1937,5 +2753,5 @@ globals()['evaluate']._takes = _declare(_BODIES | {'field'}, [{'point'}])       
 for _name in ('evaluate', 'sample_grid', 'field_range', 'signed_distance'):
     globals()[_name]._reads_field = True
 globals()['distance_to_point']._takes = _declare({'point'})            # (the distance from a point: a point is what it is made of)
-globals()['radial_field']._takes = _declare({'point'})                 # (the distance from the axis through a point: made of a point as well -- the user, 2026-10-28: "it takes a point, like I said it should")
+globals()['radial_field']._takes = _declare({'point'})
 globals()['texture']._takes = _declare(_BODIES | {'surface', 'field'}, [_BODIES])      # (a body, and a surface or a field selected with it is where the texture goes)

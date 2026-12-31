@@ -21,7 +21,7 @@ changes how the body is DRAWN, not what it is: an analysis, a boolean or an expo
 The finest a body can be drawn is 2000 samples along its longest side (a longer one would be hundreds of millions of cells): a resolution
 above that is not an error, the body is drawn at the finest there is.
 
-In FielDes, right-click a body and choose "Custom resolution": the line is written under its definition, and its number is a row under
+In FielDes, right-click a body and choose Operations > Resolution > "Custom resolution": the line is written under its definition, and its number is a row under
 the body in the model tree like any other argument -- click it and the number is selected in the code, ready to be typed over (the bin
 takes the line away).
 '''

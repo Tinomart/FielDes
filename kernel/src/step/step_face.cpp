@@ -10,6 +10,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <optional>
 
 namespace libfive {
@@ -652,6 +653,17 @@ static Loop resolveLoop(const Document& doc, int boundId, const Surface& surf, b
     return loop;
 }
 
+static bool onlySeams(SurfaceKind kind, const Loop& loop)
+{
+    if (kind != SurfaceKind::Sphere && kind != SurfaceKind::Torus) return false;
+    if (loop.edges.empty()) return false;
+    std::map<int, int> walked;
+    for (const EdgeSpan& e : loop.edges) walked[e.edgeCurveId]++;
+    for (const auto& w : walked)
+        if (w.first < 0 || w.second != 2) return false;
+    return true;
+}
+
 Face resolveFace(const Document& doc, int advancedFaceId)
 {
     Face f;
@@ -665,14 +677,23 @@ Face resolveFace(const Document& doc, int advancedFaceId)
 
     f.sameSense = (*args)[3].isString() && (*args)[3].asString() == "T";
 
+    bool seamsOnly = false;
     for (auto& boundRef : (*args)[1].asList()) {
         bool isOuter = true;
         Loop loop = resolveLoop(doc, boundRef.asRef(), f.surface, isOuter);
         if (!loop.uv.empty()) {
+            if (onlySeams(f.surface.kind, loop)) { seamsOnly = true; continue; }
             f.boundMin = f.boundMin.cwiseMin(loop.boundMin);
             f.boundMax = f.boundMax.cwiseMax(loop.boundMax);
             f.loops.push_back(std::move(loop));
         }
+    }
+    // (with no outer loop left the face is the whole surface; loops that are
+    // left are holes in it)
+    if (seamsOnly) {
+        f.wholeSurface = true;
+        for (const Loop& L : f.loops)
+            if (L.isOuter) f.wholeSurface = false;
     }
 
     // Full-revolution cylinder/cone band (a drilled hole or countersink
@@ -732,6 +753,12 @@ Face resolveFace(const Document& doc, int advancedFaceId)
                 uLo = std::min(uLo, p.x()); uHi = std::max(uHi, p.x());
                 vLo = std::min(vLo, p.y()); vHi = std::max(vHi, p.y());
             }
+        }
+        if (f.wholeSurface) {
+            uLo = -M_PI;
+            uHi = M_PI;
+            vHi = f.surface.kind == SurfaceKind::Sphere ? M_PI / 2 : M_PI;
+            vLo = -vHi;
         }
         const int N = 20;
         if (uLo <= uHi && vLo <= vHi) {
@@ -907,7 +934,7 @@ void Face::trimState(const Surface::Closest& c, bool withDist, bool& inOuter, bo
                          surface.kind == SurfaceKind::Sphere || surface.kind == SurfaceKind::Torus;
     const bool wrapsV = surface.kind == SurfaceKind::Torus;
 
-    inOuter = loops.empty();  // no loops at all => untrimmed (treat as always in)
+    inOuter = loops.empty() || wholeSurface;  // no loops at all => untrimmed (treat as always in)
     inHole = false;
     bestBoundaryDistSq = 1e18;
     bestBoundaryUV = Eigen::Vector2d::Zero();

@@ -9,7 +9,7 @@
 #   File > Export as app...   bundles the script, the custom blocks it uses and the files it needs (the bracket below, brought
 #                   in by app.asset) into ONE file, bracket_maker.fieldesapp.  Send that file.
 #   to open it      a double click opens it in the form (FielDes offers to take over .fieldesapp files the first time you export one;
-#                   Settings > Open .fieldesapp files with FielDes does it any time).  Run it as a program too:
+#                   Settings > Open app files does it any time).  Run it as a program too:
 #
 #                       FielDes run bracket_maker.fieldesapp --Mode Hollow --Wall_thickness 2.5 --Export_path C:\parts\bracket.stl
 #                       FielDes run bracket_maker.fieldesapp --watch      runs again by itself when the model file changes

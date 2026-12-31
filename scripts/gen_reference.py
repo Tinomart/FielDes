@@ -19,6 +19,7 @@ MODULES = [
     ('placement', 'Placement: where an object is, how it is turned, how big and how see-through', 'fieldes.stdlib.placement'),
     ('text', 'Text', 'fieldes.stdlib.text'),
     ('importing', 'Importing models', 'fieldes.stdlib.importing'),
+    ('tessellation', 'Tessellating: the exact surface as a distance field', 'fieldes.stdlib.tessellation'),
     ('cad_import', 'The region and resolution of imported models', 'fieldes.stdlib.cad_import'),
     ('mesh_import', 'Triangle meshes', 'fieldes.stdlib.mesh_import'),
     ('exporting', 'Exporting files', 'fieldes.stdlib.exporting'),
@@ -117,7 +118,6 @@ def main():
             if getattr(obj, '__module__', None) != modname or (modname, n) in seen:
                 continue
             seen.add((modname, n))
-            # (what a script calls is the function of the namespace -- the placement arguments added, the shapes made by their size alone: H93, one global position -- and the reference says that one)
             shown = getattr(fieldes, n, None) if modname != 'fieldes.app' else None
             if not (inspect.isfunction(obj) and callable(shown) and not inspect.isclass(shown)):
                 shown = obj

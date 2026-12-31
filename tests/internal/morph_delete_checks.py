@@ -1,4 +1,4 @@
-''' Deleting a point of a body of points (the user, 2026-11-02, a picture of "a face is the numbers of three or four different points (0 to 7): (2, 6, 8)" after he deleted the ninth point of a morph polyhedron):
+''' Deleting a point of a body of points:
     the model tree takes the point out of the list of the call (app_support.arg_edits), and the faces= of the call lose the faces that name it, the hole is closed by one face, the numbers are renumbered.  A cube
     whose bottom square was pressed out into a ninth point (four triangles round it) is a cube again when that point is deleted.  Run like the other internal checks (the library on the path, FIELDES_DIR set) '''
 import ast
@@ -58,9 +58,6 @@ open_source = source.replace('(0, 1, 8), (1, 2, 8), (2, 3, 8), (3, 0, 8)]', '(0,
 after = apply(open_source, line, 'body', ['p9'])
 check('a hole that is not a closed loop gives the hull\'s faces (body_faces = None)', 'body_faces = None' in after)
 
-# THE LINES STAY WHERE THEY ARE (the user, 2026-11-03: after deleting a point the closing bracket of the list and its end mark were gone and the end of the point's statement was left behind).  The model tree
-# (ScenePanel::deleteItems, wireStage) writes the lines of the answer of arg_edits back to the lines `line` .. `end_line` one to one (a line the answer has no text for goes, text beyond the last line is cut off) and
-# only THEN cuts the lines of the deleted point's own statement at the numbers they had.  This does the same to a script with the faces list, its marks and the point's statement between the list and the call
 GONE = '\x01gone'
 
 

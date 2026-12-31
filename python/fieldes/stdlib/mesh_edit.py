@@ -5,11 +5,11 @@ A triangle mesh as a body of points you can edit.
 
     body = editable_polyhedron('part.stl')          # a morph_polyhedron: a point at each vertex of the mesh, a face for each triangle
 
-`import_model` of an .stl, .obj, .ply, .off or .3mf file gives the exact distance to the triangles of the file: a body you can cut, round and measure, but not pull by its points.  `editable_polyhedron` makes of the
+`import_model` of a mesh file gives the exact distance to the triangles of the file: a body you can cut, round and measure, but not pull by its points.  `editable_polyhedron` makes of the
 same file a `morph_polyhedron` -- a point at each vertex of the mesh, joined by the faces of the mesh -- so that the points can be dragged, and double-clicked into spline points or round corners, as the points of any
 body made of points.  A triangle mesh stays a triangle mesh: every triangle is a face of its own, so that a box is its twelve triangles and no dragged point bends a face of four.  The mesh has to be closed (every edge is the edge of two
-faces) and small enough to be edited by hand: `max_points` (5000) says how many points are made at most -- a mesh of fifty thousand triangles has no use for twenty-five thousand points.  In FielDes: File > Import model of a mesh file does this itself (a mesh that is not closed, or has more points, is imported by `import_model` as before):
-the points and the body are written into the script, each point a model of its own with its gizmo.
+faces) and small enough to be edited by hand: `max_points` (5000) says how many points are made at most -- a mesh of fifty thousand triangles has no use for twenty-five thousand points.  In FielDes, File > Import model writes one `import_model` line for a mesh file; *Make editable points* in the menu of its row in the model tree writes this body of points
+into the script, each point a model of its own with its gizmo (a mesh that is not closed, or has more points, stays the import it is).
 
 This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -22,7 +22,7 @@ import struct
 
 __all__ = ['editable_polyhedron']
 
-_MAX_POINTS = 5000          # (the user, 2026-11-02: "Meshes with under 2000-5000 vertices often still need manual adjustment ... BUT 300 AS A CUTOFF???": a body of corners with flat faces is built in a fraction of a second, see morph._flat_tessellation)
+_MAX_POINTS = 5000
 
 
 def _read_stl(path):
@@ -85,7 +85,13 @@ def _read_triangles(path):
     if ext in ('.glb', '.gltf'):
         xyz, tri, declared_mm = mi._read_gltf(path)
         return _from_arrays(xyz, tri), declared_mm
-    raise ValueError('editable_polyhedron: %r is not a mesh file it reads (.stl, .obj, .ply, .off, .3mf, .glb, .gltf)' % path)
+    if ext == '.dxf':
+        xyz, tri, declared_mm = mi._meshfiles.read_dxf(path)
+        return _from_arrays(xyz, tri), declared_mm
+    if ext == '.fbx':
+        xyz, tri, declared_mm = mi._fbx.read_fbx(path)
+        return _from_arrays(xyz, tri), declared_mm
+    raise ValueError('editable_polyhedron: %r is not a mesh file it reads (.stl, .obj, .ply, .off, .3mf, .dxf, .fbx, .glb, .gltf)' % path)
 
 
 def _scale(units, file_units, declared_mm):
@@ -172,7 +178,6 @@ def mesh_faces(path, units='mm', file_units=None, max_points=_MAX_POINTS):
         raise ValueError('editable_polyhedron: %s is not a closed mesh (%d edges are not the edge of two triangles): a body of points needs a closed surface' % (os.path.basename(path), len(open_)))
     if _volume(verts, faces) < 0:
         faces = [tuple(reversed(f)) for f in faces]
-    # (a triangle mesh stays a triangle mesh -- the user, 2026-11-02, H72: "A tri mesh should become a tri mesh, no faces with anything but triangle surfaces ... then it always stays a polyhedron": two triangles that lie in one plane are NOT merged into a face of four, which a dragged point would bend)
     if len(verts) > max_points:
         raise ValueError('editable_polyhedron: %s makes %d points and %d faces, more than max_points=%d: a body of points is edited by hand, so make the mesh coarser first (or give max_points=)'
                          % (os.path.basename(path), len(verts), len(faces), max_points))

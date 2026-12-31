@@ -37,8 +37,6 @@ public:
     void setRange(float lo, float hi, const QString& map);
     // The geometry change of a shell has the supports of a print as one more class (amber), when the scene has them
     void setSupports(bool on);
-    // H191 (the user, 2026-11-13: "Legend bounds should be adjustable in the legend"): the lowest and the highest number of the scale are typed over by a click on them; `manual` says the
-    // ends are the ones typed (an "Auto" is drawn that gives the values' own ends back)
     void setManual(bool manual);
     /*  The rectangle of the lowest or the highest number, in the bar's own coordinates (for the scripted tests)  */
     QRect endLabel(bool high) const { return tickLabel(high ? 4 : 0); }
@@ -80,8 +78,6 @@ private:
     std::vector<float> m_history;
 };
 
-/*  What an optimisation made best, at every iteration, on a linear scale from the lowest to the highest value: the curve of the optimisation, kept on the card after the run has ended
- *  (the user, 2026-11-15: "Once the optimization is over the optimization curve disappears. That should be shows in the legend, just like the convergence is shown for the static analysis")  */
 class ObjectiveGraph : public QWidget
 {
 public:
@@ -107,7 +103,7 @@ public:
         QStringList labels;          // one per field
         int current = 0;
         float lo = 0, hi = 1;        // the current field's colour range
-        bool rangeManual = false;    // the ends were typed in the legend (H191)
+        bool rangeManual = false;
         QString map = "turbo";
         bool hasDeform = false;
         float scale = 0, autoScale = 1;
@@ -143,7 +139,7 @@ public:
 
 signals:
     void channelChanged(int index);
-    void rangeEdited(float lo, float hi);       // (H191: the ends typed in the legend, in the unit shown)
+    void rangeEdited(float lo, float hi);
     void rangeAuto();
     void deformChanged(float scale);
     void elementsToggled(bool on);

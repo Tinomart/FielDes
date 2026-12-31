@@ -1,5 +1,5 @@
 '''
-The tessellated import of a STEP file (tessellate(path), see fieldes.stdlib.importing): the exact
+The tessellated import of a STEP file (tessellate(path), see fieldes.stdlib.tessellation): the exact
 surface, as a distance field -- for parts that are almost all free-form (B-spline) surface.
 
     parts = tessellate("organic_bracket.step")
@@ -23,9 +23,11 @@ STEP file: a 90-part assembly 22 s, a worm gear 4 s); building the distance
 field a fraction of a second a part; meshing it, in FielDes or for an export,
 0.5 to 2.8 times as long as the main importer's formulas (about as long for
 free-form parts, 2.2 to 2.8 times for analytic ones).  What it is not: a
-rebuilt solid -- the planes and cylinders of the part are triangles here, and
-the faces cannot be dragged (handles) -- so reconstruct() is the choice for parts
-that are mostly analytic (import_model() makes it for you, part by part).
+rebuilt solid -- the planes and cylinders of the part are triangles here -- so
+reconstruct() is the choice for parts that are mostly analytic (import_model()
+makes it for you, part by part).  Its faces can be dragged all the same
+(handles()): they are those of the solid, rebuilt from the file when the part is
+first selected, and what pulling them changes is changed of the mesh.
 
 A file of SURFACES (a surface model: shells of faces that are not closed, as a CAD program exports a sheet or a
 skin) has no inside.  Each of its shells that does not close is made a sheet: the distance to its triangles less
@@ -163,7 +165,7 @@ def _distance_field(entry):
     info = libfive_mesh_import_info_t()
     ptr = lib.libfive_mesh_from_arrays(verts, n_v, tris, n_t, 1.0, ctypes.byref(info))
     if not ptr:
-        return None, lib.libfive_import_mesh_last_message().decode('utf-8', 'replace'), None, False
+        return None, _field_failure(), None, False
     if entry.get('surface') and not info.watertight:
         lib.libfive_tree_delete(ptr)
         everything = (ctypes.c_uint8 * n_t)()
@@ -171,9 +173,17 @@ def _distance_field(entry):
         sheet_info = libfive_mesh_import_info_t()
         ptr = lib.libfive_mesh_patch(verts, n_v, tris, n_t, everything, ctypes.byref(sheet_info))
         if not ptr:
-            return None, lib.libfive_import_mesh_last_message().decode('utf-8', 'replace'), None, False
+            return None, _field_failure(), None, False
         return Shape(ptr), None, info, True
     return Shape(ptr), None, info, False
+
+
+def _field_failure():
+    ''' Why the field of a part could not be made.  A rerun or terminate ends the step itself: nothing of the part is made or kept '''
+    message = lib.libfive_import_mesh_last_message().decode('utf-8', 'replace')
+    if message.endswith('cancelled'):
+        raise RuntimeError('cancelled')
+    return message
 
 
 def _inverse(m):
@@ -208,8 +218,37 @@ def _own_distance(shape):
     return lambda: shape
 
 
+def _solid_getter(path, si, instance, units, rev, cache):
+    """ A function that rebuilds the solid a tessellated part was meshed from (reconstruct() of that one solid, with a cache file of its own), on the first call, and gives None when it cannot
+        be rebuilt: the faces handles() pulls on a mesh are that solid's (see handles._handles_of_mesh_part) """
+    cell = []
+
+    def get():
+        if not cell:
+            import contextlib
+            import io
+            from fieldes.stdlib import cad_import
+            own = False
+            if cache:
+                own = (cache if isinstance(cache, str) else os.path.abspath(path)) + '.solid%d' % si + cad_import._CACHE_SUFFIX
+            found = None
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):         # (the fit report of a rebuilt solid: the part on screen is the mesh)
+                    parts, _names = cad_import._reconstruct_step(path, cache=own, units=units, rev=rev, only=[si], log=False)
+                for solid, _bounds in parts:
+                    if getattr(solid, '_step_ref', None) == (si, instance) and not isinstance(solid, cad_import.FailedPart):
+                        found = solid
+                        break
+            except RuntimeError as error:
+                if str(error).endswith('cancelled'):
+                    raise                                               # (the run was stopped: nothing is kept)
+            cell.append(found)
+        return cell[0]
+    return get
+
+
 def _tessellate_step(path, units='mm', quality=64, cache=True, rev=None, only=None, thickness=None, log=True):
-    ''' tessellate(path) of a STEP file (fieldes.stdlib.importing): a separate Shape PER PART whose surface is the file's
+    ''' tessellate(path) of a STEP file (fieldes.stdlib.tessellation): a separate Shape PER PART whose surface is the file's
         own, exactly (see the module's text): the solids are tessellated from their faces, and each tessellation is
         the exact signed distance field of its triangles.  For parts that are almost all free-form (B-spline)
         faces -- sculpted bodies, gears, threads -- which the fitted closed-form surfaces of reconstruct() do not
@@ -353,6 +392,7 @@ def _tessellate_step(path, units='mm', quality=64, cache=True, rev=None, only=No
             shape._step_metrics = (d * factor, a_flat * factor * factor, a_curved * factor * factor)
             shape._distance_of = _own_distance(shape)         # (it IS the exact distance)
             shape._tessellated_import = True
+            shape._mesh_solid = _solid_getter(path, si, p['instance'], units, rev, cache)
             # drawn from its own triangles (the viewport: a wall of any thinness at any resolution), placed as the file
             # places it: p = factor * (linear q + offset)
             lin = p['linear']

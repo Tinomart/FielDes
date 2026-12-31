@@ -1,16 +1,14 @@
-''' The faces of a body of points (morph_body, morph_polyhedron), made of the points at every run (H164).
+''' The faces of a body of points (morph_body, morph_polyhedron), made of the points at every run.
 
-The user, 2026-11-08: "Morph bodies should not have any faces logic by default ... Sphere and spline points should just create the rules for the mesh in their area of influence", 2026-11-09: "IF AN ADDED POINT OR AN
-ADJUSTMENT CHANGES THE SHAPE EVERYWHERE THE CONCEPT OF INFLUENCE IS LOST COMPLETELY" and "THERE IS NO OFF BY DEFAULT. IF IT IS BROKEN IT IS GONE".  No list of faces is kept in the script: the faces are made from the points, so they follow every edit that puts a point in
-or takes one out, and a part of the body far from an edit keeps the faces it had.  The faces are a function of the points and of nothing else (the user, 2026-11-11, H171: "The face is deterministic always and is exactly what it would be when you run the code fresh.
-Otherwise the user works on something closes and opens their file and it is completely different"): no faces are kept from the runs before, so a window that pressed and deleted points and a window that has just opened the file show the same body.
+An added or adjusted point changes the shape only near it.  No list of faces is kept in the script: the faces are made from the points, so they follow every edit that puts a point in
+or takes one out, and a part of the body far from an edit keeps the faces it had.  The faces are a function of the points and of nothing else: no faces are kept from the runs before, so a window that pressed and deleted points and a window that has just opened the file show the same body.
 
   1. NEIGHBOURS.  An ALPHA SHAPE of the points: the Delaunay tetrahedra (an empty circumsphere) whose circumradius is at most _REACH times the largest nearest-neighbour distance of their four points -- the reach of a point
      is the distance to its nearest neighbour, so a point that was pulled out reaches as far as it was pulled --, the triangles on the border of that.  The scale is taken from the points that are on the border (a point pressed
      into the body does not shrink it).  Measured on 2026-11-09: the same faces for _REACH 1.2 to 3.0 on a cube, a pulled-out point and a bar of 24 points, and a corner of the bar moved changes no face.
   2. FACES.  The coplanar triangles that are joined through an edge are one face of the body: a face of exactly four points that are the corners of a convex square is one square, any other group stays the triangles it is
      -- so a point pressed into a face is always the face split round it.
-  3. A DENT.  A point that is not on the border (the user pressed the surface and dragged into it) is joined to the face nearest to it, which is cut in a fan round it.
+  3. A DENT.  A point that is not on the border is joined to the face nearest to it, which is cut in a fan round it.
 
 Where it is used: morph._default_faces and morph._faces_between_closest_points.
 '''

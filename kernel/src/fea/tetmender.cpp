@@ -106,7 +106,7 @@ public:
     }
 
     MendStats stats;
-    double secFlips = 0.0;                      // (H223, performance: the seconds that improve() spent on the flips of the surface, printed with FIELDES_TET_DEBUG)
+    double secFlips = 0.0;
 
 private:
     std::vector<Vec3> P;
@@ -124,8 +124,6 @@ private:
     bool alive(int i) const { return T[size_t(i)][0] >= 0; }
     bool isHeld(int v) const { return size_t(v) < held.size() && held[size_t(v)]; }
 
-    // (H223, performance: every change of the tetrahedra -- a swap, a collapse, a split -- goes through attach() and detach(), which count it: the surface is made again only when the count has moved, the smoothing
-    // and the splits that change nothing no longer pay for a sort of all the faces of the mesh)
     uint64_t topoVersion = 0;
     uint64_t surfaceVersion = ~uint64_t(0);                 // (the count at which onSurface and boundaryEdges were made)
     mutable uint64_t facesVersion = ~uint64_t(0);           // (the count at which facesCache was made)
@@ -206,8 +204,6 @@ private:
     {
         if (P.size() < (size_t(1) << 21))
         {
-            // (H223, performance: the three nodes of a face packed into one number of 63 bits and 16 bytes a record instead of 24 bytes with the triple compared a number at a time: the sort of the 900,000 faces of a mesh
-            // of 228,000 tetrahedra took 0.12 s and is made some thirty times.  The order of the faces that come out is the same: the packed number sorts as the sorted triple does)
             struct Packed { uint64_t key; uint32_t tet; uint32_t which; };
             auto pack = [](int x, int y, int z) {
                 int s[3] = {x, y, z};
@@ -678,10 +674,6 @@ private:
         const Vec3 ab = pb - pa;
         Vec3 nOld1, nOld2, mean;
         if (!unit((pc - pa).cross(ab), nOld1) || !unit(ab.cross(pd - pa), nOld2) || !unit(nOld1 + nOld2, mean)) return false;
-        // H223 (the user, 2026-11-15, of the mesh of a plate with a hole: thin dark slivers along the rim; of the real bracket: all the worst triangles of the skin touch a node of a crease): at a node of a crease or a rim
-        // the gradient of the field is the bisector of the two faces, 45 degrees off each of them, so the test below (the new triangles within 30 degrees of that normal at c and d) refused EVERY flip whose
-        // opposite node is a crease node -- the flips next to the rims, where the slivers are.  Where the two old triangles are one flat piece of surface (their normals within 15 degrees) any flip across the
-        // quadrilateral is harmless to the shape, and it is judged by flatQuad (convex, the new faces turned no more than 25 degrees); the field's normal is for the curved places only
         if (nOld1.dot(nOld2) >= 0.9659) return flatQuad(a, b, c, d);
         const Vec3 cd = pd - pc;
         if (!(mean.dot(cd.cross(pa - pc)) * mean.dot(cd.cross(pb - pc)) < 0.0)) return false;
@@ -1054,10 +1046,6 @@ private:
         refreshSurface();
         if (surfaceFlips && opt.surface)
         {
-            // (Netgen makes the surface good before it fills the volume -- improve2.cpp, EdgeSwapping: an edge of the surface is flipped when its two triangles get better by their
-            // badness -- and here the surface comes with the volume, so the tetrahedra under a flipped edge are made again with the new edge)
-            // (H223, performance: the surface's normals at the nodes of the surface depend on where the nodes are, and a flip moves none: they are made once for the four rounds, not once for each --
-            // the gradient of the field at 30,000 nodes was 2.6 s of the mender of the real bracket at 2 mm)
             makeSurfaceNormals();
             for (int round = 0; round < 4; ++round)
             {
@@ -1249,7 +1237,6 @@ private:
 
 bool Mender::run()
 {
-    // (H223, performance: the seconds of each stage of the mender, printed with FIELDES_TET_DEBUG -- the mender was 6.8 s of the 14 s of the half mesh of the real bracket at 2 mm)
     const bool timing = std::getenv("FIELDES_TET_DEBUG") != nullptr;
     double secBoundary = 0.0, secSmooth = 0.0, secImprove = 0.0, secSplit = 0.0;
     auto mark = std::chrono::steady_clock::now();

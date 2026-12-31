@@ -1,5 +1,5 @@
 '''
-The surface of a body as a mesh of near-equilateral triangles (H223, the user, 2026-11-14, of mesh_surface_tri on the real bracket: "THAT IS HOW SALOME MESHES TETS IN YOUR VIEW OR WHAT").
+The surface of a body as a mesh of near-equilateral triangles.
 
 Salome's Netgen meshes the SURFACE first -- an advancing front that lays near-equilateral triangles of the size asked on the boundary faces -- and runs its surface optimizer on them (swaps of edges, smoothing of the nodes
 along the surface, splits and collapses).  mesh_surface_tri used to be the skin of the tetrahedra that mesh_tet4 cuts from a lattice, whose triangles are whatever the lattice left: neighbours of 2 mm and 9 mm at an element
@@ -343,7 +343,7 @@ def _mirror_skin(pos, tris, axis, at, tol):
 
 def remesh_skin(mesh, size, feature_angle=30.0, planes=()):
     ''' A Mesh that holds the skin of tetrahedra (the faces 'tri3'), its triangles made regular in place: see the top of this file.  A mesh with zones of its own is left as it is: the new triangles have no zone.
-        `planes` ((axis, at)): the planes the skin is symmetric about (H226): the half on the upper side of them is remeshed -- the edges along a plane are open edges, which the remesher keeps -- and mirrored, so that the
+        `planes` ((axis, at)): the planes the skin is symmetric about: the half on the upper side of them is remeshed -- the edges along a plane are open edges, which the remesher keeps -- and mirrored, so that the
         remeshed skin is symmetric too (the remesher goes through the triangles in an order that a mirror reverses).  A skin that is not cut cleanly by a plane (a triangle with nodes on both sides) is remeshed whole '''
     from array import array
     tris = mesh.faces.get('tri3')

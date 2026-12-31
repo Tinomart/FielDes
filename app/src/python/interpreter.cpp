@@ -24,9 +24,12 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
+#include <chrono>
+#include <cstdio>
 
 #include "fieldes/python/interpreter.hpp"
 #include "fieldes/i18n.hpp"
@@ -38,6 +41,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "libfive/eval/default_vars.hpp"
 #include "libfive/run_progress.hpp"
 #include "libfive/fea/tetfea.hpp"
+
+static float plainNumber(PyObject* v, float otherwise)
+{
+    if (!v || !(PyFloat_Check(v) || PyLong_Check(v))) return otherwise;
+    const double d = PyFloat_AsDouble(v);
+    if (PyErr_Occurred()) { PyErr_Clear(); return otherwise; }
+    return float(d);
+}
 
 // We inject a dummy module named "_fieldes_host" into the Python namespace (fieldes.view
 // re-exports its functions), then
@@ -177,8 +188,6 @@ static PyObject* var_func(PyObject* host_mod, PyObject* args) {
 // The interpreter a run's helper thread (fieldes.runner) reports to
 static FielDes::Python::Interpreter* g_interpreter = nullptr;
 
-// A point is ONE shape.  Iterating it gives its three coordinates, and the loops that record the items of a result made three shapes of them -- each with an optimized tree and eight evaluators, 1 to 3 ms each:
-// the images of the points of the horn made 150 of them after every run of the script, and the run was that much longer before the point followed the cursor (the user, 2026-11-10: putting a point in a body takes seconds)
 static bool isAPoint(PyObject* obj)
 {
     PyObject* kind = PyObject_GetAttrString(obj, "_kind");
@@ -260,7 +269,19 @@ static PyObject* native_field_func(PyObject*, PyObject* args)
     return g_interpreter->nativeField(obj);
 }
 
+static PyObject* stop_wanted_func(PyObject*, PyObject*) {
+    return PyBool_FromLong(libfive::run_progress::cancelFlag().load() ? 1 : 0);
+}
+
+static PyObject* run_ending_func(PyObject*, PyObject*) {
+    if (g_interpreter) g_interpreter->runEnding();
+    PyThreadState_SetAsyncExc(PyThread_get_thread_ident(), nullptr);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef host_methods[] = {
+    {"stop_wanted", stop_wanted_func, METH_NOARGS, "Whether the run was asked to stop"},
+    {"run_ending", run_ending_func, METH_NOARGS, "The run is at its cleanup: no stop is sent into it any more"},
     {"__retune", retune_func, METH_VARARGS, "Gives a variable of the run another number"},
     {"set_resolution", set_resolution, METH_VARARGS, "Sets render resolution"},
     {"set_quality", set_quality, METH_VARARGS, "Sets render quality"},
@@ -292,6 +313,9 @@ PyMODINIT_FUNC PyInit_fieldes_host(void) {
 
 namespace FielDes {
 namespace Python {
+
+static std::atomic<int> g_forgetMeshes{0};
+void forgetKeptMeshes() { ++g_forgetMeshes; }
 
 const static QString SET_QUALITY_STR = "view.set_quality(%1)\n";
 const static QString SET_RESOLUTION_STR = "view.set_resolution(%1)\n";
@@ -337,10 +361,16 @@ void Interpreter::halt() {
 
     // Interrupt the worker thread by ID (only while a run is going: one that has just ended has nothing to stop, and the exception would
     // land in the next piece of Python that thread runs -- a completion, the tree's outline)
-    if (m_evaluating) PyThreadState_SetAsyncExc(m_workerThreadId, PyExc_Exception);
+    if (m_evaluating && !m_runEnding) PyThreadState_SetAsyncExc(m_workerThreadId, PyExc_Exception);
 
     // Then release the thread state again, saving it locally
     m_threadState = PyEval_SaveThread();
+}
+
+void Interpreter::runEnding()
+{
+    m_runEnding = true;
+    libfive::run_progress::clearCancel();
 }
 
 void Interpreter::terminate() {
@@ -349,7 +379,7 @@ void Interpreter::terminate() {
     libfive::run_progress::requestCancel();
 
     PyEval_RestoreThread(m_threadState);
-    if (m_evaluating) {
+    if (m_evaluating && !m_runEnding) {
         // (KeyboardInterrupt, not Exception: a script's own `except Exception` does not swallow it)
         PyThreadState_SetAsyncExc(m_workerThreadId, PyExc_KeyboardInterrupt);
     } else {
@@ -532,6 +562,17 @@ void Interpreter::init() {
             const auto item_str = str(item);
             if (item_str.startsWith("_")) {
                 continue;
+            }
+            {
+                const auto probe = PyObject_GetAttr(stdlib_mod, item);
+                const bool is_module = probe && PyModule_Check(probe);
+                Py_XDECREF(probe);
+                if (!probe) {
+                    PyErr_Clear();
+                }
+                if (is_module) {
+                    continue;
+                }
             }
             keywords << item_str;
 
@@ -759,8 +800,11 @@ void Interpreter::evaluate(QString script, bool resuming)
     setRunScript(script);
 
     PyGILState_STATE gstate = PyGILState_Ensure();
+    PyThreadState_SetAsyncExc(PyThread_get_thread_ident(), nullptr);
     libfive::run_progress::clearCancel();       // (a termination or a pause asked for during an earlier run is over with it)
     libfive::run_progress::requestPause(false);
+    libfive::run_progress::requestScript();
+    m_runEnding = false;
     m_evaluating = true;
 
     const auto host_mod = PyImport_ImportModule("_fieldes_host");
@@ -1186,10 +1230,6 @@ void Interpreter::evaluate(QString script, bool resuming)
         {
             const QVector3D ext = out.settings.max - out.settings.min;
             const double span = std::max(ext.x(), std::max(ext.y(), ext.z()));
-            // (H217, the user, 2026-11-15: "Res of 12 takes very long and even gives a warning"; "12 does not mean 12 per mm"): with auto_scale on -- the default -- the resolution is NORMED by the size of
-            // each model: ten samples across its longest side for every unit, whatever the region is, so 12 is 120 across a model and not 12 samples per mm of the region.  The warning counted per mm of the
-            // region for every script and told a script at 12 that it meant 42,000 across.  It counts what the mesher will do: samples across a model when the scene is normed, voxels across the region when
-            // auto_scale is off (every model is then meshed at the scene's number as samples per mm)
             const bool normed = out.settings.autoScale;
             const double cells = normed ? out.settings.res * 10.0 : out.settings.res * span;
             // (roi_resolution(...) picks the resolution itself, within a
@@ -1274,6 +1314,7 @@ QString Interpreter::callSupport(const QString& function, const QString& arg, QS
     PyGILState_Release(gstate);
     return out;
 }
+
 
 void Interpreter::publishPartial(PyObject* snapshot, PyObject* linesList, int runningLine)
 {
@@ -1472,6 +1513,7 @@ PyObject* Interpreter::nativeField(PyObject* obj)
         Py_DECREF(host_mod);
     }
     PyErr_Clear();
+    const auto started = std::chrono::steady_clock::now();
     Result tmp;
     recordShape(obj, tmp, vars, -1, false);
     PyObject* made = nullptr;
@@ -1481,11 +1523,18 @@ PyObject* Interpreter::nativeField(PyObject* obj)
         {
             std::vector<float> xyz;
             std::vector<uint32_t> tri;
+            const auto read = std::chrono::steady_clock::now();
             if (shape->nativeMeshArrays(vars, xyz, tri))
             {
-                libfive_mesh_import_info info;
-                const libfive_tree t = libfive_mesh_from_arrays(xyz.data(), uint32_t(xyz.size() / 3), tri.data(), uint32_t(tri.size() / 3), 1.0f, &info);
+                const auto meshed = std::chrono::steady_clock::now();
+                const libfive_tree t = libfive_mesh_from_arrays_later(xyz.data(), uint32_t(xyz.size() / 3), tri.data(), uint32_t(tri.size() / 3));
                 if (t) made = PyLong_FromVoidPtr(const_cast<void*>(static_cast<const void*>(t)));
+                if (qEnvironmentVariableIsSet("FIELDES_TIMING"))
+                {
+                    const auto ms = [](std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                    fprintf(stderr, "[native-field] %zu triangles: shape read %.0f ms, mesh %.0f ms, field %.0f ms\n",
+                            tri.size() / 3, ms(read - started), ms(meshed - read), ms(std::chrono::steady_clock::now() - meshed));
+                }
             }
         }
         shape->deleteLater();       // (it lives in the main thread by now: see recordShape)
@@ -1585,23 +1634,19 @@ void Interpreter::recordShape(
             PyErr_Clear();
         }
         {
-            // (an imported part, moved or edited or not, has an exact distance of its own: the field viewers ask for it by this key)
-            PyObject* exact = PyObject_GetAttrString(obj, "_distance_of");
-            const bool hasExact = exact && exact != Py_None && PyCallable_Check(exact);
-            Py_XDECREF(exact);
-            PyErr_Clear();
-            if (hasExact)
+            PyObject* support = PyImport_ImportModule("fieldes.app_support");
+            if (support)
             {
-                shape->setExactKey(QString::number(reinterpret_cast<quintptr>(ptr)));
-                PyObject* support = PyImport_ImportModule("fieldes.app_support");
-                if (support)
+                PyObject* r = PyObject_CallMethod(support, "register_view_shape", "O", obj);
+                const char* key = (r && PyUnicode_Check(r)) ? PyUnicode_AsUTF8(r) : nullptr;
+                if (key && key[0])
                 {
-                    PyObject* r = PyObject_CallMethod(support, "register_view_shape", "O", obj);
-                    Py_XDECREF(r);
-                    Py_DECREF(support);
+                    shape->setExactKey(QString::fromUtf8(key));
                 }
-                PyErr_Clear();
+                Py_XDECREF(r);
+                Py_DECREF(support);
             }
+            PyErr_Clear();
         }
         {
             // (a 2D shape is drawn as its face in the plane z = 0, flat: see fieldes.stdlib.points.displayed)
@@ -1938,12 +1983,39 @@ void Interpreter::recordShape(
                 Py_XDECREF(sg);
                 if (good && twist.is_valid())
                 {
-                    shape->setSweep(std::move(profile), pd && PyObject_IsTrue(pd) == 1, std::move(path), qd && PyObject_IsTrue(qd) == 1, qc && PyObject_IsTrue(qc) == 1, twist,
+                    // (how thick the section is at each point of the path, when the sweep says it apart from the points' scale -- `sizes=` of path_extrude: it takes the place of the scale)
+                    PyObject* qs = PyObject_GetAttrString(obj, "_sweep_qsize");
+                    if (!qs) PyErr_Clear();
+                    else if (PyList_Check(qs) && PyList_Size(qs) == Py_ssize_t(path.size()))
+                        for (size_t i = 0; i < path.size(); ++i)
+                        {
+                            auto t = treeOfShape(PyList_GetItem(qs, Py_ssize_t(i)));
+                            if (!t.is_valid()) continue;
+                            path[i].scale = t;
+                            path[i].hasScale = true;
+                        }
+                    Py_XDECREF(qs);
+                    // (the round ends: `ends=` of path_extrude)
+                    bool roundStart = false, roundEnd = false;
+                    PyObject* rnd = PyObject_GetAttrString(obj, "_sweep_round");
+                    if (!rnd) PyErr_Clear();
+                    else if (PyTuple_Check(rnd) && PyTuple_Size(rnd) == 2)
+                    {
+                        roundStart = PyObject_IsTrue(PyTuple_GetItem(rnd, 0)) == 1;
+                        roundEnd = PyObject_IsTrue(PyTuple_GetItem(rnd, 1)) == 1;
+                    }
+                    Py_XDECREF(rnd);
+                    shape->setSweepRound(roundStart, roundEnd);
+                    shape->setSweep(std::move(profile),pd && PyObject_IsTrue(pd) == 1, std::move(path), qd && PyObject_IsTrue(qd) == 1, qc && PyObject_IsTrue(qc) == 1, twist,
                                     placed, about, move, rotate, scale);
                     // (the sweep of a primitive: its outline is in the plane z = 0, its axes x and y)
                     PyObject* fr = PyObject_GetAttrString(obj, "_sweep_free");
                     shape->setSweepFree(fr && PyObject_IsTrue(fr) == 1);
                     Py_XDECREF(fr);
+                    PyObject* off = PyObject_GetAttrString(obj, "_sweep_offset");
+                    if (!off) PyErr_Clear();
+                    shape->setSweepOffset(off && PyObject_IsTrue(off) == 1);
+                    Py_XDECREF(off);
                     shape->setSweepGuard(std::move(sweepGuard));
                 }
                 Py_XDECREF(pd);
@@ -1965,6 +2037,85 @@ void Interpreter::recordShape(
             // (a body made of points: its surface is where a point is put -- `_morph_faces`, the triangles it is made of)
             shape->setPointBody(PyObject_HasAttrString(obj, "_morph_faces") == 1);
             {
+                // (an imported mesh edited by its corners -- fieldes.stdlib.mesh_import: `_mesh_dots`, one (place, written numbers, kind) a corner, and `_mesh_frame`, the map it was placed by)
+                std::vector<Shape::MeshCorner> corners;
+                QMatrix4x4 frame;
+                PyObject* md = PyObject_GetAttrString(obj, "_mesh_dots");
+                PyErr_Clear();
+                for (Py_ssize_t i = 0; md && PyList_Check(md) && i < PyList_Size(md); ++i)
+                {
+                    Shape::MeshCorner c;
+                    PyObject* item = PyList_GetItem(md, i);
+                    const bool tuple = item && PyTuple_Check(item) && PyTuple_Size(item) >= 2;
+                    PyObject* at = tuple ? PyTuple_GetItem(item, 0) : nullptr;
+                    c.shown = at && PyTuple_Check(at) && PyTuple_Size(at) == 3;
+                    if (c.shown)
+                    {
+                        for (int a = 0; a < 3; ++a) c.at[a] = float(PyFloat_AsDouble(PyTuple_GetItem(at, a)));
+                        PyObject* written = PyTuple_GetItem(item, 1);
+                        for (int a = 0; written && PyTuple_Check(written) && PyTuple_Size(written) == 3 && a < 3; ++a)
+                        {
+                            const libfive::Tree t = treeOfShape(PyTuple_GetItem(written, a));
+                            if (t.is_valid()) c.var[a] = Shape::soleVarOf(t);
+                            PyErr_Clear();
+                        }
+                        if (PyTuple_Size(item) > 2) c.style = int(PyLong_AsLong(PyTuple_GetItem(item, 2)));
+                    }
+                    corners.push_back(c);
+                }
+                Py_XDECREF(md);
+                PyErr_Clear();
+                PyObject* mf = PyObject_GetAttrString(obj, "_mesh_frame");
+                PyErr_Clear();
+                if (mf && PyTuple_Check(mf) && PyTuple_Size(mf) == 12)
+                {
+                    float n[12];
+                    for (int i = 0; i < 12; ++i) n[i] = float(PyFloat_AsDouble(PyTuple_GetItem(mf, i)));
+                    frame = QMatrix4x4(n[0], n[1], n[2], n[9], n[3], n[4], n[5], n[10], n[6], n[7], n[8], n[11], 0, 0, 0, 1);
+                }
+                Py_XDECREF(mf);
+                PyErr_Clear();
+                shape->setMeshCorners(std::move(corners), frame);
+                {
+                    std::vector<uint32_t> tris;
+                    PyObject* mfaces = PyObject_GetAttrString(obj, "_mesh_faces");
+                    PyErr_Clear();
+                    PyObject* faceSeq = mfaces ? PySequence_Fast(mfaces, "") : nullptr;
+                    PyErr_Clear();
+                    bool faceOk = faceSeq != nullptr;
+                    const Py_ssize_t faceCount = faceSeq ? PySequence_Fast_GET_SIZE(faceSeq) : 0;
+                    for (Py_ssize_t i = 0; faceOk && i < faceCount; ++i)
+                    {
+                        PyObject* one = PySequence_Fast(PySequence_Fast_GET_ITEM(faceSeq, i), "");
+                        if (!one)
+                        {
+                            PyErr_Clear();
+                            faceOk = false;
+                            break;
+                        }
+                        std::vector<long> ids;
+                        for (Py_ssize_t j = 0; j < PySequence_Fast_GET_SIZE(one); ++j)
+                        {
+                            const long v = PyLong_AsLong(PySequence_Fast_GET_ITEM(one, j));
+                            if (v == -1 && PyErr_Occurred()) { PyErr_Clear(); faceOk = false; break; }
+                            if (v < 0) { faceOk = false; break; }
+                            ids.push_back(v);
+                        }
+                        for (size_t j = 1; faceOk && j + 1 < ids.size(); ++j)
+                        {
+                            tris.push_back(uint32_t(ids[0]));
+                            tris.push_back(uint32_t(ids[j]));
+                            tris.push_back(uint32_t(ids[j + 1]));
+                        }
+                        Py_DECREF(one);
+                    }
+                    shape->setMeshFaces(faceOk ? std::move(tris) : std::vector<uint32_t>());
+                    Py_XDECREF(faceSeq);
+                    Py_XDECREF(mfaces);
+                    PyErr_Clear();
+                }
+            }
+            {
                 // (the line of an edge that was not found says so: it is drawn in the warning colour)
                 PyObject* lost = PyObject_GetAttrString(obj, "_lost");
                 shape->setLost(lost && PyObject_IsTrue(lost) == 1);
@@ -1974,10 +2125,6 @@ void Interpreter::recordShape(
             PyErr_Clear();
         }
         {
-            // (a body made of points is DRAWN from the numbers of its points: the control points of the patches of its surface as expressions -- three to a control point --, every vertex of the
-            // surface as a sum of control points times weights (`_morph_vstart`, `_morph_vctrl`, `_morph_vweight`) and the triangles between the vertices, evaluated at every render and at every
-            // step of a drag; see fieldes.stdlib.morph and Shape::morphNow)
-            // (H164: a body made on a TAPE says `_morph_tape` = (ops, a, b, constants, outputs) and `_morph_inputs` = the numbers of its points as expressions, one each; the tape makes the control points from them)
             PyObject* tape = PyObject_GetAttrString(obj, "_morph_tape");
             PyErr_Clear();
             PyObject* cp = tape ? PyObject_GetAttrString(obj, "_morph_inputs") : PyObject_GetAttrString(obj, "_morph_controls");
@@ -2076,6 +2223,10 @@ void Interpreter::recordShape(
                 if (good)
                 {
                     shape->setMorph(std::move(controls), std::move(start), std::move(control), std::move(weight), std::move(triangles), std::move(tapeOp), std::move(tapeA), std::move(tapeB), std::move(tapeConst), std::move(tapeOut));
+                    PyObject* placed = PyObject_GetAttrString(obj, "_morph_placed");
+                    shape->setMorphPlaced(placed && PyObject_IsTrue(placed) == 1);
+                    Py_XDECREF(placed);
+                    PyErr_Clear();
                 }
             }
             Py_XDECREF(tape);
@@ -2115,6 +2266,10 @@ void Interpreter::recordShape(
                     hasPos = !PyErr_Occurred();
                 }
                 Py_XDECREF(pp);
+                PyErr_Clear();
+                PyObject* typeFixed = PyObject_GetAttrString(obj, "_type_fixed");
+                if (typeFixed && PyObject_IsTrue(typeFixed) == 1) shape->setTypeFixed(true);
+                Py_XDECREF(typeFixed);
                 PyErr_Clear();
                 shape->setPoint(pos, hasPos);
                 // (a point found on a body -- corner_at, edge_point_at -- says how it moves with the numbers of the script: [(the number, (dx, dy, dz) for one unit of it, its value now)]; the
@@ -2221,36 +2376,35 @@ void Interpreter::recordShape(
             // The box the script says the shape fills (`_bounds`: the primitives know it from their numbers, and handles() and the placement arguments carry it, widened by what was pulled).  It sizes the
             // shape, for its resolution, where the quick search for its box finds none -- a shape made with var()s (Shape::setScriptBox)
             PyObject* box = PyObject_GetAttrString(obj, "_bounds");
-            if (box && PyTuple_Check(box) && PyTuple_Size(box) == 2)
+            if (box && PySequence_Check(box) && PySequence_Size(box) == 2)
             {
                 double v[6] = {0, 0, 0, 0, 0, 0};
                 bool ok = true;
                 for (int k = 0; k < 2 && ok; ++k)
                 {
-                    PyObject* corner = PyTuple_GetItem(box, k);          // (borrowed)
-                    ok = corner && PyTuple_Check(corner) && PyTuple_Size(corner) == 3;
+                    PyObject* corner = PySequence_GetItem(box, k);
+                    ok = corner && PySequence_Check(corner) && PySequence_Size(corner) == 3;
                     for (int a = 0; a < 3 && ok; ++a)
                     {
-                        const double c = PyFloat_AsDouble(PyTuple_GetItem(corner, a));
-                        ok = !PyErr_Occurred() && c > -1e6 && c < 1e6;      // (a number that is not a number fails both)
+                        PyObject* number = PySequence_GetItem(corner, a);
+                        const double c = number ? PyFloat_AsDouble(number) : 0.0;
+                        ok = number && !PyErr_Occurred() && c > -1e6 && c < 1e6;      // (a number that is not a number fails both)
                         v[3 * k + a] = c;
+                        Py_XDECREF(number);
                     }
+                    Py_XDECREF(corner);
                 }
                 if (ok) shape->setScriptBox(QVector3D(float(v[0]), float(v[1]), float(v[2])), QVector3D(float(v[3]), float(v[4]), float(v[5])));
             }
             Py_XDECREF(box);
             PyErr_Clear();
-            // (the longest side of the box the part had before it was placed, in world units: a part that is turned is normed by it, not by the box it fills turned -- H146)
             PyObject* ownLen = PyObject_GetAttrString(obj, "_own_len");
             if (ownLen && PyFloat_Check(ownLen)) shape->setScriptOwnLength(PyFloat_AsDouble(ownLen));
             Py_XDECREF(ownLen);
             PyErr_Clear();
         }
 
-        // A thin part meshed on its own (fieldes.stdlib.cad_import):
-        // (box lo, box hi, resolution, cube side, thinnest feature)
-        // (a part placed by position=, rotation= or scale= has the hint of the part it was placed from)
-        // (a part edited with handles() and placed by its placement arguments is two steps from the part)
+        const bool hintIsOwn = PyObject_HasAttrString(obj, "_render_hint") != 0;
         PyObject* hintOwner = obj;
         Py_INCREF(hintOwner);
         for (int depth = 0; hintOwner && depth < 8 && !PyObject_HasAttrString(hintOwner, "_render_hint") &&
@@ -2276,7 +2430,7 @@ void Interpreter::recordShape(
                 shape->setRenderHint(vec(PyTuple_GetItem(h, 0)), vec(PyTuple_GetItem(h, 1)),
                                      float(PyFloat_AsDouble(PyTuple_GetItem(h, 2))),
                                      float(PyFloat_AsDouble(PyTuple_GetItem(h, 3))),
-                                     float(PyFloat_AsDouble(PyTuple_GetItem(h, 4))));
+                                     float(PyFloat_AsDouble(PyTuple_GetItem(h, 4))), hintIsOwn);
             }
             Py_XDECREF(h);
             PyErr_Clear();
@@ -2337,6 +2491,8 @@ void Interpreter::recordShape(
         {
             static std::map<std::string, std::shared_ptr<const Shape::ExactMesh>> kept;
             static size_t keptBytes = 0;
+            static int keptSince = 0;
+            if (keptSince != g_forgetMeshes.load()) { kept.clear(); keptBytes = 0; keptSince = g_forgetMeshes.load(); }
             PyObject* d = PyObject_GetAttrString(obj, "_display_mesh");
             if (d && PyTuple_Check(d) && PyTuple_Size(d) == 4 && PyUnicode_Check(PyTuple_GetItem(d, 0)))
             {
@@ -2416,9 +2572,9 @@ void Interpreter::recordShape(
                 PyObject* sc = PyTuple_GetItem(h, 4);
                 for (int a = 0; a < 3; ++a)
                 {
-                    if (PyTuple_Check(mv) && PyTuple_Size(mv) == 3) hd.move[a] = idOf(PyTuple_GetItem(mv, a));
-                    if (PyTuple_Check(rt) && PyTuple_Size(rt) == 3) hd.rotate[a] = idOf(PyTuple_GetItem(rt, a));
-                    if (sc && PyTuple_Check(sc) && PyTuple_Size(sc) == 3) hd.scale[a] = idOf(PyTuple_GetItem(sc, a));
+                    if (PyTuple_Check(mv) && PyTuple_Size(mv) == 3) { hd.move[a] = idOf(PyTuple_GetItem(mv, a)); if (!hd.move[a]) hd.moveAt[a] = plainNumber(PyTuple_GetItem(mv, a), 0.0f); }
+                    if (PyTuple_Check(rt) && PyTuple_Size(rt) == 3) { hd.rotate[a] = idOf(PyTuple_GetItem(rt, a)); if (!hd.rotate[a]) hd.rotateAt[a] = plainNumber(PyTuple_GetItem(rt, a), 0.0f); }
+                    if (sc && PyTuple_Check(sc) && PyTuple_Size(sc) == 3) { hd.scale[a] = idOf(PyTuple_GetItem(sc, a)); if (!hd.scale[a]) hd.scaleAt[a] = plainNumber(PyTuple_GetItem(sc, a), 1.0f); }
                 }
                 // A point's influence (`point(..., influence=r)`, a var()): the number the ring of its gizmo drags -- or, on a spline point, Shift and the ring (see curves.Control and View::dragGizmo)
                 if (PyObject_HasAttrString(obj, "_influence"))
@@ -2435,8 +2591,6 @@ void Interpreter::recordShape(
                     Py_XDECREF(sp);
                     PyErr_Clear();
                 }
-                // The kind of a point of a morph body (`_point_kind`, set by morph._morph) says which parts of its gizmo it has: a corner point only moves, a sphere point moves and scales, a spline point has the whole gizmo
-                // (the user, 2026-11-04, H130: "A corner point always only displays move gizmo. Sphere point has move and scale and spline point has the full gizmo")
                 if (PyObject_HasAttrString(obj, "_point_kind"))
                 {
                     PyObject* pk = PyObject_GetAttrString(obj, "_point_kind");
@@ -2445,12 +2599,10 @@ void Interpreter::recordShape(
                     {
                         const std::string kind(kindText);
                         if (kind == "corner" || kind == "sphere")
-                            for (int a = 0; a < 3; ++a) hd.rotate[a] = nullptr;
+                            for (int a = 0; a < 3; ++a) { hd.rotate[a] = nullptr; hd.rotateAt[a] = 0.0f; }
                         if (kind == "corner")
                         {
-                            // (a corner has no scale of its own, but it has its INFLUENCE since 2026-11-09 -- the user, "The region should be adjustable with a gizmo ... just like it is for the other point types": how far its
-                            // edges are crisp, see morph._morph_hull -- so the ring of its gizmo is there and drags that number)
-                            for (int a = 0; a < 3; ++a) hd.scale[a] = nullptr;
+                            for (int a = 0; a < 3; ++a) { hd.scale[a] = nullptr; hd.scaleAt[a] = 1.0f; }
                         }
                     }
                     Py_XDECREF(pk);
@@ -2511,7 +2663,6 @@ void Interpreter::recordShape(
                     Py_XDECREF(dot);
                     PyErr_Clear();
                 }
-                // H165: the middle of a part whose surfaces were dragged, before the gizmo places it (`_gizmo_centre`, three numbers): the gizmo is drawn and dragged at it, placed live (see Gizmo::centre)
                 if (PyObject_HasAttrString(obj, "_gizmo_centre"))
                 {
                     PyObject* gc = PyObject_GetAttrString(obj, "_gizmo_centre");
@@ -2529,7 +2680,6 @@ void Interpreter::recordShape(
                     Py_XDECREF(gc);
                     PyErr_Clear();
                 }
-                // H165: the slopes of the middle with the numbers that were pulled (`_gizmo_centre_live`: (var, its number at this run, (dx, dy, dz)) each), so that the gizmo follows a pull live
                 if (hd.hasCentre && PyObject_HasAttrString(obj, "_gizmo_centre_live"))
                 {
                     PyObject* live = PyObject_GetAttrString(obj, "_gizmo_centre_live");
@@ -2556,8 +2706,6 @@ void Interpreter::recordShape(
             PyErr_Clear();
         }
 
-        // The parts an operation is made of that are placed by numbers of a gizmo (fieldes.made_from, `_carried`: one gizmo tuple each): the viewport moves, turns and scales those with the
-        // operation, shown or hidden, so that the operation and its parts stay on top of each other (the user, 2026-11-03, H93: "only a one way link is necessary").  Nothing of it is in the script
         if (PyObject_HasAttrString(obj, "_carried"))
         {
             PyObject* cs = PyObject_GetAttrString(obj, "_carried");
@@ -2590,9 +2738,9 @@ void Interpreter::recordShape(
                     PyObject* sc = PyTuple_GetItem(h, 4);
                     for (int a = 0; a < 3; ++a)
                     {
-                        if (PyTuple_Check(mv) && PyTuple_Size(mv) == 3) g.move[a] = idOf(PyTuple_GetItem(mv, a));
-                        if (PyTuple_Check(rt) && PyTuple_Size(rt) == 3) g.rotate[a] = idOf(PyTuple_GetItem(rt, a));
-                        if (PyTuple_Check(sc) && PyTuple_Size(sc) == 3) g.scale[a] = idOf(PyTuple_GetItem(sc, a));
+                        if (PyTuple_Check(mv) && PyTuple_Size(mv) == 3) { g.move[a] = idOf(PyTuple_GetItem(mv, a)); if (!g.move[a]) g.moveAt[a] = plainNumber(PyTuple_GetItem(mv, a), 0.0f); }
+                        if (PyTuple_Check(rt) && PyTuple_Size(rt) == 3) { g.rotate[a] = idOf(PyTuple_GetItem(rt, a)); if (!g.rotate[a]) g.rotateAt[a] = plainNumber(PyTuple_GetItem(rt, a), 0.0f); }
+                        if (PyTuple_Check(sc) && PyTuple_Size(sc) == 3) { g.scale[a] = idOf(PyTuple_GetItem(sc, a)); if (!g.scale[a]) g.scaleAt[a] = plainNumber(PyTuple_GetItem(sc, a), 1.0f); }
                     }
                     carried.push_back(g);
                 }
@@ -2675,6 +2823,8 @@ void Interpreter::recordShape(
             else if (const auto copyOf = treeOf("_instance_of")) shape->setFollows(Shape::FOLLOW_COPY, copyOf);
             // (the symmetry the image is made in: the planes of that symmetry are the mark that the body is bound to it)
             shape->setSymmetrySource(treeOf("_symmetry_source"));
+            shape->setCarriedCopy(PyObject_HasAttrString(obj, "_carried_copy") == 1);
+            shape->setObjectTreeId(treeOf("_displayed_from"));
         }
 
         // A model the app's viewport shows, and the name it was given there (fieldes.app.viewport)
@@ -2935,8 +3085,6 @@ void Interpreter::recordShape(
                     // (vertices, tetrahedra, boundary triangles, the tetrahedron of each, text,
                     // [each field's value in every tetrahedron], the displacement at every vertex)
                     PyObject* mesh = PyObject_GetAttrString(obj, "_fea_mesh");
-                    // (the two items after these -- the diagonals of the elements' tetrahedra, which are not drawn, and the element of each tetrahedron -- are for a mesh whose elements are not
-                    // tetrahedra, H203: a tuple of 7 is a mesh of tetrahedra, of which every edge is drawn)
                     if (mesh && PyTuple_Check(mesh) && (PyTuple_Size(mesh) == 7 || PyTuple_Size(mesh) == 9))
                     {
                         auto bytesAt = [&](Py_ssize_t i) -> PyObject* {
@@ -2960,7 +3108,6 @@ void Interpreter::recordShape(
                             grid = Shape::ElementGrid();
                             grid.isMesh = true;
                             {
-                                // (H219: a displayed mesh -- a meshing result, "_cells_only" -- is coloured between the values of the cells that are drawn, see Shape::setResult)
                                 PyObject* onlyCells = PyObject_GetAttrString(obj, "_cells_only");
                                 grid.visibleRange = onlyCells && PyObject_IsTrue(onlyCells) == 1;
                                 Py_XDECREF(onlyCells);
@@ -3001,8 +3148,6 @@ void Interpreter::recordShape(
                         shape->setColorDetail(float(num("_color_detail", 0)));
                         // (why a result has no elements to show, when it has none: said on the card where their number stands)
                         shape->setElementNote(str("_fea_elements_note"));
-                        // (H198, the user, 2026-11-13: "Make element shown by default for every analysis": every result that has elements starts with them drawn; the Elements button of the card,
-                        // and the choice it made before, still decide)
                         PyObject* first = PyObject_GetAttrString(obj, "_elements_first");
                         if (shape->hasElements()) shape->setShowElements(true);
                         // (a mesh -- the result of a meshing operation -- is its cells and nothing else: no body from its field, no button to show the cells)

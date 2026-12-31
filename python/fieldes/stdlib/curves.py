@@ -50,7 +50,7 @@ def value_of(c):
 
 def values_of(items):
     ''' `value_of` for a list: the fields among them are read together -- every node that they share is worked out once (libfive_tree_eval_many) -- and not with an evaluator for each,
-        which cost 4 ms and more a time for the control points of a body of points and ten seconds for a body of twenty (H68c, the user, 2026-11-02: dragging a point out of a face lags) '''
+        which cost 4 ms and more a time for the control points of a body of points and ten seconds for a body of twenty: dragging a point out of a face lagged '''
     items = list(items)
     out = [0.0] * len(items)
     at = []
@@ -120,6 +120,25 @@ def rotated(t, rotation):
     return (x, y, z)
 
 
+_LOW_POLY = [0]
+
+
+class low_poly_points:
+    ''' `with low_poly_points():` makes every point of the curves, profiles and bodies that are built inside an edge point (a sharp corner): the `smooth=` and the `radius=` of a point are not read there '''
+    def __init__(self, on=True):
+        self.on = bool(on)
+
+    def __enter__(self):
+        if self.on:
+            _LOW_POLY[0] += 1
+        return self
+
+    def __exit__(self, *exc):
+        if self.on:
+            _LOW_POLY[0] -= 1
+        return False
+
+
 class Control:
     ''' One point of a curve or profile: where it is (three numbers; the expressions the script gave are kept for the viewport, which draws the line from them
         while the point is dragged), what it says of itself (-1: what the shape says, 0: a corner, 1: a spline point) and its rotation '''
@@ -136,7 +155,6 @@ class Control:
             gizmo = getattr(item, '_gizmo', None)
             if gizmo is not None:
                 rotation = tuple(gizmo[3])
-            # (the image of a point in a symmetry: its rotation is the original's through the map, see symmetries.symmetry_image, H154)
             image_rotation = getattr(item, '_image_rotation', None)
             if image_rotation is not None:
                 rotation = tuple(image_rotation)
@@ -144,6 +162,12 @@ class Control:
         self.expr = vec(xyz)
         self.pos = tuple(value_of(c) for c in self.expr)
         self.flag = -1 if flag is None else (1 if flag else 0)
+        if _LOW_POLY[0]:
+            self.flag = 0
+            try:
+                item._type_fixed = True          # (the viewport does not change the type of such a point on a double click: see Shape::typeFixed)
+            except AttributeError:
+                pass
         self.rot_expr = vec(rotation) if rotation is not None else None
         self.rot = tuple(value_of(c) for c in self.rot_expr) if rotation is not None else (0.0, 0.0, 0.0)
         self.turned = any(abs(a) > 1e-12 for a in self.rot)
@@ -178,7 +202,7 @@ class Control:
         self.radius_expr = None
         self.radius_own = None                  # (the radius the POINT says -- the number the viewport drags by the arc of the corner -- as an expression; None: the sketch's)
         self.radius = 0.0
-        if rounds:
+        if rounds and not _LOW_POLY[0]:
             given = getattr(item, '_radius', None)
             if given is not None:
                 self.radius_own = Shape.wrap(given)
@@ -193,9 +217,6 @@ class Control:
                 else:
                     self.radius_expr = Shape.wrap(given) * (self.influence_expr if self.influence_expr is not None else 1.0)
                     self.radius = value_of(given) * self.influence
-        # (the size of a point -- its scale -- is used by nothing but a path extrude, which marks the spline points of its path as points that have one, `_spline_point`: their gold ring and the plain wheel
-        # are their size, Shift their influence; every other point, in a profile, a line or a body, is scaled by its influence alone -- the user, 2026-10-28.  The viewport reads it from the point: see
-        # interpreter.cpp)
 
     def smooth(self, default):
         return bool(default) if self.flag < 0 else self.flag == 1
@@ -207,8 +228,7 @@ class Control:
 
 def expand_points(points):
     ''' The points of a curve, a profile or a body as a list: the mirrored points of a point (`p_images = symmetry_images(p, symmetry)`, the set that FielDes writes when a point is mirrored) stand in it for
-        the images they are -- each one a point that follows its original -- so that a mirrored point is a point like any other (H162, the user's report, 2026-11-08: "Mirrored Points cannot be used
-        to create a spline ... the spline just ignored the selected mirrored point"; "For mirrored points to be able to be used for any operation just like any regular point") '''
+        the images they are -- each one a point that follows its original -- so that a mirrored point can be used by any operation, like any other point '''
     out = []
     for p in points:
         images = None if hasattr(p, 'xyz') else getattr(p, '_image_points', None)
@@ -344,15 +364,6 @@ class Curve(Shape):
         for name, v in self.__dict__.items():
             if name != 'ptr':
                 out.__dict__[name] = v
-        shift = getattr(self, '_weld_shift', None)
-        if shift is None and getattr(self, 'points', None):
-            from fieldes.stdlib.points import weld_shift_of
-            shift = weld_shift_of(self.points[0])               # (the image of a path: through the images of its points, which are drawn where the sweep's image is)
-        if shift is not None:
-            # The path of a sweep of a profile is drawn where the sweep goes -- from the middle of the profile, through the middle of the cross-section -- whatever its own numbers
-            # say (the sweep starts at the profile: see path_extrude).  Its points are drawn there too (points.displayed), so a point dragged is dragged where it is seen
-            out._ctrl_pos = [tuple(c + s for c, s in zip(expr, shift)) for expr in self._ctrl_pos]
-            out.vertices = [tuple(a + s for a, s in zip(v, shift)) for v in self.vertices]
         return with_image_dots(self, out)
 
 
@@ -368,6 +379,138 @@ def with_image_dots(model, shown):
 
 
 # ---- the fields: direct math (expressions of x, y, z), the way a vector renderer measures a polygon: no black boxes, so the renderer can drop what is far away
+def smooth_outline(ctrls, default, closed, normal, flat):
+    ''' The outline the FIELD of a face with spline points is made on: (corners (s, t), arcs (a, b, centre, radius)), as `polygon_field` takes them.  A spline span of the line is
+        one cubic; here it is circular arcs that leave and arrive in the direction of the cubic and meet each other without a corner, so that the field made of them turns as
+        smoothly as the line does.  (A field made on straight pieces has a flat face for every piece and a crease between two, which every normal read from it shows: a normal
+        map baked from such a field drew them as stripes.)  A round corner is its exact arc, a straight span its two ends.  `flat`: a point (x, y, z) of the plane as (s, t) '''
+    # (two points within a span, at a third and two thirds: with its ends they are the whole cubic)
+    verts, owners = trace(ctrls, default, closed, pieces=3, normal=normal, arc_pieces=0)
+    points = [flat(p) for p in verts]
+    count = len(points)
+    arcs = [(flat(a), flat(b), flat(c), r) for _i, a, b, c, r in fillets(ctrls, default, closed, normal=normal)]
+    if count < 2:
+        return points, arcs
+    size = max(max(p[0] for p in points) - min(p[0] for p in points), max(p[1] for p in points) - min(p[1] for p in points), 1e-12)
+    loop = []
+    i = 0
+    while i < count:
+        if owners[i][1] == 0.0:
+            loop.append(points[i])
+            i += 1
+            continue
+        j = i
+        while j < count and owners[j][1] != 0.0 and owners[j][0] == owners[i][0]:
+            j += 1
+        if j - i == 2 and i > 0:
+            _arcs_of_cubic(points[i - 1], points[i], points[i + 1], points[j % count], size, loop, arcs)
+        else:
+            loop.extend(points[i:j])
+        i = j
+    return loop, arcs
+
+
+def _arcs_of_cubic(p0, third, two_thirds, p3, size, loop, arcs):
+    ''' The cubic from p0 to p3 that passes through `third` and `two_thirds` at those parameters, as arcs (and straight pieces) that meet without a corner: the points where
+        they join are put on `loop` (not p0 and not p3), the arcs on `arcs` '''
+    r1 = [27.0 * third[k] - 8.0 * p0[k] - p3[k] for k in range(2)]
+    r2 = [27.0 * two_thirds[k] - p0[k] - 8.0 * p3[k] for k in range(2)]
+    h1 = [(2.0 * r1[k] - r2[k]) / 18.0 for k in range(2)]
+    h2 = [(2.0 * r2[k] - r1[k]) / 18.0 for k in range(2)]
+
+    def at(t):
+        m = 1.0 - t
+        return tuple(m * m * m * p0[k] + 3.0 * m * m * t * h1[k] + 3.0 * m * t * t * h2[k] + t * t * t * p3[k] for k in range(2))
+
+    def way(t):
+        m = 1.0 - t
+        d = [3.0 * (m * m * (h1[k] - p0[k]) + 2.0 * m * t * (h2[k] - h1[k]) + t * t * (p3[k] - h2[k])) for k in range(2)]
+        length = math.hypot(d[0], d[1])
+        if length < 1e-9 * size:          # (a handle of no length: the direction a little further along)
+            a, b = at(max(t - 1e-3, 0.0)), at(min(t + 1e-3, 1.0))
+            d = [b[0] - a[0], b[1] - a[1]]
+            length = math.hypot(d[0], d[1])
+        return (d[0] / length, d[1] / length) if length > 0.0 else (1.0, 0.0)
+
+    close = 5e-4 * size                   # (how far an arc may run from the cubic)
+
+    def fit(t0, t1, depth):
+        a, b, u, v = at(t0), at(t1), way(t0), way(t1)
+        pieces = _biarc(a, u, b, v, size)
+        good = False
+        if pieces is not None:
+            chord = (b[0] - a[0], b[1] - a[1])
+            length = math.hypot(chord[0], chord[1])
+            good = length > 0.0 and u[0] * v[0] + u[1] * v[1] > 0.0 and min(chord[0] * u[0] + chord[1] * u[1], chord[0] * v[0] + chord[1] * v[1]) > 0.5 * length
+            if good:
+                for k in range(1, 8):
+                    q = at(t0 + (t1 - t0) * k / 8.0)
+                    if min(_off_piece(q, piece) for piece in pieces) > close:
+                        good = False
+                        break
+        if good or depth >= 7:
+            for piece in (pieces or [(a, b, None, 0.0)]):
+                if piece[2] is not None:
+                    arcs.append(piece)
+                if piece[1] != p3:
+                    loop.append(piece[1])
+            return
+        mid = 0.5 * (t0 + t1)
+        fit(t0, mid, depth + 1)
+        if loop and loop[-1] != at(mid):
+            loop.append(at(mid))
+        fit(mid, t1, depth + 1)
+
+    fit(0.0, 1.0, 0)
+
+
+def _biarc(p0, u, p1, v, size):
+    ''' Two arcs from p0, leaving along u, to p1, arriving along v, that meet with one direction: [(a, b, centre, radius), ...], a straight piece with centre None.  None
+        when there is no such pair '''
+    c = (p1[0] - p0[0], p1[1] - p0[1])
+    cc = c[0] * c[0] + c[1] * c[1]
+    if cc <= 0.0:
+        return None
+    along = c[0] * (u[0] + v[0]) + c[1] * (u[1] + v[1])
+    bend = 2.0 * (1.0 - (u[0] * v[0] + u[1] * v[1]))
+    if bend > 1e-12:
+        d = (-along + math.sqrt(along * along + bend * cc)) / bend
+    else:
+        ahead = c[0] * u[0] + c[1] * u[1]
+        if ahead <= 1e-12 * size:
+            return None
+        d = cc / (4.0 * ahead)
+    if not d > 0.0:
+        return None
+    join = (0.5 * (p0[0] + d * u[0] + p1[0] - d * v[0]), 0.5 * (p0[1] + d * u[1] + p1[1] - d * v[1]))
+
+    def arc(start, direction, a, b, other):
+        e = (other[0] - start[0], other[1] - start[1])
+        k = e[1] * direction[0] - e[0] * direction[1]
+        if abs(k) <= 4e-7 * size:          # (it leaves its chord by less than anything drawn: straight)
+            return (a, b, None, 0.0)
+        radius = (e[0] * e[0] + e[1] * e[1]) / (2.0 * k)
+        centre = (start[0] - direction[1] * radius, start[1] + direction[0] * radius)
+        return (a, b, centre, abs(radius))
+
+    return [arc(p0, u, p0, join, join), arc(p1, v, join, p1, join)]
+
+
+def _off_piece(q, piece):
+    ''' How far the point q is from the arc or straight piece (numbers) '''
+    a, b, c, r = piece
+    if c is None:
+        e = (b[0] - a[0], b[1] - a[1])
+        ee = e[0] * e[0] + e[1] * e[1]
+        h = max(0.0, min(1.0, ((q[0] - a[0]) * e[0] + (q[1] - a[1]) * e[1]) / ee)) if ee > 0.0 else 0.0
+        return math.hypot(q[0] - a[0] - h * e[0], q[1] - a[1] - h * e[1])
+    e1, e2, w = (a[0] - c[0], a[1] - c[1]), (b[0] - c[0], b[1] - c[1]), (q[0] - c[0], q[1] - c[1])
+    turn = 1.0 if e1[0] * e2[1] - e1[1] * e2[0] >= 0.0 else -1.0
+    if turn * (e1[0] * w[1] - e1[1] * w[0]) >= 0.0 and turn * (w[0] * e2[1] - w[1] * e2[0]) >= 0.0:
+        return abs(math.hypot(w[0], w[1]) - r)
+    return min(math.hypot(q[0] - a[0], q[1] - a[1]), math.hypot(q[0] - b[0], q[1] - b[1]))
+
+
 def _segment(coords, a, b):
     ''' The distance, squared, from the point (the expressions `coords`) to the segment from `a` to `b` (numbers), with what the sign of a polygon needs: the
         vector from `a` to the point and its dot product with the segment.  None for a segment that is a point '''
@@ -537,13 +680,13 @@ def polygon_field(loop, frame, arcs=None):
     distance = best.sqrt()
     if n < 3:
         return distance
-    flips = None
-    for arc in arcs:
-        sign = _arc_sign(s, t, arc)
-        if sign is not None:
-            flips = sign if flips is None else flips * sign
     triangles = _triangulate(pts)
     if triangles is None:
+        flips = None
+        for arc in arcs:
+            sign = _arc_sign(s, t, arc)
+            if sign is not None:
+                flips = sign if flips is None else flips * sign
         turn = None
         for i in range(n):
             got = _segment((s, t), pts[i], pts[(i + 1) % n])
@@ -566,9 +709,44 @@ def polygon_field(loop, frame, arcs=None):
             cut = (a - b) % n not in (1, n - 1)         # (the two corners are not neighbours in the polygon: the edge is a cut)
             line = s * nx + t * ny + (-(pts[a][0] * nx + pts[a][1] * ny) - (over if cut else 0.0))
             lines = line if lines is None else lines.max(line)
+        # (a thin triangle whose cuts are moved out meets again far past its own tip: it ends where its longest edge does, and `over` beyond)
+        (x0, y0), (x1, y1) = max(((pts[tri[k]], pts[tri[(k + 1) % 3]]) for k in range(3)), key=lambda edge: math.dist(edge[0], edge[1]))
+        length = math.dist((x0, y0), (x1, y1))
+        ux, uy = (x1 - x0) / length, (y1 - y0) / length
+        lines = lines.max((s * ux + t * uy + (-0.5 * ((x0 + x1) * ux + (y0 + y1) * uy))).abs() + (-(0.5 * length + over)))
         inside = lines if inside is None else inside.min(lines)
-    side = inside.compare(0.0)
-    return distance * (side if flips is None else side * flips)
+    # (the circular segments: those that bulge out of the polygon of the chords are added to it, then those that bulge into it are cut out.  As a least and a greatest, not as signs
+    # multiplied: two segments may lie over each other -- the two sides of a thin curved wall -- and a point on a chord is not on the outline)
+    segments = [got for got in (_arc_segment(s, t, arc, pts, 1e-5 * span) for arc in arcs) if got is not None]
+    for term, outwards in segments:
+        if outwards:
+            inside = inside.min(term)
+    for term, outwards in segments:
+        if not outwards:
+            inside = inside.max(term * -1.0)
+    return distance * inside.compare(0.0)
+
+
+def _arc_segment(s, t, arc, pts, over):
+    ''' The circular segment between an arc and its chord: (an expression that is negative inside it -- it goes `over` past the chord, so that the chord itself is inside -- and
+        whether it bulges out of the polygon `pts`), or None for an arc that is its chord '''
+    a, b, c, r = arc
+    mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+    nx, ny = c[0] - mx, c[1] - my
+    length = math.hypot(nx, ny)
+    if length < 1e-300:
+        return None
+    nx, ny = nx / length, ny / length
+    side = s * nx + t * ny + (-(mx * nx + my * ny))                # (negative on the far side of the chord from the centre: where the arc bulges)
+    disc = (s + (-c[0])).square() + (t + (-c[1])).square()
+    term = (disc.sqrt() + (-r)).max(side + (-over))
+    qx, qy = mx - nx * over * 0.01, my - ny * over * 0.01          # (just past the chord, where the arc is: inside the polygon means the segment bulges into it)
+    within = False
+    for i in range(len(pts)):
+        (x0, y0), (x1, y1) = pts[i], pts[(i + 1) % len(pts)]
+        if (y0 > qy) != (y1 > qy) and qx < x0 + (qy - y0) * (x1 - x0) / (y1 - y0):
+            within = not within
+    return term, not within
 
 
 def _linear_in(n, off):
@@ -618,3 +796,5 @@ polyline._makes_no_gizmo = True
 spline._makes_no_gizmo = True
 polyline._makes_outline_gizmo = True
 spline._makes_outline_gizmo = True
+polyline._list_params = {'points': ['point']}
+spline._list_params = {'points': ['point']}

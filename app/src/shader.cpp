@@ -42,7 +42,7 @@ void initializeGL()
 
     basic = build("basic", "basic");
     busy = build("basic", "busy");
-    line = build("line", "basic");
+    line = build("line", "line");          // (a shader of their own, not the whole viewport shader: it was compiled once more just for the box lines)
     slice = build("slice", "slice");
 }
 

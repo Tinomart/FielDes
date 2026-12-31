@@ -334,15 +334,9 @@ int TetLocator::locate(const Vec3& p, double lambda[4]) const
     int ci[3];
     for (int a = 0; a < 3; ++a)
         ci[a] = std::max(0, std::min(m_n[a] - 1, int(std::floor((p[a] - m_lo[a]) / m_cell))));
-    // H199 (the user, 2026-11-13: "The non element visual rendering is faulty, produces weird regions and smearing"): a point outside every tetrahedron gets the value at the NEAREST POINT OF THE
-    // MESH.  It was given the tetrahedron whose smallest barycentric coordinate was the least negative, with the coordinates cut at 0 and scaled to 1 -- which is not the nearest tetrahedron, nor the
-    // nearest point of the one it takes: the render mesh's vertices that lie a little past the mesh's boundary (every vertex of a curved surface, an edge the tetrahedra cut across) were given
-    // values from tetrahedra that were not the ones next to them, and the colour smeared along the surface
     double best[4] = {0, 0, 0, 0}, l[4];
     int bestTet = -1;
     double bestDist = std::numeric_limits<double>::max();
-    // Looks at the tetrahedra of a cell: true when one of them holds the point (then lambda is set); else the nearest one so far is kept.  Only the BOUNDARY faces of the mesh are projected on
-    // (H193): the point is outside the mesh, whose nearest point is on its boundary, and a face between two tetrahedra is never nearer; it saves the work of 60 to 400 us a point
     bool haveBoundary = false;
     auto lookIn = [&](const std::vector<uint32_t>& start, const std::vector<uint32_t>& list, size_t cell) {
         for (uint32_t e = start[cell]; e < start[cell + 1]; ++e)
@@ -385,8 +379,6 @@ int TetLocator::locate(const Vec3& p, double lambda[4]) const
     };
     // The cell's own tetrahedra
     if (lookIn(m_start, m_list, cellIndex(ci[0], ci[1], ci[2]))) return bestTet;
-    // Not inside any: the point is outside the mesh (or on a face the cell's tetrahedra miss by rounding).  The rings of cells round it, as far out as something nearer than the ring can be; in the rings only
-    // the tetrahedra that have a boundary face are looked at (H193: the others hold no point of the boundary, which is all that is searched for)
     if (!haveBoundary)
     {
         std::call_once(m_boundaryOnce, [this] { buildBoundary(); });
@@ -503,7 +495,7 @@ public:
         const Vec3 lo = lower.cast<double>(), hi = upper.cast<double>();
         if (voidOutside && res->locator->outsideDistance(lo, hi) > 0.0)
         {
-            out = Interval(0.0f, 0.0f);                      // (H160: a design field is void outside the mesh's box: the mesher prunes the whole box)
+            out = Interval(0.0f, 0.0f);
             return;
         }
         if (res->locator->forTetsIn(lo, hi, [&](int) { ++count; }) && count > 0 && count < 60000)
@@ -754,10 +746,6 @@ bool TetProblem::prepare(std::string& error)
     run_progress::Task task("meshing");
     task.set(0.0, "meshing the part");
     auto mesh = std::make_shared<TetMesh>();
-    // (a shape that is symmetric about a plane through the middle of its region is meshed on one side of the plane and mirrored: the mesh of a symmetric problem
-    // is then exactly symmetric, and so are the displacement and the design on it -- a lattice cut by the shape cannot be, see meshShapeMirrored.  On a mesh whose
-    // mirror pairs of elements differ the design that is kept symmetric has a gradient that is not the design's own: the volume's derivative was 17 % off.  meshShape
-    // does it itself since H226 (the argument symmetry of the analysis, on by default): no analysis has a copy of it)
     if (m_given) *mesh = *m_given;      // (a mesh the user made: the elements are theirs, see setMesh)
     else if (!meshShape(m_shape, m_lo, m_hi, m_h, *mesh, error)) return false;
     task.set(0.5, "resolving supports and loads");
@@ -934,7 +922,6 @@ bool TetProblem::prepare(std::string& error)
         }
     }
 
-    // The restraints of turning (H192): the nodes each holds, and the springs on their mean turn about each axis that is held (see TurnConstraint)
     std::vector<TurnConstraint> turnData;
     if (!m_turns.empty())
     {
@@ -1121,8 +1108,6 @@ bool TetProblem::prepare(std::string& error)
                         Vec3 share;
                         if (fo.pressure)
                         {
-                            // A PRESSURE (the user, 2026-11-14: "Implement pressure then as a boundary condition ... It takes a surface always"): this face takes `value` x its area (x the profile) along its own
-                            // normal.  The faces of the mesh are the surface with the normals OUT of the part, so a positive value (pushing in) is the force against that normal
                             const auto& ptri = lf[f];
                             const Vec3 &pa = mesh->pos[size_t(ptri[0])], &pb = mesh->pos[size_t(ptri[1])], &pc = mesh->pos[size_t(ptri[2])];
                             Vec3 nrm = (pb - pa).cross(pc - pa);
@@ -1441,9 +1426,8 @@ bool TetProblem::solve(int maxIterations, double tolerance, std::string& error, 
     Assembly A;
     buildPattern(mesh, A);
     assemble(mesh, D, m_scale.empty() ? nullptr : &m_scale, A);
-    A.turns = m_turnData;               // (H192: the springs on the turns of the supports that restrain them -- part of the operator, and of the preconditioner)
+    A.turns = m_turnData;
     buildPreconditioner(m_fixedDof, A);
-    // (the nodes' positions: the multigrid that a solve that stalls goes on with takes the rigid-body modes from them -- plates of tetrahedra, H193)
     A.coords.resize(3 * nv);
     for (size_t i = 0; i < nv; ++i)
         for (size_t a = 0; a < 3; ++a) A.coords[3 * i + a] = mesh.pos[i][int(a)];
@@ -1464,7 +1448,6 @@ bool TetProblem::solve(int maxIterations, double tolerance, std::string& error, 
         for (size_t i = 0; i < n; ++i) if (!fixed[i]) rhsImposed[i] -= Kp[i];
         rhs = &rhsImposed;
     }
-    // A turn a support holds at an angle other than 0 (H192): the spring's pull at that angle is a load on the free directions
     std::vector<double> rhsTurned;
     {
         bool aimed = false;
@@ -1548,9 +1531,6 @@ bool TetProblem::solve(int maxIterations, double tolerance, std::string& error, 
         }
     }, 256);
 
-    // The values at the nodes: the plane through the stresses of the elements round each node, taken at the node (patch recovery), not their average -- an average at a node of a surface takes in the
-    // deeper, less stressed elements and every node does it by its own mix of them, so the colours of a result were low and smeared (H199, the user, 2026-11-13: a beam's top face, whose stress is
-    // the same across its width, was a pattern of diamonds 20 % up and down)
     std::vector<double> elementValues(nt * 7), nodalValues;
     for (size_t t = 0; t < nt; ++t)
         for (size_t q = 0; q < 7; ++q) elementValues[t * 7 + q] = double(res->elementStress[t][q]);
@@ -2297,8 +2277,6 @@ bool TetProblem::optimize(const TopOpt& s, std::string& error, const std::atomic
     m_baseHistory = res.baseHistory;
     m_outputHistory = res.outputHistory;
     m_densityHistory = res.densityHistory;
-    // (the design given back is the last entry of the density history, one after the last iteration, as the flow and thermal problems keep it: the result is then drawn from the kernel's own
-    // surface of it, as every iteration is, and not meshed from a field -- the user, 2026-11-09, the rifle: "The render for the rifle is taking AGES ... the individual runs render so quickly")
     m_densityHistory.push_back(res.nodal);
     m_mirrorsUsed = res.mirrorsUsed;
     m_topDensity.assign(na, 0.0f);
@@ -2526,7 +2504,6 @@ bool TetProblem::modal(int count, double density, int maxIterations, double tole
         buildPatternQuad(q, A);
         assembleQuad(q, D, m_scale.empty() ? nullptr : &m_scale, A);
         buildPreconditioner(m_fixedDof, A);
-        // (the nodes' positions: the multigrid that preconditions the eigensolver takes the rigid-body modes from them -- plates of tetrahedra, H193)
         A.coords.resize(3 * q.pos.size());
         for (size_t i = 0; i < q.pos.size(); ++i)
             for (size_t a = 0; a < 3; ++a) A.coords[3 * i + a] = q.pos[i][int(a)];

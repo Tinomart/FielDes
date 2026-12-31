@@ -51,6 +51,7 @@ MODES = ('click', 'never', 'always')
 # not copied: roi_resolution sets it later, on the part, and FielDes reads it
 # from the part a placed shape was placed from.)
 _CARRIED = ('_unsigned', '_step_metrics', '_part_name', '_step_ref', '_kind', 'xyz', '_point_pos', 'size', '_smooth', '_radius', '_influence', '_spline_point', '_point_kind', '_linked', '_instance_of', '_no_handles', '_symmetry_def', '_drawn_key',
+            '_sizing',          # (how a sweep along a path sizes the shape, 'scale' or 'offset', goes on to what places it and to what handles() makes of it: see shapes.with_sizing)
             '_on',              # (`_on`: the body a point or an edge was made on -- corner_at(body, ...) -- which a snap sorts the features by: the copy a gizmo makes of the point is on it as well)
             '_pull_axis')       # (`_pull_axis`: the direction of the axis the sides of a shape are pulled away from, as the shape is made: `_place` turns it with the shape)
 
@@ -75,6 +76,21 @@ def _is_number(v):
     return isinstance(v, (int, float))
 
 
+def _pure_shift(place):
+    ''' The move of a native sweep placement (`_sweep_place`: about, move, rotate, scale) that is NOTHING BUT a move -- no turn, a scale of 1 -- as three numbers, else None.  A sweep that a primitive of the user's own
+        makes is placed once already, by the position its function was written with; the gizmo places it again, and a placing on top of a move is still one native placing: about the pivot less that move, by the two moves together '''
+    if place is None:
+        return None
+    try:
+        from fieldes.stdlib.curves import value_of
+        _about, move, rotate, scale = place
+        if any(abs(value_of(v)) > 1e-12 for v in rotate) or any(abs(value_of(v) - 1.0) > 1e-12 for v in scale):
+            return None
+        return tuple(float(value_of(v)) for v in move)
+    except Exception:
+        return None
+
+
 def _centre_of(shape):
     ''' The middle of a shape's bounding box: known for an imported part, else
         estimated by sampling it (briefly); (0, 0, 0) when neither works '''
@@ -89,6 +105,9 @@ def _centre_of(shape):
         pos = getattr(shape, '_point_pos', None)
         if pos:
             return tuple(float(c) for c in pos)
+    at = getattr(shape, '_pivot_at', None)
+    if at is not None:
+        return tuple(float(c) for c in at)
     b = getattr(shape, '_bounds', None)
     if not b:
         try:
@@ -103,12 +122,15 @@ def _centre_of(shape):
 
 
 def _centre_now(shape):
-    ''' H165 (the user, 2026-11-09): the middle of the box of a shape AS IT IS NOW, in the frame it is made in -- measured from the shape itself, by the numbers it has in this run.  `_centre_of` is the PIVOT (where the shape was
+    ''' The middle of the box of a shape AS IT IS NOW, in the frame it is made in -- measured from the shape itself, by the numbers it has in this run.  `_centre_of` is the PIVOT (where the shape was
         before its surfaces were dragged: nothing about it may change); this is only where a gizmo is drawn.  app_support._estimate_bounds is not used first: it reads the `_bounds` a dragged part CARRIES from before it was dragged,
         which is the old middle.  Kept by the expression, as _estimate_bounds keeps its own.  Raises when the box cannot be found (the caller then leaves the gizmo where it was) '''
     import time
     from fieldes.app_support import _search_extent
     from fieldes.stdlib.content_cache import cache_for, shape_key
+    solid = getattr(shape, '_middle_shape', None)
+    if solid is not None:
+        shape = solid
     memory = cache_for('scene_bounds_now', 256)
     key = None
     try:
@@ -122,7 +144,7 @@ def _centre_now(shape):
         b = _search_extent(shape, time.time() + 3.0)
         if b is None:
             b = _search_extent(shape, time.time() + 3.0)        # (the first search of a process can run past its first limit, 0.4 s, while the evaluator is cold: it is looked for once more)
-        if b is not None and key is not None:
+        if key is not None:
             memory.put(key, b)
     if not b:
         raise ValueError('the box of the shape is not known')
@@ -130,7 +152,7 @@ def _centre_now(shape):
 
 
 def _centre_slopes(shape, c0):
-    ''' H165: for each number of the handles of `shape` that is a var() -- a surface that can be pulled --, (the var, its number in this run, how far the middle of the part moves for one unit of it, three numbers): the
+    ''' For each number of the handles of `shape` that is a var() -- a surface that can be pulled --, (the var, its number in this run, how far the middle of the part moves for one unit of it, three numbers): the
         middle of the part is measured again with that one number a little larger.  At most eight numbers '''
     from fieldes.stdlib.curves import value_of
     data = getattr(shape, '_handle_numbers', None)
@@ -150,8 +172,6 @@ def _centre_slopes(shape, c0):
             continue
         if len(out) >= 8:
             break
-        # (MEASURED 2026-11-09 on a placed box whose centre moves by exactly 1 per unit of its centre number: a step of 0.02 of the number gave slopes of 1.62, 0.76 and 0.12, because the search for the box of the part is
-        # only good to about 0.02 mm; a step of half the number, at least half a unit, makes that error one or two per cent, and a box (a centre that is linear in its numbers) loses nothing by it)
         step = 0.5 * max(1.0, abs(float(now[i])))
         moved = [float(x) for x in now]
         moved[i] += step
@@ -179,8 +199,11 @@ def _carry_prism(out, shape, guard=(), still=True):
 
 
 def _unplaced(shape):
-    ''' (the shape as it was before the placement arguments of its call placed it, the arguments), or (shape, None): handles() pulls the surfaces of the shape as it is made '''
+    ''' (the shape as it was before the placement arguments of its call placed it, the arguments), or (shape, None): handles() pulls the surfaces of the shape as it is made.
+    A coloured copy is the surface of what it covers, and its numbers are those of that -- not the placement numbers of the placed shape under it '''
     from fieldes.stdlib.placement import unplaced
+    while getattr(shape, '_covers', None) is not None and getattr(shape, '_placement_args', None) is None:
+        shape = shape._covers
     return unplaced(shape)
 
 
@@ -198,14 +221,32 @@ def _carry(out, shape):
     keep_kind(out, shape)
 
 
+def _carry_drawn(out, shape, about, move, rotate, scale):
+    ''' A body of points that is placed by its field (it has a scale of its own, so it is not made again through its points): what the viewport draws while a point of it is held -- the control points of
+        its patches, see morph._finish -- goes through the same map as the field: scaled about `about`, turned, moved.  Without it the placed body had nothing to draw from, and its surface stood still
+        until the point was let go '''
+    mapped = getattr(shape, '_drawn_mapped', None) or getattr(shape, '_remake_mapped', None)
+    items = getattr(shape, '_drawn_points', None) or getattr(shape, 'points', None)
+    if not callable(mapped) or not items:
+        return
+    from fieldes.stdlib.symmetries import _add, _mul
+
+    def mapper(place):
+        scaled = tuple(_add(about[i], _mul(scale[i], _add(place[i], _mul(-1.0, about[i])))) for i in range(3))
+        return _placed_point(scaled, about, move, rotate)
+    drawn = mapped(items, mapper, out)
+    for name in ('_morph_controls', '_morph_vstart', '_morph_vctrl', '_morph_vweight', '_morph_tris'):
+        out.__dict__[name] = drawn.__dict__[name]
+    out._drawn_mapped, out._drawn_points = drawn._remake_mapped, items          # (placed again: the next map comes after this one)
+    out._morph_placed = True          # (it has a gizmo of its own: the shared gizmo of its points does not take that one's place, see interpreter.cpp readMorph)
+
+
 def _placed_box(box, centre, move, rotate, scale):
     ''' The box a part's box becomes when it is scaled about `centre`, rotated about it (x, then y, then z: a box that holds the part
         whatever the direction of the turn) and moved; the numbers are plain, or var()s of the script being run.  None when a
         number cannot be read '''
     nums = _var_numbers(list(move) + list(rotate) + list(scale) + list(centre))
     if nums is None:
-        # (a part that is not a primitive is moved by "the position less its pivot", an expression of the position's var() and no var() itself: its number is what it is worth now, as the box is the box of the part as it is now.  Without
-        # that the box of every such part -- a union with a position, a path extrusion -- was lost, and the run searched for it with interval arithmetic after every run: 2.4 s on sheep_horn, and the search found none, 2026-11-10)
         try:
             from fieldes.stdlib.curves import values_of
             nums = values_of(list(move) + list(rotate) + list(scale) + list(centre))
@@ -315,6 +356,30 @@ def _placed_frame(frame, about, move, rotate, scale):
     return tuple(tuple(Shape.wrap(c) for c in axis) for axis in (origin, turned(u), turned(v)))
 
 
+def _note_pulled_middle(out, middle, slopes, about, move, rotate, scale):
+    ''' a pulled part that is placed is told where its middle is now -- and how it moves with each pulled number -- in the frame it was placed INTO, so that a placement of the placed part draws its gizmo
+        there too and not at the middle it had before the pull.  `middle` None: not known, nothing is noted '''
+    if middle is None:
+        return
+    try:
+        numbers = list(move) + list(rotate) + list(scale) + list(about)
+        nums = _var_numbers(numbers)
+        if nums is None:
+            from fieldes.stdlib.curves import values_of
+            nums = values_of(numbers)
+        m, r, s, a = nums[0:3], nums[3:6], nums[6:9], nums[9:12]
+        from fieldes.stdlib.curves import value_of
+        from fieldes.stdlib.symmetries import _turn_matrix
+        R = [[float(value_of(x)) for x in row] for row in _turn_matrix(r)]          # (the turns as rotate_x, rotate_y and rotate_z make them of a shape)
+
+        def turned(v):
+            return tuple(sum(R[i][k] * s[k] * v[k] for k in range(3)) for i in range(3))
+        t = turned([middle[i] - a[i] for i in range(3)])
+        out._pulled_middle = (tuple(a[i] + t[i] + m[i] for i in range(3)), [(v, x, turned(d)) for v, x, d in (slopes or [])])
+    except Exception:
+        pass
+
+
 def _place(shape, move=(0, 0, 0), rotate=(0, 0, 0), scale=(1, 1, 1), about=None, mode=None, gizmo=None):
     ''' Scales, rotates and moves a shape, with the gizmo FielDes shows on it: what the placement arguments of a call do (see fieldes.stdlib.placement).
 
@@ -338,21 +403,15 @@ def _place(shape, move=(0, 0, 0), rotate=(0, 0, 0), scale=(1, 1, 1), about=None,
     if len(move) != 3 or len(rotate) != 3 or len(scale) != 3:
         raise ValueError('position=, rotation= and scale= take three numbers each')
     if getattr(shape, '_sweep_linked_points', False):
-        # A sweep (path_extrude) whose profile and path are made of points that have gizmos has no placement of its own: it is where those points are -- moved, turned and scaled by their shared gizmo, see
-        # View::groupGizmo -- so the part and its spline are ONE thing and cannot be in two places (the user, 2026-10-29: "THE PATH EXTRUDE AND THE PATH MOVE TOGETHER", "they are always in the same position
-        # anyway").  What an older script says in position=, rotation= and scale= (the horn's scale=0.909) put the part somewhere else than its spline: it is not applied
         shape._no_gizmo = True
         return shape
     if getattr(shape, '_outline_gizmo', False) and about is None and all(_is_number(v) for v in tuple(move) + tuple(rotate) + tuple(scale)) \
             and all(v == 0 for v in tuple(move) + tuple(rotate)) and all(v == 1 for v in scale):
         return _outlined(shape, mode)
-    # (a linked copy has a scale of its own like any other model: H174, the user, 2026-11-12, "I also want scale to follow that exclusion rule.  So all of the gizmo operations are completely independent for clones")
     if all(_is_number(s) and s == 1 for s in scale) and callable(getattr(shape, '_remake', None)) and getattr(shape, 'points', None):
         # What is made of points -- a profile, a polyline, a spline: it can make itself again through other points -- is placed through them, whatever the numbers are
         return _placed_outline(shape, move, rotate, mode, about)
     if callable(getattr(shape, '_placed_set', None)):
-        # A set of points -- random_points(), point_cloud() -- is placed through its points: every one moved, turned and scaled with the others (the user, 2026-10-28: "random points also has no
-        # gizmo? IT should if it doesnt", "Point cloud does not have a gizmo for no reason")
         return shape._placed_set(move, rotate, scale, about, mode)
     if not isinstance(shape, Shape) and callable(getattr(shape, '_display', None)):
         # The result of an analysis or an optimisation is not a shape: it has no surface of its own to place (what it shows is made from
@@ -381,13 +440,15 @@ def _place(shape, move=(0, 0, 0), rotate=(0, 0, 0), scale=(1, 1, 1), about=None,
     # (always a new shape, to hang the handles on: the part itself is shared)
     out = _move(out, tuple(move))
     _carry(out, shape)
+    _carry_drawn(out, shape, about_what, tuple(move), tuple(rotate), tuple(scale))
     # A 2D shape is drawn as its face in a plane (z = 0, or the one it says it lies in): placed out of that plane -- turned about x or y, moved along z -- its plane is placed
     # with it, else the face drawn would be the slice of the turned shape at z = 0 (squashed, and gone at a quarter turn)
     from fieldes.kinds import kind_of
     if kind_of(shape) == 'profile' and not getattr(shape, 'plane', None):
         out_of_plane = _var_numbers([rotate[0], rotate[1], move[2]])
-        if out_of_plane is not None and any(abs(x) > 1e-9 for x in out_of_plane):
-            out._flat_frame = _placed_frame(getattr(shape, '_flat_frame', None), about_what, tuple(move), tuple(rotate), tuple(scale))
+        inner = getattr(shape, '_flat_frame', None)
+        if inner is not None or (out_of_plane is not None and any(abs(x) > 1e-9 for x in out_of_plane)):
+            out._flat_frame = _placed_frame(inner, about_what, tuple(move), tuple(rotate), tuple(scale))
     # (what a linked copy of the placed shape follows: the shape as it was before the gizmo moved and turned it -- scaled, as the gizmo scaled it: a copy has no scale of its own --
     # so that the copy and the original are each moved and turned by their own numbers)
     out._placed_parts = (shape, about_what, tuple(scale))
@@ -408,13 +469,18 @@ def _place(shape, move=(0, 0, 0), rotate=(0, 0, 0), scale=(1, 1, 1), about=None,
             out._ring_points = lambda: _placed_ring(make(), about_what, move, rotate, scale)
             out._ring_guard = list(getattr(shape, '_ring_guard', [])) + guard
     # (a sweep drawn natively from its points is placed natively too: the viewport places it by the numbers of the gizmo, about the point `c`)
-    if getattr(shape, '_sweep_ppos', None) is not None and getattr(shape, '_sweep_place', None) is None:
+    shift = _pure_shift(getattr(shape, '_sweep_place', None))
+    if getattr(shape, '_sweep_ppos', None) is not None and (getattr(shape, '_sweep_place', None) is None or shift is not None):
         for name in ('_sweep_ppos', '_sweep_prot', '_sweep_pflag', '_sweep_pscale', '_sweep_pinfluence', '_sweep_pradius', '_sweep_pdefault', '_sweep_qpos', '_sweep_qrot', '_sweep_qflag',
                      '_sweep_qscale', '_sweep_qinfluence', '_sweep_qdefault', '_sweep_qclosed', '_sweep_twist'):
             setattr(out, name, getattr(shape, name))
         out._sweep_free = getattr(shape, '_sweep_free', False)          # (the sweep of a primitive: its outline is in the plane z = 0)
         out._sweep_guard = list(getattr(shape, '_sweep_guard', []))
-        out._sweep_place = (tuple(float(x) for x in c), tuple(Shape.wrap(x) for x in move), tuple(Shape.wrap(x) for x in rotate), tuple(Shape.wrap(x) for x in scale))
+        if shift is None:
+            out._sweep_place = (tuple(float(x) for x in c), tuple(Shape.wrap(x) for x in move), tuple(Shape.wrap(x) for x in rotate), tuple(Shape.wrap(x) for x in scale))
+        else:
+            # (placed on top of a move: the sweep itself still stands where its numbers say, the pivot of this placing in that frame is the pivot less the first move, and the moves add)
+            out._sweep_place = (tuple(float(c[i]) - shift[i] for i in range(3)), tuple(Shape.wrap(move[i] + shift[i]) for i in range(3)), tuple(Shape.wrap(x) for x in rotate), tuple(Shape.wrap(x) for x in scale))
     # (a prism stays one while the gizmo places it nowhere: its numbers are what they are made with)
     if getattr(shape, '_prism_pos', None) is not None:
         guard, still = [], True
@@ -455,7 +521,6 @@ def _place(shape, move=(0, 0, 0), rotate=(0, 0, 0), scale=(1, 1, 1), about=None,
             out._bounds = placed
             if loose:
                 out._bounds_loose = True
-            # (the longest side of the box the shape had before it was placed, in world units: a part that is turned is normed by it, not by the box it fills turned -- H146)
             try:
                 sc = _var_numbers(list(scale))          # (the numbers, or the numbers the var()s have in the script being run)
                 if sc is not None:
@@ -466,20 +531,23 @@ def _place(shape, move=(0, 0, 0), rotate=(0, 0, 0), scale=(1, 1, 1), about=None,
     # what FielDes draws the gizmo from
     g_about, g_move = (c, move) if gizmo is None else gizmo
     out._gizmo = (mode, tuple(float(v) for v in g_about), tuple(g_move), tuple(rotate), tuple(scale))
-    # H165 (the user, 2026-11-09, "THE GIZMO SHOULD ALWAYS RECALCULATE AT ALL TIMES"): a part whose surfaces were dragged (handles) keeps its pivot (`about`, above: the preview of a turn and a scale reads it) but its gizmo is DRAWN at the
-    # middle of the part as it is now -- sent separately, so that a program that does not read it still draws the gizmo where it always did (the tuple above stays five long).  The viewport places this point through the same move, turn and
-    # scale (Shape::gizmoPivot), so it stays on the middle live
-    if getattr(shape, '_pivot_shape', None) is not None:
+    kept = getattr(shape, '_pulled_middle', None)
+    pulled_here = getattr(shape, '_pivot_shape', None) is not None
+    centre_now = slopes = None
+    if pulled_here or kept is not None:
         try:
-            centre_now = tuple(float(v) for v in _centre_now(shape))
-            out._gizmo_centre = centre_now
-            # (H165, the user, 2026-11-09: "The real time drag desync is still not fixed": while a surface is pulled the script is not run again, so the middle above is the one of the last run and the gizmo stayed where it was until
-            # the release.  The middle moves with each pulled number by a slope measured here -- the middle of the part with that number a little larger --, and the viewport adds slope x (the number now - the number at this run))
-            slopes = _centre_slopes(shape, centre_now)
+            if pulled_here:
+                centre_now = tuple(float(v) for v in _centre_now(shape))
+            else:
+                centre_now, slopes = kept
+            out._gizmo_centre = tuple(centre_now[i] - float(c[i]) + float(g_about[i]) for i in range(3))
+            if slopes is None:
+                slopes = _centre_slopes(shape, centre_now)
             if slopes:
                 out._gizmo_centre_live = slopes
         except Exception:
             pass
+        _note_pulled_middle(out, centre_now, slopes, c, move, rotate, scale)
     _note_gizmo_vars(shape, g_move, rotate, scale)
     # (the axis the sides of the shape are pulled away from is turned and scaled with it)
     if getattr(shape, '_pull_axis', None) is not None:
@@ -524,11 +592,13 @@ def _placed_outline(shape, move, rotate, mode, about=None):
     dots, shown = [], []
     for p, xyz in places:
         x, y, z = _placed_point(xyz, c, move, rotate)
-        if hasattr(p, 'xyz'):
+        if hasattr(p, 'xyz') and not getattr(p, '_mesh_corner', False):     # (the corners of an edited mesh are no points of the script: their dots are drawn from the mesh's corners)
             dot = image_dot(p, (x, y, z), rows, c, shift, frozen)     # (it is drawn with the outline: the points are part of what is placed)
             shown.append(dot)
         else:
-            dot = Point(x, y, z)                                      # (a point that is only numbers has no dot to draw)
+            dot = Point(x, y, z, smooth=getattr(p, '_smooth', None), radius=getattr(p, '_radius', None), influence=getattr(p, '_influence', None))
+            if getattr(p, '_mesh_corner', False):
+                dot._mesh_corner = True
         dots.append(dot)
     out = shape._remake(dots)
     _carry(out, shape)
@@ -617,7 +687,7 @@ _VAR_INDEX = {'entries': None, 'first': None, 'n': 0, 'at': {}}
 def _var_entries():
     ''' The script's var() numbers: the list `__vars` of the script being run, and an index from the identity of each var() shape to its place in it.  The index is extended as the script makes more
         numbers (the list only grows while a run goes on) and made again for another run: it used to be built again for every shape -- all the numbers of the script walked for each of the 747 points of an
-        imported mesh, 0.8 s of a run of 3 s (H90) '''
+        imported mesh, 0.8 s of a run of 3 s '''
     try:
         import _fieldes_host as host
     except ImportError:
@@ -667,8 +737,18 @@ def _float32_text(v):
     return repr(v)
 
 
+def _rebuilt_solid(shape):
+    ''' The solid a part that is a mesh stands for: a part tessellated from a STEP file carries `_mesh_solid`, which rebuilds that solid of the file (once, when first asked) -- the faces handles()
+        counts and pulls are its faces.  None for any other shape, and for a solid that cannot be rebuilt '''
+    get = getattr(shape, '_mesh_solid', None)
+    return get() if callable(get) else None
+
+
 def _handle_count(shape):
     shape = _unplaced(shape)[0]                 # (the numbers of a shape's surfaces are the shape's own, not the numbers it is placed by)
+    solid = _rebuilt_solid(shape)
+    if solid is not None:
+        return _handle_count(solid)
     params = getattr(shape, '_handle_params', None)
     if params is not None:
         return len(params)                  # (a shape made of numbers of its own: those are its handles)
@@ -681,6 +761,9 @@ def _handle_count(shape):
 def handle_values(shape):
     ''' The numbers handles() makes variables, in its order, as the text to write them as '''
     shape = _unplaced(shape)[0]
+    solid = _rebuilt_solid(shape)
+    if solid is not None:
+        return handle_values(solid)
     params = getattr(shape, '_handle_params', None)
     if params is not None:
         return [_float32_text(struct.unpack('f', struct.pack('f', float(p)))[0]) for p in params]
@@ -706,7 +789,9 @@ def _handle_distance(shape, out, values, get):
             b = (tuple(float(v) - pad for v in b[0]), tuple(float(v) + pad for v in b[1]))
         from fieldes.stdlib.fields import exact_distance
         base = exact_distance(ref, bounds=b)
-    return base + (out - ref)
+    distance = base + (out - ref)
+    distance._combined_distance = True
+    return distance
 
 
 _EPOCH = 0           # (a new script: what the last one was seen to have is forgotten)
@@ -780,8 +865,16 @@ def handles(shape, values=None, **removed):
     inner, placed_by = _unplaced(shape)
     if placed_by is not None:
         from fieldes.stdlib.placement import _replace
-        return _replace(handles(inner, values), placed_by)
+        out = _replace(handles(inner, values), placed_by)
+        if getattr(shape, '_covers', None) is not None:
+            _carry(out, shape)
+            for name in ('_color_field', '_color_range', '_color_label', '_color_map'):          # (it keeps its colouring: what colored() set, which _carry does not take along)
+                if hasattr(shape, name):
+                    setattr(out, name, getattr(shape, name))
+        return out
     values = list(values)
+    if callable(getattr(shape, '_mesh_solid', None)):
+        return _handles_of_mesh_part(shape, values)
     n = _handle_count(shape)
     if len(values) != n:
         raise ValueError('handles(): the shape has %d numbers that place its surfaces, %d were given -- the part has changed since '
@@ -811,13 +904,14 @@ def handles(shape, values=None, **removed):
         except Exception:
             pass
     # (what the shape was before its numbers were edited: the pivot of a gizmo that turns or scales it is the middle of this one's box)
-    out._pivot_shape = getattr(shape, '_pivot_shape', None) or shape
-    # (H165: what the gizmo needs to follow a pulled surface live -- the numbers as they were given, the ones the shape was made with, and the shape they were put into: see _centre_slopes)
+    out._pivot_shape = shape if getattr(shape, '_pivot_shape', None) is None else shape._pivot_shape
     out._handle_numbers = (list(values), wrapped, handle_values(shape), shape)
     # an offset, a shell or a thickening of it (fields._dist) uses the exact distance of the part
     get = getattr(shape, '_distance_of', None)
     if get is not None:
         out._distance_of = _lazy_once(lambda: _handle_distance(shape, out, values, get))
+    if getattr(shape, '_combined_distance', False):
+        out._combined_distance = True
     # (what the importer, roi() and the viewport read off a part: its box, its colouring, its exact regions)
     from fieldes.stdlib import cad_import
     for name in ('_bounds', '_own_len', '_render_hint', '_resolution_override', '_custom_resolution') + tuple(cad_import._CARRIED):
@@ -844,6 +938,45 @@ def handles(shape, values=None, **removed):
             _carry_prism(out, shape, guard, still)
         except Exception:
             pass
+    return out
+
+
+def _handles_of_mesh_part(shape, values):
+    ''' handles() of a part that is a mesh: the numbers are those of the solid the part was tessellated from (rebuilt, see _rebuilt_solid) -- for a part that was pulled already, of that solid as pulled --
+        and what pulling its faces changes of the solid's field is changed of the part's own field -- part + (pulled - solid), as _handle_distance does for a distance.  With the solid's own numbers it is
+        the very same part, drawn from its triangles '''
+    solid = _rebuilt_solid(shape)
+    if solid is None:
+        print('handles(): this solid cannot be rebuilt from its STEP file, so its mesh has no faces to pull -- the %d numbers are kept in the script' % len(values))
+        return shape
+    own = handle_values(solid)
+    if len(values) != len(own):
+        raise ValueError('handles(): the shape has %d numbers that place its surfaces, %d were given -- the part has changed since '
+                         '(Reimport it in the model tree)' % (len(own), len(values)))
+    if all(_is_number(v) and abs(float(v) - float(x)) < 1e-4 * max(1.0, abs(float(x))) for v, x in zip(values, own)):
+        return shape
+    pulled = handles(solid, values)
+    out = shape + (pulled - solid)
+    _carry(out, shape)
+    out._mesh_solid = lambda: pulled
+    out._pivot_shape = shape if getattr(shape, '_pivot_shape', None) is None else shape._pivot_shape
+    out._middle_shape = pulled
+    numbers = getattr(pulled, '_handle_numbers', None)
+    out._handle_numbers = (list(values), numbers[1] if numbers else [Shape.wrap(v) for v in values], own, solid)
+    get = getattr(shape, '_distance_of', None)
+    if get is not None:
+        out._distance_of = _lazy_once(lambda: _handle_distance(shape, out, values, get))
+    from fieldes.stdlib import cad_import
+    for name in ('_bounds', '_own_len', '_render_hint', '_resolution_override', '_custom_resolution') + tuple(cad_import._CARRIED):
+        if hasattr(shape, name):
+            try:
+                setattr(out, name, getattr(shape, name))
+            except AttributeError:
+                pass
+    cad_import._carry_exact(out, shape)
+    from fieldes.kinds import keep_kind
+    keep_kind(out, shape)
+    _widen_box(out, shape, values)
     return out
 
 

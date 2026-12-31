@@ -353,9 +353,13 @@ SymmetryPanel::SymmetryPanel(QWidget* parent)
         T("The axis along the normal of the selected 2D shape or surface: its plane is across the axis")};
     for (int i = 0; i < 6; ++i)
     {
-        auto b = button(axisNames[i], axisTips[i], QString("symmetryAxis%1").arg(i), false);
+        auto b = button(axisNames[i], axisTips[i], QString("symmetryAxis%1").arg(i), i < 3);
+        if (i < 3) m_axis[i] = b;
         axisRow->addWidget(b, i < 3 ? 1 : 2);
-        connect(b, &QToolButton::clicked, this, [this, i] { emit(axisRequested(i)); });
+        connect(b, &QToolButton::clicked, this, [this, i, b] {
+            if (i < 3) b->setChecked(true);
+            emit(axisRequested(i));
+        });
     }
 
     m_angle->setObjectName("symmetryAngle");
@@ -388,8 +392,6 @@ SymmetryPanel::SymmetryPanel(QWidget* parent)
         m_centre[i]->setRange(-1e6, 1e6);
         m_centre[i]->setKeyboardTracking(false);
         m_centre[i]->setButtonSymbols(QDoubleSpinBox::NoButtons);
-        // H168 (the user, 2026-11-09: "the way the x y z are defined in the symmetry where you can change it is super weird. I can select and mark the x, y, z and delete them. Obviously they should not
-        // be a part of the input but outside: in the input should only be the number"): the letter is a label of its own before the field, not the prefix of the number in it
         auto axisLabel = new QLabel(QString(axes[i]));
         axisLabel->setToolTip(T("Where the planes cross"));
         centreRow->addWidget(axisLabel);
@@ -471,8 +473,6 @@ SymmetryPanel::SymmetryPanel(QWidget* parent)
 
 void SymmetryPanel::setSymmetry(const Symmetry& s, int images, bool exists, bool inUse, const QString& name)
 {
-    // The card is there while the symmetry is in use, and goes when it is stopped (H177, the user, 2026-11-12: "pressing the x or pressing shift + s both did not close the panel and only disabled
-    // symmetry"): the X and Shift+S stop using it, and Shift+S again -- or selecting the symmetry -- starts it and brings the card back
     setVisible(exists && inUse);
     if (!exists || !inUse) return;
     raise();
@@ -483,6 +483,8 @@ void SymmetryPanel::setSymmetry(const Symmetry& s, int images, bool exists, bool
         m_use->setChecked(inUse);
         QSignalBlocker f(m_copies);
         for (int i = 0; i < 4; ++i) m_kind[i]->setChecked(s.kind == i);
+        const float along[3] = {s.c.x(), s.c.y(), s.c.z()};
+        for (int i = 0; i < 3; ++i) m_axis[i]->setChecked(std::fabs(along[i]) > 0.9999f);
         const bool turn = s.kind == Symmetry::Turn;
         const int counts[8] = {1, 2, 3, 4, 5, 6, 7, 8};
         for (int i = 0; i < 8; ++i)
@@ -522,7 +524,6 @@ void SymmetryPanel::showEvent(QShowEvent* e)
 void SymmetryPanel::place()
 {
     if (!CardController::sized(this)) resize(330, std::max(minimumSizeHint().height(), sizeHint().height()));
-    // Top-right, below the orientation triad.  Where another card is, the card is put at the nearest free place (CardController::settle, H184): no card goes over another, and none follows another
     if (parentWidget() && !CardController::moved(this)) move(parentWidget()->width() - width() - 8, 124);
 }
 

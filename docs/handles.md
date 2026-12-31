@@ -26,8 +26,10 @@ and a click on one writes it and selects its number in the code. The gizmo drags
 
 Selecting a shape makes it ready to be dragged: it gets the numbers its gizmo moves it by (`position=(var(0), var(0), var(0))`, `rotation=` and `scale=` written into its call) and, when it has none, the numbers that place its surfaces (a `handles(...)` call), if they are no more than
 **120**: a bigger one (an imported part can have a thousand) would be pages of script. A model whose surfaces cannot be pulled
-has an **orange dot** in the model tree, right after its name, and the dot's tooltip says why: it is a mesh (tessellated: no faces
-to pull), or too many numbers place its faces. Its gizmo moves it all the same. Selecting such a model says it under the tree too.
+has an **orange dot** in the model tree, right after its name, and the dot's tooltip says why: it is a mesh with no faces
+to pull, or too many numbers place its faces. Its gizmo moves it all the same. Selecting such a model says it under the tree too.
+A part tessellated from a STEP file is pulled like the others: its faces are those of that solid, which is rebuilt from the file
+the first time the part is selected, and what pulling them changes is changed of the part's mesh.
 A primitive made from the viewport's right-click menu is selected as it is made, so it is ready at once.
 
 **Keys.** With the viewport (or the model tree) focused, `E` sets the gizmo mode of the selected models (round click,
@@ -60,7 +62,7 @@ them keeps its shape, and a sweep along a line gets thicker or twists at every s
 **A locked model can be in a selection of several, but then the whole selection cannot be moved or edited.** Select
 them as any models (Ctrl+click, a Shift range, a rectangle): a warning says that *when a locked object is part of a multi
 select, the multi selection can no longer be moved or edited* (with a *do not show this message again* box;
-**Settings → Show hidden messages again** brings it back), and a line under the model tree says how many are locked. There is
+**Settings → Reset messages** brings it back), and a line under the model tree says how many are locked. There is
 no shared gizmo and nothing is written for the selection until they are unlocked; it can still be combined, shown, hidden,
 isolated or deleted. To unlock a handful of parts: select them, press `R` (or the lock button of any of the selected
 rows): they are all unlocked, and still selected.
@@ -70,7 +72,7 @@ that faces the camera (all the selected models together, for the shared gizmo).
 
 **A point is that dot, and its rotation and scale mean something.** The rotation of a point turns the direction a spline leaves it (and twists what `path_extrude` sweeps); its **influence** -- `point(position=(..., 0, 0), influence=r)`, one number, dragged with the one
 gold ring round the dot -- is how strongly a spline leaves it, what multiplies the radius of a round corner at it, and the radius of the field round it; its **scale**, always uniform, is how thick a sweep is at it. **On a spline point of a path the ring is its
-scale (the tube gets thicker there) and Shift and the ring drag its influence**; on every other point the ring is the influence. **A point of a profile has no arrows**: its dot, pressed and dragged, moves it in the plane of the profile (several points of one profile selected
+scale (the tube gets thicker there) and Shift and the ring drag its influence**; on every other point the ring is the influence. **A point of a profile has the two arrows of the axes that lie in the plane of the profile (none across it)**: an arrow, or its dot, pressed and dragged, moves it in the plane of the profile (several points of one profile selected
 together have just the dot too), it has one rotation ring (in the plane) when it is a spline point, and the scale handle. See [Profiles](profiles.md).
 
 **The gizmo of a point of a curve faces the way the curve does.** Its blue axis -- the arrow and the ring -- is the direction the curve (the path of a `path_extrude`) takes through the point, and the red and green are
@@ -223,7 +225,7 @@ a condition, a material, a point (`result = lock(result)`: every row of the mode
 
 **A locked model is read-only, and nothing moves it.** Not a drag, not a menu, not an operation made of it: its line stays
 where it is, whatever is made of it. What is made of a locked model holds a **reference** to it (`# shadow: name`, a shadow),
-written below its `lock(...)` line: a surface picked on it (right-click → *Select Surface*), a `union` or an analysis chosen from
+written below its `lock(...)` line: a surface picked on it (right-click → *Select surface*), a `union` or an analysis chosen from
 its menu, a drop into another call -- the locked model stays at the top level and is not taken into the new call. An edit
 that would have to move it (making room for what is made of it) is refused, and says why. The lock button (or `R`) writes that line under the shape's
 definition and deletes it again; it does not touch the placement arguments or `handles()`, so the gizmo mode and the placement

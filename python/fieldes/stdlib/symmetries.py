@@ -370,7 +370,7 @@ def _image_turns(rotations, mn, number, guard):
     ''' The turns of the points of the path of a sweep, for the path of its image.  A point turns the direction the path leaves it in (t -> R t, about x, then y, then z), and at the image
         point the direction is M R t: R becomes M R Mt.  For a map that only reverses axes (the mirror x = 0 is one) that is the same three angles with signs -- each as an expression
         of the original's numbers, so that the image follows a turn dragged -- and for any other map it is made from the numbers of now, the originals guarded at them: after a drag the script
-        runs again and it is native again.  (A path point that was turned made the whole image a field of thousands of terms: the user's sheep horn, 2026-10-28) '''
+        runs again and it is native again.  '''
     signs = _axis_signs(mn)
     out = []
     for r in rotations or []:
@@ -426,10 +426,6 @@ def _sweep_image(out, shape, mn, cn):
     place = getattr(shape, '_sweep_place', None)
     if place is not None:
         about, move, rotate, scale_ = place
-        # A turn must stay what it is (none), and so must the scale numbers while they are dragged -- each is guarded at the value it has now: the image is made from the numbers at every run, so after a
-        # drag (the script runs again) it is native again.  A sweep that is SCALED by its gizmo -- a mouse wheel notch is enough -- has a mirror image that is scaled by the same number about the mirror
-        # image of the same place: it was drawn from its field (a sweep's field is thousands of terms, and its image as many again: the image took seconds to minutes, or vanished, and the editing
-        # with it -- the user's sheep horn, 2026-10-28: scale=(var(0.909091), ...) on the path_extrude)
         sizes = [number(v) for v in scale_]
         guard += [(v, 0.0) for v in rotate if isinstance(v, Shape)] + [(v, number(v)) for v in scale_ if isinstance(v, Shape)]
         if any(abs(number(v)) > 1e-9 for v in rotate) or max(sizes) - min(sizes) > 1e-9 * max(1.0, abs(max(sizes))):
@@ -482,9 +478,6 @@ def symmetry_image(shape, symmetry, index=1):
             out.__dict__[name] = shape.__dict__[name]
     if native:
         if _sweep_image(out, shape, mn, cn):
-            # H155 (the user's report, 2026-11-08: "Broken result of union with a mirrored pair ... The mirrored field looks exactly like the original, without strange render spikes"): the original sweep's
-            # field is the exact distance field of the mesh it is drawn from (profile._native); the image's was that field asked at the mirrored places, and a union meshed it ragged at the ends and at the
-            # root.  The image has its own mirrored numbers (above), so its field is made the same way: the exact distance field of the mesh of the image
             from fieldes.stdlib.profile import _native
             out = _native(out)
     if hasattr(shape, 'xyz'):
@@ -493,11 +486,7 @@ def symmetry_image(shape, symmetry, index=1):
         p = tuple(shape.xyz)
         q = tuple(_add(c[i], _add(_add(_mul(m[i][0], _add(p[0], _mul(-1.0, c[0]))), _mul(m[i][1], _add(p[1], _mul(-1.0, c[1])))),
                                   _mul(m[i][2], _add(p[2], _mul(-1.0, c[2]))))) for i in range(3))
-        # (H154, "Scaling influence of mirrored points of a mirrored morph body did not scale them properly": the influence of the original goes with the image -- the very number the ring of the original's
-        # gizmo drags -- as it does in points.py for a copy of a point; the image said none, so a curve or a body took its scale for it instead)
         out = Point(q[0], q[1], q[2], smooth=getattr(shape, '_smooth', None), radius=getattr(shape, '_radius', None), influence=getattr(shape, '_influence', None))
-        # (H154, "Mirroed, scaling ...": the rotation of a point turns the plane its surface leaves it in, and the rotation of the image is the original's through the map -- for a mirror across a plane of the axes the angles
-        # about the other two axes change their sign: M R M -- not the original's numbers as they are.  The image's own gizmo stays the original's (pulling it pulls the original); only the shape of a body or a curve reads this)
         g0 = getattr(shape, '_gizmo', None)
         if g0 is not None and len(g0) > 3:
             try:
@@ -509,7 +498,7 @@ def symmetry_image(shape, symmetry, index=1):
             except Exception:
                 pass
         out._kind = getattr(shape, '_kind', 'point')
-        out._symmetry_linear = mn            # (the turn or mirror image: what a shift the original is drawn with becomes -- see points.weld_shift_of)
+        out._symmetry_linear = mn            # (the turn or mirror image: its determinant says whether the image is mirrored, which turns the order of its points round)
     box = getattr(shape, '_bounds', None)
     if box and not hasattr(shape, 'xyz'):
         try:
@@ -578,14 +567,16 @@ def _outline_image(part, sym, k):
     improper = bool(dots) and _determinant(dots[0]._symmetry_linear) < 0
     fast = getattr(part, '_remake_mapped', None) if _FAST_BODY_IMAGE else None
     if fast is not None:
-        made = fast(dots, _image_mapper(sym, k), _image_field(part, sym, k), improper)       # (a body of points: its image is its surface taken through the map, not made again: H70)
+        made = fast(dots, _image_mapper(sym, k), _image_field(part, sym, k), improper)
     else:
         made = part._remake(dots, improper)
     mn, cn = _numeric_map(sym, k)
-    made._image_dots = dots
+    exposed = _points_exposed(part)
+    if exposed:
+        made._image_dots = dots
     made._edit_map = (tuple(v for row in mn for v in row), tuple(cn), (0.0, 0.0, 0.0))
     made._edit_reversed = improper
-    made._editable = True
+    made._editable = exposed
     made._symmetry_of = part
     made._symmetry_source = sym
     made._symmetry_index = k
@@ -702,7 +693,8 @@ def _carried_parts(shape):
 def _carried_images(shape, sym, numbers):
     ''' What the images of a model bring along: its parts (see `_carried_parts`) taken through each of the numbered images -- a line or a profile through the images of its points,
         and a dot for each point.  A dot is the image of the point (see symmetry_image): pressed and dragged, it moves the ORIGINAL point, and every image follows.  Nothing of this is
-        a model of its own: no statement, no row of the tree -- they are parts of the model, and the model and its parts are mirrored together '''
+        a model of its own: no statement, no row of the tree -- they are parts of the model, and the model and its parts are mirrored together.  Each of them is drawn only while what it is
+        the copy of is drawn: the images show no point and no line that the model itself does not show '''
     parts = _carried_parts(shape)
     out = []
     for k in numbers:
@@ -710,22 +702,34 @@ def _carried_images(shape, sym, numbers):
             if hasattr(part, 'xyz'):
                 dot = symmetry_image(part, sym, k)
                 dot._gizmo_dot_only = True              # (it has no gizmo of its own to show: the original point has)
+                dot._carried_copy = True
                 out.append(dot)
                 continue
             dots = [symmetry_image(p, sym, k) for p in part.points]
             for dot in dots:
                 dot._gizmo_dot_only = True
+                dot._carried_copy = True
             made = part._remake(dots, _determinant(dots[0]._symmetry_linear) < 0)
+            made._symmetry_of = part
+            made._carried_copy = True
+            out.append(made)
+            if not _points_exposed(part):
+                made._editable = False          # (the line is mirrored; the original shows no points, so its image shows none and takes no new one)
+                continue
             # (a press on its line puts a point on the original, taken back through the map of this image -- see points.image_dot and View::setPullVirtual -- and the points of a mirror image run
             # the other way round)
             mn, cn = _numeric_map(sym, k)
             made._edit_map = (tuple(v for row in mn for v in row), tuple(cn), (0.0, 0.0, 0.0))
             made._edit_reversed = _determinant(dots[0]._symmetry_linear) < 0
             made._editable = True
-            made._symmetry_of = part
-            out.append(made)
             out.extend(dots)
     return out
+
+
+def _points_exposed(line):
+    ''' Whether the points a line is written through are points the scene shows: not those of a line that was found on a body (edge_at: it has `_on`, the body it is on), which are only where it
+        lies on the body -- never shown, never dragged.  An image of a line shows a point only where the line itself does '''
+    return getattr(line, '_on', None) is None
 
 
 def symmetry_images(shape, symmetry, only=None, distinct=False):
@@ -788,7 +792,7 @@ def symmetry_images(shape, symmetry, only=None, distinct=False):
         places = [tuple(float(c) for c in im._point_pos) for im in images]
         nearest = min([math.dist(a, b) for i, a in enumerate(places) for b in places[i + 1:]] or [1.0])
         out = PointSet(places, nearest if nearest > 0 else 1.0)
-        out._image_points = list(images)         # (the points they are, each following its original: a curve, a profile or a body that is given this set is made of them -- see curves.expand_points, H162)
+        out._image_points = list(images)
         out._display = shown
     else:
         field = images[0]

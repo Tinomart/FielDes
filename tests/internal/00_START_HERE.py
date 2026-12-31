@@ -224,30 +224,6 @@
 #                                                    it as fast as the part itself (found by a speed test: a remedy that looks for strips and wedges added specks along the
 #                                                    edges of such a part).
 #
-# G.  THE JUDGE AND THE JOBS: a real part made ready for a process, judged by routines of its own against the published rules (JOB_TESTS.md)
-#   mfg_j0_the_judge_on_known_parts.py               The judge of the job tests tried on parts whose answer is known -- a slab 0.6 mm thick, a block, a ledge with a flat
-#                                                    underside, a wall that is vertical and a cone that is not, a block with a side groove, an inside corner -- before it
-#                                                    is trusted to judge a job.
-#   THE THREE JOB CASES BELOW THAT HOLD THE PART AS exact_distance (j1, j2, j7): the part is handed to the tool as a plain distance field, which carries no locked regions of its own, so each
-#   case names the regions that must not change in keep= (the plates, the lugs, the holes) and the judge does not count them.  Measured on 2026-10-20 on the final code, in plain
-#   Python: j1 (three processes) 330 s and j2 (the STEP bracket for the printer) 30 s pass every check; j7 (the second bracket, three processes) 372 s passed every check but one, the mould's undercut share 0.6 % -> 1.2 % -- a difference of 0.006 against the 0.011 that the kit's tolerance now allows (a point of the surface; it was run before that tolerance was set).  The same bracket
-#   handed to the tool as the optimizer made it (`opt.shape()`, which is how a person hands it over) is the showcase tests/verification/manufacturing/04_real_part.py.
-#   mfg_j1_bracket_three_processes.py                J1, J3, J4: the topology-optimized bracket (the optimizer shaped it for a point load, half the material) made ready
-#                                                    for THREE processes -- a 0.4 mm FFF printer, a 3-axis mill with a 6 mm cutter, an injection mould (ABS) -- each judged
-#                                                    by the kit's own judge against the published rules of that process: how much of the surface breaks each rule before
-#                                                    and after, the faces that carry the load untouched, what the tool says is left.
-#   mfg_j2_step_bracket_fff.py                       J2: the STEP bracket of the examples -- a part nobody designed for printing -- made ready for a 0.4 mm FFF printer,
-#                                                    judged by the kit's own judge against the published rules (wall 0.8, overhang 45, a gap under 0.3 prints closed): the
-#                                                    share of the surface that breaks each rule before and after, and the places that were fine left as they were.
-#   mfg_j5_controls_for_each_process.py              J5, J6: controls for each process: a small part built by hand to the published rules (an L-bracket of 2 mm walls for
-#                                                    the printer, a plate with a window of 3.2 mm corners for the mill, a drafted open box for the mould) must be found
-#                                                    fine by the judge and left alone by the tool; the same part with one defect for each rule (a rib of 0.4 mm, a ledge
-#                                                    leaning 70 degrees, a slot of 0.2 mm, a sharp corner, a groove, a wall without draft) must be found broken by the
-#                                                    judge, and fixed or listed by the tool.
-#   mfg_j7_second_bracket.py                         J7: the same job on a second shape: the bracket the optimizer makes for a different load (the load turned to the
-#                                                    side), made ready for the same three processes, judged in the same way: nothing the first bracket showed is a property
-#                                                    of that one part.
-#   (the same bracket handed to the tool as the optimizer made it, `opt.shape()`, which is how a person hands it over, is the showcase tests/verification/manufacturing/04_real_part.py)
 #
 # PARTS THE CODE HAS NEVER SEEN.  Each of these generates six parts at random from the seeds in its name (change a seed in the file and run it: other parts) and gives each a
 # random constraint; criteria fixed beforehand are checked on every one (nothing floats beside a part, the independent check of the result, the tool's own counts).

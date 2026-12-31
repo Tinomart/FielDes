@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #pragma once
 #include <QObject>
 #include <QThread>
+#include <QThreadPool>
 #include <QSyntaxHighlighter>
 
 #include "fieldes/formatter.hpp"
@@ -59,6 +60,7 @@ public:
     /*  A question to the interpreter about the last run (see Interpreter::callSupport)  */
     QString callSupport(const QString& function, const QString& arg, QString* error)
     { return m_interpreter->callSupport(function, arg, error); }
+
 
 signals:
     /*  A run of the script as it is now is asked for: forwarded to the interpreter's thread (see the handler of onScriptChanged)  */
@@ -108,6 +110,8 @@ protected:
 
     /*  This is the worker thread which the Interpreter runs in */
     QThread m_interpreterThread;
+
+    QThreadPool m_decisions;
 
     /*  Constructed after the interpreter declares that it is ready */
     QScopedPointer<DocumentationPane> m_docs;

@@ -1,8 +1,7 @@
 /*
 libfive: a CAD kernel for modeling with implicit functions
 
-Smoothed-aggregation algebraic multigrid, the preconditioner that conjugate gradients escalates to when the block-Jacobi one stalls (H193: a thin plate of
-ten-node tetrahedra took 20000 iterations and did not finish).  See tet_common.hpp.
+Smoothed-aggregation algebraic multigrid, the preconditioner that conjugate gradients escalates to when the block-Jacobi one stalls.  See tet_common.hpp.
 
 The method is the one of Vanek, Mandel and Brezina (Computing 56, 1996), with the near-null space of elasticity -- the six rigid-body modes -- in the
 tentative prolongator, as it is done for the elasticity problems of Trilinos' ML and of PyAMG:

@@ -88,8 +88,11 @@ struct State
     // Where something counting on its own (a STEP import) goes within the
     // operation's fraction: the innermost operation's share for it
     double spanLo = 0.0, spanHi = 1.0;
+    bool ran = false;
 };
 State current();
+// A new run is asked for: nothing of it has run
+void requestScript();
 
 /*  A termination asked for by the user (the editor's red dot).  The solvers that run a long time (the static, thermal and flow solves,
  *  the optimisations) look at this flag as they iterate and give up with the message "cancelled"; the script is interrupted by the

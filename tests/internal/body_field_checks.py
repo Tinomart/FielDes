@@ -1,6 +1,5 @@
 '''
-Checks of the body law (H190, the user, 2026-11-12 and 2026-11-13, capitals: "ALL BODIES ARE ALWAYS TRUE DISTANCE FIELDS. THAT IS THE DEFINITION OF THE TYPE"; "THE BODIES FIELD HAS TO BE A TRUE SIGNED
-DISTANCE FIELD. That is the DIFFERENCE BETWEEN A FIELD AND A BODY. A Field can be anything arbitrary, a body is always TRUE SIGNED DISTANCE"):
+Checks of the body law:
 
   the type     everything the library returns that is a body is a Body (fieldes.shape.Body), whatever made it; a field, a number, a point, a 2D shape is not
   the law      ONE funnel (fieldes.stdlib.body_law) covers every function of the library -- a check walks them all, and a function written for this check, which no list names, is covered too

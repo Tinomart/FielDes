@@ -17,10 +17,24 @@ You should have received a copy of the GNU General Public License
 along with this program; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 */
+#include <functional>
+#include <QMetaObject>
+#include <QRunnable>
 #include "fieldes/language.hpp"
 #include "libfive/run_progress.hpp"
 
 namespace FielDes {
+
+namespace {
+class DecisionTask : public QRunnable
+{
+public:
+    explicit DecisionTask(std::function<void()> f) : m_f(std::move(f)) {}
+    void run() override { m_f(); }
+private:
+    std::function<void()> m_f;
+};
+}
 
 Language::Language(Interpreter* interpreter,
                    Formatter* formatter,
@@ -28,30 +42,31 @@ Language::Language(Interpreter* interpreter,
     : m_interpreter(interpreter), m_formatter(formatter), m_syntax(syntax),
       m_type(type), m_showDocsWhenReady(false)
 {
+    m_decisions.setMaxThreadCount(1);
     // Run halt() in the main thread when the script changes, then pass data
     // into the interpreter worker thread
     connect(this, &Language::onScriptChanged,
             this, [=](QString text){
-                // The run that is going is asked what the edit does to it (fieldes.app_support.edit_in_place).  An edit that changes nothing of
-                // what the statement that runs is made of or makes -- a model shown or hidden, whatever comes after it -- is put into the run:
-                // it is not stopped, a calculation of minutes goes on, and no run follows.  One at or above what that statement is made of
-                // changes what it makes: a solver that works on it is stopped now, not waited for.  One in a text that is being typed, below
-                // it, lets the statement end (its result is kept for the next run) and then makes way
                 m_interpreter->noteRequest();
-                QString error;
-                const QString effect = m_interpreter->callSupport("edit_in_place", text, &error);
-                if (effect == "inplace")
-                {
-                    // (the runs that edits before this one asked for, and that wait, are of an older text now: see Interpreter::absorbed)
-                    m_interpreter->setRunScript(text);
-                    m_interpreter->absorbed();
-                    return;
-                }
-                if (effect == "reaches")
-                    libfive::run_progress::requestCancel();
-                if (effect != "defer")
-                    m_interpreter->halt();
-                emit(evalRequested(text));
+                Interpreter* interpreter = m_interpreter.data();
+                m_decisions.start(new DecisionTask([this, interpreter, text] {
+                    QString error;
+                    const QString effect = interpreter->callSupport("edit_in_place", text, &error);
+                    QMetaObject::invokeMethod(this, [this, text, effect] {
+                        if (effect == "inplace")
+                        {
+                            // (the runs that edits before this one asked for, and that wait, are of an older text now: see Interpreter::absorbed)
+                            m_interpreter->setRunScript(text);
+                            m_interpreter->absorbed();
+                            return;
+                        }
+                        if (effect == "reaches")
+                            libfive::run_progress::requestCancel();
+                        if (effect != "defer")
+                            m_interpreter->halt();
+                        emit(evalRequested(text));
+                    }, Qt::QueuedConnection);
+                }));
             });
     connect(this, &Language::evalRequested,
             m_interpreter.data(), &Interpreter::eval);
@@ -86,6 +101,8 @@ Language::~Language() {
     // (a solver that is going is told first: halt() reaches the script only when the call it is in comes back)
     libfive::run_progress::requestCancel();
     m_interpreter->halt();
+    m_decisions.clear();                // (the questions that wait for Python are of a script that is going away)
+    m_decisions.waitForDone(3000);
     m_interpreterThread.quit();
     m_interpreterThread.wait();
 }

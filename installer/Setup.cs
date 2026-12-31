@@ -323,9 +323,6 @@ namespace FielDesSetup
             progress(100);
         }
 
-        // "Open with" (H180, the user, 2026-11-12: "when I select \"open with\" on windows ... and select FielDes for a file that is importable, it should create a FielDes file with the correct
-        // import statement"): FielDes is offered for the Python scripts and for every model file it imports -- the program makes the script with the import statement for a model, and opens a script as
-        // it is.  Nothing is taken over: no file type has FielDes as its default after this, it is in the list of programs that a file can be opened with
         static readonly string[] OpenWithTypes = { ".py", ".step", ".stp", ".stl", ".obj", ".ply", ".3mf", ".glb", ".gltf" };
 
         static void RegisterOpenWith(string exe)
@@ -427,7 +424,6 @@ namespace FielDesSetup
             }
         }
 
-        // Removes what Run wrote (not the folder of a user who put his own files in it)
         public static void Remove(string dir, Action<int> progress)
         {
             string manifestPath = Path.Combine(dir, Manifest);
@@ -550,8 +546,6 @@ namespace FielDesSetup
         {
             if (finished)
             {
-                // The program starts only now, when the user has said they are done with the installer -- not while its window still says it
-                // is working (the box was ticked or not as they wanted, up to this click)
                 bool wantLaunch = !uninstalling && launch != null && launch.Checked && installedDir != null;
                 Close();
                 if (wantLaunch) Launch(installedDir);

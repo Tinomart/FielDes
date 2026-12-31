@@ -32,8 +32,8 @@ runs as it is.)
 ## The folder
 
 The blocks folder is `blocks` next to FielDes (the repository's `blocks/` in a checkout, `blocks` in the portable folder). It
-comes empty: the blocks you save are the ones in it. **Settings → Show the blocks folder** opens it in the file manager; the environment
-variable `FIELDES_BLOCKS` names another folder — one you keep in a shared place, say. There is one blocks folder, and it is where **File → Save as custom block** writes. The
+comes empty: the blocks you save are the ones in it. **Settings → Blocks folder** opens it in the file manager; the environment
+variable `FIELDES_BLOCKS` names another folder — one you keep in a shared place, say. There is one blocks folder, and it is where **File → Save as block** writes. The
 choice is remembered; the environment variable `FIELDES_BLOCKS` sets it for runs outside the application
 (`scripts/run_example.py` reads the folder too).
 

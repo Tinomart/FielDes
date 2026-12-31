@@ -8,8 +8,8 @@ Sphere/Torus). This is what actually lets the imported geometry
 participate in libfive's own var()-adjustable, Tree-native machinery,
 and it's what lets Studio's normal dual-contouring renderer mesh it
 (native primitive CSG is exactly the case dual contouring is designed
-for -- unlike an opaque Oracle's field, which this session found it
-handles very poorly for dense curved geometry).
+for -- unlike an opaque Oracle's field, which it handles very
+poorly for dense curved geometry).
 
 Approach: surface-topology-native convex decomposition, purely from the
 B-rep's own face-adjacency graph -- no spatial sampling or octree of any
@@ -56,38 +56,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 namespace libfive {
 namespace step {
 
-// The version of the import algorithm.  The cache of imported parts
-// (libfive.stdlib.cad_import) stays valid for as long as this number does,
-// however often the library is rebuilt.  Raise it when -- and only when -- a
-// change alters what an import produces (the trees, the parts' metrics, the fit
-// report).  To decide, import some files fresh before and after the change and
-// compare the two caches file by file (byte-identical: leave it alone).  A
-// speed-up, a diagnostic or a Studio change never raises it.
-//   1  2026-09-30  the first explicit version (the cache used to follow the
-//                  library file's hash, so every rebuild lost every cache)
-//   2  2026-09-30  a part's smallest feature includes the material's
-//                  thickness (2 x volume / area), so hollow tubes and perforated
-//                  plates report their wall (their metrics change)
-//   3  2026-10-01  one continuous solid: where two cells of the part meet
-//                  inside the material the field is no longer 0 on the wall
-//                  between them (the field of a part's tree changes)
-//   4  2026-10-01  the bridges across those walls are consensus cubes, which
-//                  leave the field outside the part as it was (version 3 grew
-//                  them and lowered the outside: section field, outward shell
-//                  and thickening came out wrong)
-//   5  2026-10-01  (a first try at the next: boxes round whole cubes; replaced)
-//   6  2026-10-01  outside the part the field of a plane is no smaller than
-//                  the distance to the box of its own faces (it was the
-//                  distance to the infinite plane, so shells, thickenings and
-//                  offsets of an imported part grew blocks and fins)
-//   7  2026-10-01  convex edges of an imported part's offsets are round: where
-//                  a cube's planes are axis-parallel its outside value is the
-//                  straight-line distance to the box they bound, not the max
-//                  of the plane distances (a mitre)
-//   8  2026-10-01  back to the plain cubes (version 4's field): the box of
-//                  each plane's faces of version 6 and the round corners of
-//                  version 7 slowed the render of a part several times
-constexpr int kImportVersion = 8;
+constexpr int kImportVersion = 9;
 
 // True if every face of `solid` has an analytic (non-B-spline) surface
 // -- the precondition for reconstruct() to be usable at all. A solid

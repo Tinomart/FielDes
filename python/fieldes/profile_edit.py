@@ -78,9 +78,19 @@ def _nearest_piece(vertices, closed, p):
     return piece, at
 
 
-def _num_text(v):
-    s = ('%.4f' % v).rstrip('0').rstrip('.')
+def _num_text(v, decimals=None):
+    ''' A number written for the script: four decimals, and for a small one four figures of its own (one unit is a metre in some programs: four fixed decimals are 0.1 mm there).  `decimals`
+        says how many instead (the corners of a mesh: _decimals_for its size) '''
+    if decimals is None:
+        decimals = 4 if abs(v) >= 0.1 or abs(v) < 1e-7 else min(10, 3 - int(math.floor(math.log10(abs(v)))))
+    s = ('%.*f' % (decimals, v)).rstrip('0').rstrip('.')
     return '0' if s in ('', '-0') else s
+
+
+def _decimals_for(places):
+    ''' Decimals for the corners of a mesh that reaches over `places`: four, and more for a mesh smaller than 1, so that a step of the written number stays under a ten-thousandth of it '''
+    size = max((max(p[i] for p in places) - min(p[i] for p in places) for i in range(3)), default=0.0) if places else 0.0
+    return 4 if size >= 1.0 or size <= 0.0 else min(10, 4 - int(math.floor(math.log10(size))))
 
 
 def _six(v):
@@ -183,7 +193,7 @@ def _faces_text(faces, indent):
 
 def _faces_text_fit(faces, indent, count):
     ''' The faces as the text of a list that is exactly `count` lines long -- the lines the old list took.  The model tree takes a point out of a body by writing the lines from the faces down to the call back one to
-        one, and cuts the point's own lines at the numbers they had: a list that came out longer or shorter would move them (the user, 2026-11-03: the script broke after a point was deleted).  The faces go into the
+        one, and cuts the point's own lines at the numbers they had: a list that came out longer or shorter would move them.  The faces go into the
         rows between the brackets, as many to a row as it takes, and a row that is not needed is an empty line (the list is in the region of the script that the editor does not show) '''
     cells = ['(%s)' % ', '.join('%d' % v for v in face) for face in faces]
     if count <= 1:
@@ -204,8 +214,7 @@ INTERNAL_END = '# fieldes-internal: end'
 
 
 def _faces_block(faces_name, faces, indent):
-    ''' The faces of a body made of points as the lines the program keeps INSIDE the script, in a region the editor does not show (the user, 2026-11-02, H67: "YOU DO NOT FUCKING EXPOSE THIS TO THER FUCKING
-        USER"): a begin mark, the variable `<name>_faces = [...]` (eight faces to a line), an end mark.  Every line ends with a newline '''
+    ''' The faces of a body made of points as the lines the program keeps INSIDE the script, in a region the editor does not show: a begin mark, the variable `<name>_faces = [...]` (eight faces to a line), an end mark.  Every line ends with a newline '''
     rows, row = [], []
     for face in faces:
         row.append('(%s)' % ', '.join('%d' % v for v in face))
@@ -267,8 +276,6 @@ def _insert_morph(tree, lines, source, name, line, obj, req):
     while '%s_p%d' % (owner_var, n) in taken:
         n += 1
     new = '%s_p%d' % (owner_var, n)
-    # (a body that is made symmetric -- some of the points of its list are `symmetry_image(point, symmetry, index)` -- gets an image of the new point in each of those symmetries, and the face the image falls on
-    # is split round it, so that the shape stays symmetric: the user, 2026-11-04, H120, "when I drag out points from the surface they are not mirrored to the other side like they should")
     faces, mirrors = _split_for_images(tree, plist, line, press, faces, where, new_index)
     mirror_names = []
     for _unused in mirrors:
@@ -278,11 +285,6 @@ def _insert_morph(tree, lines, source, name, line, obj, req):
         mirror_names.append('%s_p%d' % (owner_var, n))
     x, y, z = (_num_text(c) for c in press)
     indent = ' ' * assign.col_offset
-    # (a point made by a surface drag is of the type of the point he used last -- the user, 2026-11-03, H76 --: a corner, a spline point or a sphere point; a polyhedron's points are corners, flat triangles only.  A sphere
-    # point says its radius in mm -- half the shortest edge it will have, to the corners of the face it splits, rounded down to two figures -- and an influence of 1, which multiplies the radius by 1: it
-    # is written with the point, because the tree writes it for a point that lacks it the moment the point is selected -- one line added INSIDE the statement, which moved the line the view was told
-    # (the point to be dragged is found by that line), so the drag never began and the point stayed where it was pressed: the user, 2026-11-03, H88, "When you drag a sphere point out of the surface, it
-    # does not follow your mouse")
     style = None if _call_name(assign.value) == 'morph_polyhedron' else _point_style(tree, str(req.get('style_of') or ''))
     if style == 'round':
         import math as _math
@@ -302,7 +304,6 @@ def _insert_morph(tree, lines, source, name, line, obj, req):
     last = plist.elts[-1]
     l1, c1 = last.end_lineno - 1, _char_col(lines[last.end_lineno - 1], last.end_col_offset)
     edits.append([l1, c1, l1, c1, ', ' + ', '.join([new] + mirror_names)])
-    # (the faces are a variable of their own above the call, `body_faces = [...]`, no argument of it: the user, 2026-11-02, "THIS SHOULD BE AN INTERNAL FUCKING VARIABLE")
     faces_name = owner_var + '_faces'
     existing = next((st for st in tree.body if isinstance(st, ast.Assign) and st.lineno < assign.lineno
                      and any(isinstance(t_, ast.Name) and t_.id == faces_name for t_ in st.targets)), None)
@@ -327,7 +328,7 @@ def _insert_morph(tree, lines, source, name, line, obj, req):
 
 
 def _faces_follow_the_points(faces, positions, obj):
-    ''' H164 (the user, 2026-11-09: a morph body has no face logic of its own): True when the faces a body of these places would take by itself -- the hull, with a point inside it pressed in as a dent -- are the
+    ''' True when the faces a body of these places would take by itself -- the hull, with a point inside it pressed in as a dent -- are the
         faces that were just made, so that no list of faces needs to be written into the script.  Only for a body that is not made symmetric (the images of the new point change the places) '''
     try:
         from fieldes.stdlib import morph as M
@@ -470,9 +471,7 @@ def _block_end(tree, stmt):
 def _link_symmetry(tree, lines, name, line, obj, req):
     ''' Shift+S with a shape made of points selected, and a symmetry in the script: the points of the shape that already have an exact mirror partner under the symmetry -- the shape is
         cut in half by the plane, or has its two sides, but was made without the symmetry -- are LINKED to it: the later point of a pair is written again as the image of the earlier one,
-        `p_5 = symmetry_image(p_1, symmetry_1, 1)`, so that pulling one pulls the other, and no point is put on top of another (the user, 2026-11-02: "a symmetry applies to points that
-        already have an exact mirror partner, even if they were created without a symmetry", "a point may have an initial mirror and another mirror and both apply", "we do not add unique
-        weird GUI items, when we have an established control method" -- Shift+S).  A point that is on the plane has no partner and stays as it is, and so does a point without one; points that
+        `p_5 = symmetry_image(p_1, symmetry_1, 1)`, so that pulling one pulls the other, and no point is put on top of another.  A point that is on the plane has no partner and stays as it is, and so does a point without one; points that
         are images already are left alone.  The request carries the symmetry the way the creation of a shape does: {var, centre, elements}.  The symmetry statement is moved up above the first
         point it is used by when it came after it (a symmetry made by Shift+S is put at the end of the script) '''
     from fieldes import runner
@@ -585,7 +584,7 @@ def _mirror_stroke(tree, lines, name, line, obj, elements, svar):
     """ The statements that mirror a profile, a line or a spline (a shape made of points; symmetry_images refuses it: "each of its images is a model of its own"): an image of each of its points
         -- `p_m1 = symmetry_image(p, mirror, 1)`, a point that lies on the plane is its own image and is used as it is, and a point written as three numbers is mirrored as numbers --, and the
         shape again through them, the same call: `c_m1 = spline([...])` (in reverse for a mirror image, which turns a closed shape round).  What a stroke drawn while a symmetry is in use gets
-        (symmetry_creation.stroke_structure), made later (the user, 2026-11-03: "a morph shape or spline that does not have any mirror partner also gets mirrored when shift s is pressed on it") """
+        (symmetry_creation.stroke_structure), made later """
     import math
     owner, plist = _owner_list(tree, name, line)
     if owner is None:
@@ -638,8 +637,7 @@ def _mirror_stroke(tree, lines, name, line, obj, elements, svar):
 
 
 def _add_to_symmetry(req):
-    ''' Shift+S with models selected, and a symmetry in the script (the user, 2026-11-03: "selecting a part an pressing shift s adds it to the current symmetry", "the mirroring should be universal,
-        also for shapes that do not have a mirror point partner already", "with shape I mean any body", "a morph shape or spline that does not have any mirror partner also gets mirrored"): each
+    ''' Shift+S with models selected, and a symmetry in the script: each
         model is ADDED to the symmetry -- its images are made under it, as when something is made while the symmetry is in use (symmetry_creation.images_line): `leg_images = symmetry_images(leg,
         symmetry_1, distinct=True)`, the images that are not the model itself or another image (the run tells them).  A shape made of points that has points with an exact mirror partner, selected
         alone, is linked point by point instead (_link_symmetry): nothing is put on top of a point.  The line goes under the model's display line, or after the symmetry when that is made later
@@ -710,8 +708,7 @@ def _literal(node):
 
 def _transform_points(req):
     ''' The standard operations of the Moving group -- move, scale, rotate, mirror -- with POINTS selected (the points of a morph shape, a profile, a line): they change the points themselves,
-        in place, and the shape made of them follows (the user, 2026-11-02: "NEVER ASK ME A QUESTION LIKE THAT ... CREATE NEW POINTS?"; "all the standard operations (scale, move, mirror) work
-        properly with the new morph shape points").  It rewrites the three numbers of each `point(position=(x, y, z), ...)`: move by the step the menu moves a body by (`move`: along x), scale by the
+        in place, and the shape made of them follows.  It rewrites the three numbers of each `point(position=(x, y, z), ...)`: move by the step the menu moves a body by (`move`: along x), scale by the
         1.5 the menu scales by and rotate by its 45 degrees (about the z axis) both about the centre of the selected points, mirror across the plane x = 0, the plane the library's `mirror`
         takes.  {op: 'points_transform', source, names, how, scale (the size of the view the menu was opened in)} '''
     from fieldes import menu_catalog as mc
@@ -728,7 +725,6 @@ def _transform_points(req):
         pos = next((k.value for k in assign.value.keywords if k.arg == 'position'), None) if assign is not None else None
         if pos is None or not isinstance(pos, (ast.Tuple, ast.List)) or len(pos.elts) != 3:
             raise ValueError('%s is not written as point(position=(x, y, z), ...): change it by hand' % name)
-        # (the numbers of its gizmo are var(x): the number inside is the one that is rewritten -- H93, one global position)
         args = [e.args[0] if isinstance(e, ast.Call) and _call_name(e) == 'var' and len(e.args) == 1 else e for e in pos.elts]
         values = [_literal(a) for a in args]
         if any(v is None for v in values):
@@ -765,10 +761,11 @@ def _transform_points(req):
     return json.dumps({'edits': edits, 'label': '%s %d point%s' % (label, len(found), '' if len(found) == 1 else 's'), 'line': -1, 'name': ''})
 
 
-def _body_point_numbers(tree, body):
+def _body_point_numbers(tree, body, makers=('morph_polyhedron', 'morph_body')):
     ''' The numbers of the points a body made of points is made of (`body = morph_body([a, b, c, ...])`): [(name, [the three nodes of the numbers], [their values])], the images of points
-        (`p2 = symmetry_image(p1, ...)`) left out -- they follow their originals --, or None when the body is not written so or a number is not a plain number '''
-    assign = next((a for a in reversed(_assignments_of(tree, body)) if _call_name(a.value) in ('morph_polyhedron', 'morph_body')), None)
+        (`p2 = symmetry_image(p1, ...)`) left out -- they follow their originals --, or None when the body is not written so or a number is not a plain number.  `makers`: the calls that make such a body
+        (a profile of points, `profile([p1, p2, ...])`, is read the same way by _path_extrude_profile_align) '''
+    assign = next((a for a in reversed(_assignments_of(tree, body)) if _call_name(a.value) in makers), None)
     if assign is None or not assign.value.args or not isinstance(assign.value.args[0], ast.List):
         return None
     found, seen = [], set()
@@ -804,8 +801,7 @@ def body_middle(source, body):
 
 
 def _body_position(req):
-    ''' The position of a body made of points typed (H151, the user, 2026-11-04: "Have point dependent objects like the morph body also have a position argument, so you can precisely position
-        them"; the position is the middle of its points): every point moves by the difference between the new position and the old.  {op: 'body_position', source, body, position: [x, y, z]} '''
+    ''' The position of a body made of points typed: every point moves by the difference between the new position and the old.  {op: 'body_position', source, body, position: [x, y, z]} '''
     source, body = req['source'], req['body']
     tree = ast.parse(source)
     lines = source.split('\n')
@@ -849,7 +845,7 @@ def _position_values(node):
 
 
 def body_sync(source, body):
-    ''' What the tree needs to know of the position of a body made of points (H151): {middle, written (the numbers of its `position=` or None), edits (the edits that bring the points and the written
+    ''' What the tree needs to know of the position of a body made of points: {middle, written (the numbers of its `position=` or None), edits (the edits that bring the points and the written
         position in step, or none)}.  The points are the body: when they have moved since the last run (a drag of a point or of the body) the position is written again as their middle; when only the
         position was changed (typed in the code) every point moves by the difference.  None when the body is not written as a list of points with plain numbers '''
     try:
@@ -918,8 +914,7 @@ def _body_position_write(req):
 
 
 def _split_plane(req):
-    """ A body of points whose symmetry plane other bodies are made through too gets a plane of its own (H62, the user, 2026-11-02: "If there are other bodies that are using that symmetry plane, then a new
-        symmetry plane should be automatically generated"): the statement of the plane is written again right after it, under a new name -- the numbers of its position and rotation are the copy's own --
+    """ A body of points whose symmetry plane other bodies are made through too gets a plane of its own: the statement of the plane is written again right after it, under a new name -- the numbers of its position and rotation are the copy's own --
         and the images of the body's points are made through the copy.  {op: 'split_plane', source, plane (its name), names (the points of the body that have images through it)} """
     source, plane, names = req['source'], req['plane'], list(req['names'])
     tree = ast.parse(source)
@@ -954,12 +949,405 @@ def _split_plane(req):
     return json.dumps({'edits': edits, 'label': 'Give the body a symmetry plane of its own (%s)' % new, 'line': -1, 'name': ''})
 
 
+def _mesh_object(obj):
+    ''' The imported mesh a displayed name stands for -- the shape itself, or the one shape of the list an import returns --, or None when it is not a mesh that is edited by its corners '''
+    if isinstance(obj, (list, tuple)) and len(obj) == 1:
+        obj = obj[0]
+    return obj if getattr(obj, '_mesh_corners', None) is not None else None
+
+
+def _import_call(tree, name, line):
+    ''' The `import_model(...)` call the model displayed as `name` on `line` comes from, followed back through the statements that place it or take it out of the list '''
+    limit = line + 1
+
+    def takes(target):
+        # (the name itself, or the shape of a (shape, bounds) pair: `part, bounds = parts[0]`, as the docstring of import_model writes it)
+        while isinstance(target, (ast.Tuple, ast.List)) and target.elts:
+            target = target.elts[0]
+        return isinstance(target, ast.Name) and target.id == name
+
+    for _unused in range(8):
+        before = [st for st in tree.body if isinstance(st, ast.Assign) and st.lineno < limit and any(takes(t) for t in st.targets)]
+        if not before:
+            break
+        node = before[-1].value
+        limit = before[-1].lineno
+        # (down through the calls that place it and every index that takes it out of a list: File > Import writes `part_0 = part[0][0]`)
+        while isinstance(node, (ast.Call, ast.Subscript)) and _call_name(node) != 'import_model':
+            if isinstance(node, ast.Call):
+                node = node.args[0] if node.args else None
+            else:
+                node = node.value
+        if _call_name(node) == 'import_model':
+            return node
+        if not isinstance(node, ast.Name):
+            break
+        name = node.id
+    raise ValueError('the import_model call of %s was not found: change its points= or added= in the script' % name)
+
+
+def _in_file_frame(mesh, at):
+    ''' A place of the scene in the frame of the file of `mesh`, which is the frame the numbers of points= and added= are in '''
+    frame = getattr(mesh, '_mesh_frame', None)
+    if frame is None:
+        return tuple(at)
+    a, b, c, d, e, f, g, h, i = frame[:9]
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if abs(det) < 1e-30:
+        raise ValueError('the model is scaled to nothing')
+    rows = ((e * i - f * h, c * h - b * i, b * f - c * e), (f * g - d * i, a * i - c * g, c * d - a * f), (d * h - e * g, b * g - a * h, a * e - b * d))
+    q = [at[k] - frame[9 + k] for k in range(3)]
+    return tuple(sum(row[k] * q[k] for k in range(3)) / det for row in rows)
+
+
+def _keywords_at_the_end(lines, call, new_keywords):
+    ''' The edit that puts new keyword arguments (`points=...`, `added=...`) at the end
+        of a call.  The comma between the last argument and the new text is looked for in the TEXT BETWEEN THEM, wherever the closing bracket stands: a call whose bracket is alone on its line after an argument that
+        ends in a comma (`unshaded=False,` and then `)`) used to get ", points=..." after that comma, which is a syntax error.  Edit = [line, column, line, column, text] as the other edits are '''
+    import re
+    l = call.end_lineno - 1
+    c = _char_col(lines[l], call.end_col_offset) - 1          # (before the closing bracket of the call)
+    text = ', '.join(new_keywords)
+    arguments = list(call.args) + [kw.value for kw in call.keywords]
+    if not arguments:
+        return [l, c, l, c, text]
+    last = max(arguments, key=lambda n: (n.end_lineno, n.end_col_offset))
+    row, col = last.end_lineno - 1, _char_col(lines[last.end_lineno - 1], last.end_col_offset)
+    if row == l:
+        between = lines[l][col:c]
+    else:
+        between = '\n'.join([lines[row][col:]] + lines[row + 1:l] + [lines[l][:c]])
+    trailing_comma = ',' in re.sub(r'#[^\n]*', '', between)
+    if not trailing_comma:
+        return [l, c, l, c, ', ' + text]
+    if not lines[l][:c].strip():
+        # (the bracket is alone on its line: the new keyword gets a line of its own, indented as the last argument)
+        first = lines[last.lineno - 1]
+        indent = first[:len(first) - len(first.lstrip())]
+        return [l, 0, l, 0, indent + text + ',\n']
+    return [l, c, l, c, ('' if lines[l][:c].endswith((' ', '\t')) else ' ') + text]
+
+
+def _edit_mesh(tree, lines, name, line, mesh, req):
+    ''' An edit of an imported mesh by its corners.  The mesh stays in its file: only the corner that is touched is written into the import_model call, as handles() writes only the numbers that are dragged.
+        'mesh_corners' (`indices`) writes the var() numbers a corner is dragged by; 'insert' (a press on the surface) adds a point.  There is no 'toggle': the corners of an imported mesh are all of one kind, a morph polygon's
+        '''
+    source = '\n'.join(lines)
+    call = _import_call(tree, name, line)
+    points, added = {}, []
+    nodes = {}
+    for kw in call.keywords:
+        if kw.arg == 'points':
+            if not isinstance(kw.value, ast.Dict) or not all(isinstance(v, ast.Tuple) for v in kw.value.values):
+                raise ValueError('points= of the import of %s is not written as a dictionary of tuples: change it in the script' % name)
+            for key, value in zip(kw.value.keys, kw.value.values):
+                points[int(ast.literal_eval(key))] = [ast.get_source_segment(source, e) for e in value.elts]
+            nodes['points'] = kw.value
+        elif kw.arg == 'added':
+            if not isinstance(kw.value, ast.List) or not all(isinstance(v, ast.Tuple) for v in kw.value.elts):
+                raise ValueError('added= of the import of %s is not written as a list of tuples: change it in the script' % name)
+            added = [[ast.get_source_segment(source, e) for e in value.elts] for value in kw.value.elts]
+            nodes['added'] = kw.value
+    where = [tuple(float(v) for v in p) for p in mesh._mesh_corners]
+    faces = [tuple(f) for f in mesh._mesh_faces]
+    in_file = len(where) - len(added)
+    decimals = _decimals_for(where)
+
+    def var_text(text):
+        return text if text.lstrip().startswith('var(') else 'var(%s)' % text
+
+    def entry_of(k):
+        # (the entry of corner k: the one that is written, or the one for where the corner is now)
+        if k >= in_file:
+            return added[k - in_file]
+        if k not in points:
+            points[k] = ['var(%s)' % _num_text(c, decimals) for c in where[k]]
+        return points[k]
+
+    changed = set()
+    op = req['op']
+    if op in ('mesh_corners', 'mesh_corners_set'):
+        indices = [int(k) for k in (req.get('indices') or [req['index']])]
+        spots = req.get('positions') if op == 'mesh_corners_set' else None
+        if spots is not None and len(spots) != len(indices):
+            raise ValueError('%s: %d corners and %d places' % (name, len(indices), len(spots)))
+        for n, k in enumerate(indices):
+            if not 0 <= k < len(where):
+                raise ValueError('%s has no corner %d' % (name, k))
+            entry = entry_of(k)
+            if spots is not None:
+                entry[:3] = ['var(%s)' % _num_text(float(c), decimals) for c in spots[n][:3]]
+            else:
+                entry[:3] = [var_text(t) for t in entry[:3]]
+            changed.add('added' if k >= in_file else 'points')
+        label = 'Move a corner of %s' % name
+    elif op == 'insert':
+        press = _in_file_frame(mesh, (float(req.get('px', req['x'])), float(req.get('py', req['y'])), float(req.get('pz', req['z']))))
+        best = None
+        for face in faces:
+            d, _q = _closest_on_triangle(press, where[face[0]], where[face[1]], where[face[2]])
+            if best is None or d < best[0]:
+                best = (d, face)
+        if best is None:
+            raise ValueError('%s has no surface to put a point on' % name)
+        added.append(['var(%s)' % _num_text(c, decimals) for c in press] + ['(%d, %d, %d)' % tuple(best[1])])
+        changed.add('added')
+        label = 'Add a point to %s' % name
+    else:
+        raise ValueError('%s: an imported mesh has no edit %s' % (name, op))
+
+    def tuple_text(entry):
+        return '(%s)' % ', '.join(entry)
+
+    texts = {'points': '{%s}' % ', '.join('%d: %s' % (k, tuple_text(points[k])) for k in sorted(points)), 'added': '[%s]' % ', '.join(tuple_text(e) for e in added)}
+    edits, new_keywords = [], []
+    for key in ('points', 'added'):
+        if key not in changed:
+            continue
+        node = nodes.get(key)
+        if node is None:
+            new_keywords.append('%s=%s' % (key, texts[key]))
+        else:
+            edits.append([node.lineno - 1, _char_col(lines[node.lineno - 1], node.col_offset), node.end_lineno - 1, _char_col(lines[node.end_lineno - 1], node.end_col_offset), texts[key]])
+    if new_keywords:
+        edits.append(_keywords_at_the_end(lines, call, new_keywords))
+    return json.dumps({'edits': edits, 'label': label, 'line': -1, 'name': ''})
+
+
+def _turned_about(v, axis, cs, sn):
+    ''' `v` turned about the unit `axis` by the angle with the cosine `cs` and the sine `sn` (Rodrigues) '''
+    from fieldes.stdlib import curves as C
+    return C.add(C.add(C.mul(v, cs), C.mul(C.cross(axis, v), sn)), C.mul(axis, C.dot(axis, v) * (1.0 - cs)))
+
+
+def _node_calls(tree, path_name):
+    ''' [(name, its `point(...)` call)] of the nodes of the path `path_name = spline([p1, ...])` / `polyline([...])` of the script, or None when they are not all named points '''
+    calls = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Call):
+            calls[stmt.targets[0].id] = stmt.value
+    call = calls.get(path_name)
+    if call is None or not call.args or not isinstance(call.args[0], ast.List) or not call.args[0].elts:
+        return None
+    out = []
+    for e in call.args[0].elts:
+        node = calls.get(e.id) if isinstance(e, ast.Name) else None
+        if node is None or _call_name(node) != 'point':
+            return None
+        out.append((e.id, node))
+    return out
+
+
+def _uses(tree):
+    ''' How often each name is handed to a call of the script, alone or inside a list: {name: count} '''
+    used = {}
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        for arg in list(call.args) + [k.value for k in call.keywords]:
+            for e in arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg]:
+                if isinstance(e, ast.Name):
+                    used[e.id] = used.get(e.id, 0) + 1
+    return used
+
+
+def _three_numbers(call, keyword):
+    ''' [(the node of the number in the text, its value)] of the three numbers of `keyword=(a, b, c)` of a call -- each a number or var(number) -- or [] when they are not all plain numbers '''
+    value = next((k.value for k in call.keywords if k.arg == keyword), None)
+    if not isinstance(value, (ast.Tuple, ast.List)) or len(value.elts) != 3:
+        return []
+    out = []
+    for e in value.elts:
+        inner = e.args[0] if isinstance(e, ast.Call) and _call_name(e) == 'var' and e.args else e
+        try:
+            out.append((inner, float(ast.literal_eval(inner))))
+        except (ValueError, TypeError, SyntaxError):
+            return []
+    return out
+
+
+def _placed_profile(tree, name, pobj):
+    ''' What says where a circle, a rectangle or another primitive that is a profile stands: the call `name = circle(..., position=, rotation=, scale=)` and its numbers (a list that is empty when the
+        call does not say them) -- {call, position, rotation, scale, shape}; None for a shape that is placed any other way (a place() line, a shape made of shapes: left as it is) '''
+    from fieldes.kinds import kind_of
+    from fieldes.stdlib.shapes import SIZED
+    if pobj is None or kind_of(pobj) != 'profile':
+        return None
+    args = getattr(pobj, '_placement_args', None)
+    call = next((a.value for a in reversed(_assignments_of(tree, name)) if _call_name(a.value) in SIZED), None)
+    if call is None or (args is not None and args[5] != 'origin'):
+        return None
+    keywords = {k.arg for k in call.keywords}
+    numbers = {key: _three_numbers(call, key) for key in ('position', 'rotation', 'scale')}
+    if any(key in keywords and not numbers[key] for key in numbers):
+        return None          # (written as something that is no plain number)
+    return dict(numbers, call=call, shape=pobj)
+
+
+def _across_numbers(placed, start, d, size):
+    ''' The numbers that put the middle of the outline of a placed primitive on `start` with its plane across the direction `d` (the least turn from where it stands, its size times `size`):
+        {keyword: three numbers}, holding only what has to be written '''
+    from fieldes.stdlib import curves as C
+    from fieldes.stdlib.symmetries import _turn_matrix
+    source = placed['shape']
+    while getattr(source, '_placed_parts', None):
+        source = source._placed_parts[0]          # (the shape as it was made, before its position and turn)
+    make = getattr(source, '_ring_points', None)
+    if make is not None:
+        ring = [(C.value_of(x), C.value_of(y)) for x, y in make()]
+    else:
+        (x0, y0, _z0), (x1, y1, _z1) = source._bounds
+        ring = [(x0, y0), (x1, y1)]
+    cx = 0.5 * (min(x for x, y in ring) + max(x for x, y in ring))
+    cy = 0.5 * (min(y for x, y in ring) + max(y for x, y in ring))
+    turn = [v for _e, v in placed['rotation']] or [0.0, 0.0, 0.0]
+    factor = [v for _e, v in placed['scale']] or [1.0, 1.0, 1.0]
+    factor = [factor[0] * size, factor[1] * size, factor[2]]
+    R = [[float(C.value_of(x)) for x in row] for row in _turn_matrix(turn)]
+    n = (R[0][2], R[1][2], R[2][2])
+    t = d if C.dot(n, d) >= 0 else C.mul(d, -1.0)
+    axis = C.cross(n, t)
+    s = math.sqrt(C.dot(axis, axis))
+    out = {}
+    if s > 1e-5:          # (already across within the figures the numbers are written with: the turn is left as it is written)
+        a = C.mul(axis, 1.0 / s)
+        c = max(-1.0, min(1.0, C.dot(n, t)))
+
+        def turned(v):
+            return C.add(C.add(C.mul(v, c), C.mul(C.cross(a, v), s)), C.mul(a, C.dot(a, v) * (1.0 - c)))
+        columns = [turned((R[0][j], R[1][j], R[2][j])) for j in range(3)]
+        R = [[columns[j][i] for j in range(3)] for i in range(3)]
+        # (Rz * Ry * Rx as symmetries._turn_matrix makes them)
+        y = math.asin(max(-1.0, min(1.0, R[2][0])))
+        if abs(R[2][0]) < 1.0 - 1e-9:
+            x, z = math.atan2(R[2][1], R[2][2]), math.atan2(R[1][0], R[0][0])
+        else:
+            x, z = 0.0, math.atan2(-R[0][1], R[1][1])
+        out['rotation'] = [math.degrees(v) for v in (x, y, z)]
+    out['position'] = [start[i] - R[i][0] * factor[0] * cx - R[i][1] * factor[1] * cy for i in range(3)]
+    if abs(size - 1.0) > 1e-9:
+        out['scale'] = factor
+    return out
+
+
+def _number_edits(lines, placed, values):
+    ''' The edits that write `values` ({keyword: three numbers}) into the call of a placed primitive, adding a keyword that the call does not say '''
+    call, edits, added = placed['call'], [], []
+    for key in ('position', 'rotation', 'scale'):
+        if key not in values:
+            continue
+        new = [0.0 if abs(v) < 1e-6 else v for v in values[key]]
+        if not placed[key]:
+            added.append('%s=(%s)' % (key, ', '.join('var(%.6g)' % v for v in new)))
+            continue
+        for (e, old), v in zip(placed[key], new):
+            if abs(v - old) <= 1e-5 * max(1.0, abs(old)):
+                continue
+            l0, l1 = e.lineno - 1, e.end_lineno - 1
+            edits.append([l0, _char_col(lines[l0], e.col_offset), l1, _char_col(lines[l1], e.end_col_offset), '%.6g' % v])
+    if added:          # (after the last argument of the call, whatever comma follows it)
+        last = max(list(call.args) + [k.value for k in call.keywords], key=lambda a: (a.end_lineno, a.end_col_offset))
+        l1 = last.end_lineno - 1
+        col = _char_col(lines[l1], last.end_col_offset)
+        edits.append([l1, col, l1, col, ', ' + ', '.join(added)])
+    return edits
+
+
+def _path_extrude_profile_align(req):
+    ''' The first section of a path extrude is its profile turned across
+        the way the path leaves it (profile._across_frame).  A profile made of points -- `profile([p1, p2, ...])`, each `p = point(position=(x, y, z), ...)` -- is LINKED to it: here its points are moved so that
+        the middle of the box of the profile is the first node of the path, and turned by the least turn that puts its plane across the way the path leaves that node, and the three numbers of each point are
+        written again, so that what is drawn as the profile IS the first section.  A circle, a rectangle or another primitive is locked in the same way by the position= and rotation= of its own call.
+        THE PATH IS NEVER WRITTEN: only
+        a size of the first node is taken into the profile, which changes no way of the path.  The way the path leaves is read from the last run (`runner.last_globals`), the numbers from the script.  A profile
+        that is there already, that is not made of plain numbers, or that two path extrudes share (two places at once) is left as it is.  {op: 'path_extrude_profile_align', source} '''
+    from fieldes import runner
+    from fieldes.stdlib import curves as C
+    from fieldes.stdlib.profile import _across_frame
+    source = req['source']
+    tree = ast.parse(source)
+    lines = source.split('\n')
+    seen = runner.last_globals
+    users = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call) and _call_name(stmt.value) == 'path_extrude':
+            first = stmt.value.args[0] if stmt.value.args else next((k.value for k in stmt.value.keywords if k.arg == 'profile'), None)
+            if isinstance(first, ast.Name):
+                users[first.id] = users.get(first.id, 0) + 1
+    edits, labels = [], []
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Call) and _call_name(stmt.value) == 'path_extrude'):
+            continue
+        call = stmt.value
+        prof = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == 'profile'), None)
+        path = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == 'path'), None)
+        if not (isinstance(prof, ast.Name) and isinstance(path, ast.Name)) or users.get(prof.id) != 1:
+            continue
+        found = _body_point_numbers(tree, prof.id, ('profile',))
+        pobj, vobj = seen.get(prof.id), seen.get(path.id)
+        vertices = getattr(vobj, 'vertices', None)
+        plane = getattr(pobj, 'plane', None)
+        placed = _placed_profile(tree, prof.id, pobj) if plane is None else None
+        if not vertices or len(vertices) < 2 or (placed is None and (not found or len(found) < 3 or plane is None)):
+            continue
+        d = C.unit(C.sub(vertices[1], vertices[0]))
+        start = tuple(float(C.value_of(c)) for c in vertices[0])
+        # A size of the first node goes into the profile's points and every node's size is divided by it, so the sweep is the same and what is drawn as the profile IS its first section.  Left as it is when a
+        # node's size is not written as plain numbers, or a node or the path serves something else as well.  The ROTATION of a node is the way the path leaves it: it is never written here
+        size, reset = 1.0, []
+        nodes, used = _node_calls(tree, path.id), _uses(tree)
+        scales = [_three_numbers(node, 'scale') for _name, node in nodes or []]
+        if scales and all(scales) and scales[0][0][1] > 0 and abs(scales[0][0][1] - 1.0) > 1e-9 and used.get(path.id) == 1 and all(used.get(name) == 1 for name, _node in nodes):
+            size = scales[0][0][1]
+            reset = [(e, '%.6g' % (v / size)) for scale in scales for e, v in scale if v != 0]
+
+        before = len(edits)
+        if placed is None:
+            po, pu, pv = (tuple(float(c) for c in v) for v in plane)
+            cx, cy = getattr(pobj, '_centre2d', (0.0, 0.0))
+            middle = tuple(po[k] + cx * pu[k] + cy * pv[k] for k in range(3))
+            n = C.unit(C.cross(pu, pv))
+            frame = _across_frame(pu, pv, d)
+            if frame is None:                                     # (the plane of the profile holds the way of the path: across it from the profile's own axis, as path_extrude does)
+                for a in (pu, pv):
+                    candidate = C.sub(a, C.mul(d, C.dot(a, d)))
+                    if C.dot(candidate, candidate) > 1e-12:
+                        frame = (C.unit(candidate), C.cross(d, C.unit(candidate)))
+                        break
+            U, W = frame
+            N = C.cross(U, W)
+        else:
+            edits.extend(_number_edits(lines, placed, _across_numbers(placed, start, d, size)))
+
+        def moved(p):                                         # (the point in the profile's own axes, from the middle of it, put into the frame across the path at the first node)
+            r = tuple(p[k] - middle[k] for k in range(3))
+            s, t, h = C.dot(r, pu), C.dot(r, pv), C.dot(r, n)
+            return tuple(start[k] + size * (s * U[k] + t * W[k] + h * N[k]) for k in range(3))
+        for _name, args, values in (found if placed is None else []):
+            for arg, old, new in zip(args, values, moved(values)):
+                if abs(new - old) <= 1e-5 * max(1.0, abs(old)):      # (the numbers are written with six figures: what is this close is there already)
+                    continue
+                l0, l1 = arg.lineno - 1, arg.end_lineno - 1
+                text = '%.6g' % new
+                edits.append([l0, _char_col(lines[l0], arg.col_offset), l1, _char_col(lines[l1], arg.end_col_offset), '0' if text in ('-0', '0') else text])
+        for e, text in reset:
+            l0, l1 = e.lineno - 1, e.end_lineno - 1
+            edits.append([l0, _char_col(lines[l0], e.col_offset), l1, _char_col(lines[l1], e.end_col_offset), text])
+        if len(edits) > before:
+            labels.append(prof.id)
+    return json.dumps({'edits': edits, 'label': 'Put %s on the start of its path extrude' % ', '.join(labels) if labels else '', 'line': -1, 'name': labels[0] if labels else ''})
+
+
 def edit(arg):
-    ''' `arg` is JSON {op: 'insert' | 'toggle' | 'snap' | 'symmetry_link' | 'symmetry_add' | 'points_transform', source, line (1-based, the line that displays the model), x, y, z (for insert: where), call (for
+    ''' `arg` is JSON {op:'insert' | 'toggle' | 'snap' | 'symmetry_link' | 'symmetry_add' | 'points_transform', source, line (1-based, the line that displays the model), x, y, z (for insert: where), call (for
         snap), symmetry (for symmetry_link: {var, centre, elements}), names / how / scale (for points_transform: see _transform_points)} '''
     from fieldes import runner
     from fieldes.stdlib import curves as C
     req = json.loads(arg)
+    if req['op'] == 'child_at':
+        return _child_at(req)
+    if req['op'] == 'path_extrude_profile_align':
+        return _path_extrude_profile_align(req)
     if req['op'] == 'snap':
         return _snap(req)
     if req['op'] == 'points_transform':
@@ -979,9 +1367,10 @@ def edit(arg):
     if name is None:
         raise ValueError('nothing is displayed on that line')
     obj = runner.last_globals.get(name)
+    mesh = _mesh_object(obj)
+    if mesh is not None and op in ('insert', 'toggle', 'mesh_corners', 'mesh_corners_set'):          # (an imported mesh edited by its corners: the import_model call is what is written)
+        return _edit_mesh(tree, lines, name, line, mesh, req)
     if op == 'toggle':
-        # (a mirror image of a point -- `p2 = symmetry_image(p1, symmetry_1, 1)` -- has no kind of its own, it follows its original: a double click on it changes the original, and the image with it
-        # (the user, 2026-11-04, H148: "Double clicking a point on the mirrored points does not change it"))
         for _ in range(4):
             made = _assignments_of(tree, name, line)
             last = made[-1] if made else None
@@ -1005,13 +1394,10 @@ def edit(arg):
     if len(points) != len(plist.elts):
         raise ValueError('the list of points of %s is not one point to an element' % name)
     V = [tuple(v) for v in obj.vertices]
-    # (the path of a sweep of a profile is DRAWN where the sweep goes -- shifted, see Curve._display -- so what the press and the drop say is where it is seen: the numbers of the
-    # script are the shift away)
-    shift = getattr(obj, '_weld_shift', None) or (0.0, 0.0, 0.0)
     # (the piece that was pressed, from where the press was; the point goes where it was let go)
-    press = (float(req.get('px', req['x'])) - shift[0], float(req.get('py', req['y'])) - shift[1], float(req.get('pz', req['z'])) - shift[2])
+    press = (float(req.get('px', req['x'])), float(req.get('py', req['y'])), float(req.get('pz', req['z'])))
     piece, _on_the_line = _nearest_piece(V, bool(getattr(obj, 'closed', False)), press)
-    at = (float(req['x']) - shift[0], float(req['y']) - shift[1], float(req['z']) - shift[2])
+    at = (float(req['x']), float(req['y']), float(req['z']))
     i = obj._owners[piece][0]
     elt = plist.elts[i]
     # the new point: a model of its own, with its gizmo, when the others are names; else an element of the list
@@ -1027,8 +1413,6 @@ def edit(arg):
     select = -1
     if isinstance(elt, ast.Name):
         indent = ' ' * owner.col_offset
-        # (the new point is as thick -- the scale of a point is how thick a sweep is there -- and reaches as far as the line does where it is put: between the two points it is put between,
-        # not the default 1 -- the user, 2026-10-28: "inserting a point on a path extrude, when you have edited the size, just adds a point at a default size")
         block = ['%s = point(' % new, '    position=(var(%s), var(%s), var(%s)),' % (x, y, z), '    rotation=(var(0), var(0), var(0)),',
                  '    scale=(var(%s), var(%s), var(%s)),' % (size, size, size)] + ['    influence=var(%s),' % reach] + [')', new]
         text = ''.join(indent + b + '\n' for b in block)
@@ -1077,8 +1461,6 @@ def _toggle(tree, lines, name, line, obj):
     default = getattr(obj, '_curve_default', False)
     if effective is None:
         raise ValueError('%s is not a point of a profile or a curve' % name)
-    # A point of a polyhedron stays a corner: the polyhedron is a body of flat triangles, its points move and nothing else (the user, 2026-11-02, F37a: "DOES NOT LET YOU CHANGE ITS POINTS SO THAT IT WILL
-    # ALWAYS STAY A POLYHEDRON"): the double click changes nothing there
     for st_ in tree.body:
         if (isinstance(st_, ast.Assign) and isinstance(st_.value, ast.Call) and _call_name(st_.value) == 'morph_polyhedron'
                 and st_.value.args and isinstance(st_.value.args[0], ast.List)
@@ -1101,12 +1483,7 @@ def _toggle(tree, lines, name, line, obj):
     radius = None
     if new_state == 'round':
         edge = float(getattr(obj, '_curve_edge', 0.0) or 0.0)
-        # (a quarter of the shorter edge on a body of points too, as in a profile: a strong radius, and the influence of the point can double it, up to half the edge, the strongest rounding a body of points
-        # takes -- a ball at that corner.  It started at that half, so that the influence did nothing above 1: the user, 2026-11-02, "ITS INFLUENCE STILL DOES NOTHING AND IT IS STILL NOT A REAL SPHERE")
         if getattr(obj, '_curve_kind', None) == 'morph':
-            # (a sphere point of a body: half the shortest edge at it -- the most it can show, morph._SPHERE_LIMIT -- is the radius at which the corner is a true sphere, a body of eight of them is a ball; rounded DOWN to two
-            # figures so that it stays within that limit.  It IS the number the wheel and the ring change, in mm (see Point.__init__).  The user, 2026-11-03: "the value for that radius should be chosen automatically with the
-            # scale of the bounding box for the body, so that it looks properly spherical ... NOT this weird rounded cube it does currently by default" -- a quarter of the edge gave the rounded cube)
             radius = _num_text(_floor_figures(0.5 * edge, 2)) if edge > 0 else '1'
         else:
             radius = _num_text(float('%.2g' % (0.25 * edge))) if edge > 0 else '1'
@@ -1123,3 +1500,31 @@ def _toggle(tree, lines, name, line, obj):
     edits = [[call.lineno - 1, _char_col(lines[call.lineno - 1], call.col_offset), call.end_lineno - 1, _char_col(lines[call.end_lineno - 1], call.end_col_offset), text]]
     label = {'corner': 'corner', 'spline': 'spline point', 'round': 'round corner'}[new_state]
     return json.dumps({'edits': edits, 'label': '%s: %s' % (name, label), 'line': -1, 'name': name})
+
+
+def _child_at(req):
+    ''' Which of the models a selected model is made of has the place under the click: `names` are the variables of its inputs (the rows under its row), x, y, z the place in the model; the answer is
+        {"name": the variable of the input whose field is the smallest at that place -- inside it, or nearest to its surface --, or ""}.  Only bodies count: a point, a line or a profile has no inside '''
+    from fieldes import runner
+    point = (float(req['x']), float(req['y']), float(req['z']))
+    best, best_value, values = '', None, []
+    for name in req.get('names', []):
+        obj = runner.last_globals.get(name)
+        if obj is None:
+            continue
+        try:
+            from fieldes.kinds import kind_of
+            if kind_of(obj) != 'solid':
+                continue
+            from fieldes.stdlib.fields import evaluate
+            value = float(evaluate(obj, point))
+        except Exception:
+            continue
+        values.append(abs(value))
+        if best_value is None or value < best_value:
+            best, best_value = name, value
+    # (a click is on the surface of the model, so a part it belongs to has a field of about zero there: a part that is farther than a small share of how far the parts are from the place is not under it --
+    # a click on the box of a union of a sphere and a box is not a click on the sphere, which is the nearest of the parts of a model that is made of two spheres)
+    if best_value is not None and best_value > 0.02 * max([1.0] + values):
+        best = ''
+    return json.dumps({'name': best})

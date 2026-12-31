@@ -418,9 +418,6 @@ bool cgSolve(const Assembly& A, const std::vector<unsigned char>& fixed, const s
             ++it;
             break;
         }
-        // A plate or a shell of tetrahedra: the block-Jacobi preconditioner brings the residual down more and more slowly (the iterations grow with the square of
-        // length over thickness).  After 100 iterations, and every 50 after that, the rate of the last 50 says how many more are needed; more than 300 is a stall,
-        // and the multigrid takes over (H193)
         if (multigrid && !amg && !amgTried && it >= 100 && (it - 100) % 50 == 0 && out.history.size() > 51 && A.turns.empty() &&
             A.coords.size() == 3 * A.K.n)
         {
@@ -525,9 +522,6 @@ bool lobpcg(const Assembly& A, const std::vector<unsigned char>& fixed, const st
     bool haveP = false;
     Vec lam(m);
     int it = 0;
-    // The preconditioner of the residuals, K^-1 r approximately: one cycle of the multigrid when the matrix can have one (the positions of the nodes are given and the problem
-    // is big enough to have coarse levels), else the conjugate gradients below.  A plate or a shell of tetrahedra is where it matters (H193: block-Jacobi conjugate gradients
-    // took 29 s for a 2.4 mm plate and could not finish a thin one)
     std::shared_ptr<Amg> amg;
     if (A.turns.empty() && A.coords.size() == 3 * A.K.n)
     {
@@ -547,8 +541,6 @@ bool lobpcg(const Assembly& A, const std::vector<unsigned char>& fixed, const st
             error = "cancelled";
             return false;
         }
-        // (H193: AX and AP are carried from step to step by the combinations of the block; over hundreds of iterations on a mesh of a million unknowns they drift from K X and K P, and a Ritz value that is
-        // made of them can fall under the lowest eigenvalue of K, which is impossible -- the strip of 0.6 mm ended at a quarter of its frequency.  Every 20 iterations they are made again from X and P)
         if (it > 0 && it % 20 == 0)
         {
             applyK(X, AX);
@@ -572,8 +564,6 @@ bool lobpcg(const Assembly& A, const std::vector<unsigned char>& fixed, const st
         if (std::getenv("FIELDES_FEA_DEBUG") && it % 10 == 0)
             fprintf(stderr, "[lobpcg] iteration %d, %zu active, lambda0 %.6g, residual of the wanted pairs %.2e\n", it, active.size(), lam[0], relWanted);
         if (done) break;
-        // (H193: the wanted eigenvalues have not moved by 1e-9 in 20 iterations and their residuals are under 1e-3: a pair whose residual will not come down to the tolerance -- a twin, the round-off of
-        // a mesh of a million unknowns -- is settled, and 300 iterations of a big mesh are minutes: the frequencies are those of the mesh, the mode shapes right to the residual)
         wantedHistory.push_back(Vec(lam.head(count)));
         if (wantedHistory.size() > 20 && relWanted < 1e-3)
         {

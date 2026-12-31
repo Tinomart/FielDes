@@ -61,11 +61,13 @@ struct Fillet
 std::vector<Fillet> fillets(const std::vector<Control>& controls, bool smoothDefault, bool closed);
 
 /*
- *  The direction the line leaves each spline point in (zero at a corner): half the way from the point before to the point after, turned by the point's
+ *  The direction the line leaves each spline point in (zero at a corner): half the way from the point before to the point after (on an open line whose two
+ *  stretches are uneven, spaced by their square roots instead -- centripetal --, so that the short stretch is not swung into a loop), turned by the point's
  *  rotation (about x, then y, then z; for a point of a face the one angle about the normal of its plane) and made as many times as long as the point's
  *  influence says; the end of an open line looks along its one edge
  */
-std::vector<Eigen::Vector3d> tangents(const std::vector<Control>& controls, bool smoothDefault, bool closed);
+// (returns the tangent each control is LEFT in; `arriving`, when given, gets the one it is arrived at in -- the same except on an open line whose stretches to the two sides are uneven)
+std::vector<Eigen::Vector3d> tangents(const std::vector<Control>& controls, bool smoothDefault, bool closed, std::vector<Eigen::Vector3d>* arriving = nullptr);
 
 /*
  *  The vertices of the line through the controls: the points themselves, and between two points that are not both corners the pieces of a

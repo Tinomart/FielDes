@@ -62,6 +62,10 @@ public:
     /*  The current script text (edits are computed against it)  */
     void setScriptSource(std::function<QString()> f) { m_source = f; }
 
+    void setDrawnMiddle(std::function<bool(const std::function<bool(int)>&, QVector3D&)> f) { m_drawnMiddle = f; }
+    QJsonObject atDrawnMiddle(const QJsonObject& item) const;
+    std::function<bool(const std::function<bool(int)>&, QVector3D&)> m_drawnMiddle;
+
     /*  The statement that makes a shape's surfaces draggable (handles(...)), which only the
      *  interpreter can write: called with a variable's name, gives the text, or an empty
      *  text and the reason  */
@@ -79,7 +83,6 @@ public:
      *  nothing is closed  */
     void setWritingSource(std::function<bool(int)> f) { m_writingIn = f; }
 
-    /*  The viewport's answer to a click on an eye (H208): puts the shape of the statement on the (0-based) line away (false) or back (true) and says whether it could; when it could the script is not run  */
     void setFastVisibility(std::function<bool(int, bool)> f) { m_fastVisible = f; }
 
     /*  Whether the script has a model a menu operation can work on, and another one besides the model displayed
@@ -130,8 +133,6 @@ public:
     /*  The render region a drag has grown to (the viewport grew it as the model was dragged out of it: View::regionGrown): written into the script, to be run with the
      *  numbers of the drag -- the region is never behind what is on the screen  */
     void growRegionTo(const QVector3D& lo, const QVector3D& hi);
-    /*  A model was imported (H180: Open with on a STEP file left the camera framed on the 20 mm region the new script starts with, a close-up of one face): when the region is grown
-     *  to hold the model, the camera is framed again on the settings that arrive with the grown region (frameRegionNext); when the region holds it already, nothing is needed  */
     void frameWhenFitted() { m_frameAfterFit = true; }
     /*  For the guided tour: close or open the first row whose text starts with `prefix` (as the arrow in front of it does), and whether it
      *  is open; whether a section is closed; every section closed or opened; where the arrow in front of the first section is, and the
@@ -228,6 +229,8 @@ public slots:
 
     void setScene(const QString& json);
 
+    void alignPathExtrudeProfiles();
+
     /*  A script has just been opened (its text is in the editor): if the tree of an earlier run of this very text was kept, it is
      *  shown at once, correct, before the script has run -- and the run replaces it  */
     void showCached();
@@ -250,6 +253,8 @@ public slots:
     void toggleSelectedEdit();
     void toggleSelectedLock();
     void toggleSelectedVisible();
+    void applyEyes(const QList<QTreeWidgetItem*>& rows, const QList<bool>& shows);
+    QList<QTreeWidgetItem*> rowsOfKeys(const QStringList& keys) const;
     void toggleSelectedCache();
 
     /*  D: the selected models are deleted from the script (their definitions and the lines that show, hide, edit and
@@ -290,6 +295,9 @@ public slots:
     /*  Selects the item displayed by the given (0-based) statement line,
      *  e.g. after a click on a shape in the viewport */
     void selectByLine(int line0);
+    bool canSelectUp() const;
+    bool selectUp();
+    void selectByClick(int line0, QVector3D at);
 
     /*  Ctrl+click on a shape in the viewport: the model displayed by that line joins the selection, or leaves it
      *  when it is in it  */
@@ -310,7 +318,7 @@ public slots:
      *  "toggle" (the point displayed by the line: a corner becomes a spline point and the other way).  `line0` is the 0-based line that displays
      *  the model.  Both are edits of the script; pointEditDone says which line displays the new point (-1 when none)
      */
-    void editPoints(const QString& op, int line0, const QVector3D& press, const QVector3D& at, int index = -1);
+    void editPoints(const QString& op, int line0, const QVector3D& press, const QVector3D& at, int index = -1, const QList<int>& indices = QList<int>(), const QList<QVector3D>& places = QList<QVector3D>());
 
     /*  A selection rectangle drawn in the viewport: the models displayed by these lines are the selection
      *  (with `add`, they join the selection that there is)  */
@@ -376,17 +384,19 @@ signals:
      *  undoable step  */
     void editScriptLive(QList<TextEdit> edits, QString description);
 
-    /*  The same, for an edit that the viewport has made itself already (a shape put away or back for the eye of its row, H208): the text is written and the script is NOT run for it  */
     void editScriptSilent(QList<TextEdit> edits, QString description);
 
     /*  The region was written into the script after an import (frameWhenFitted): the camera is to be framed on the settings that arrive with it  */
     void frameRegionNext();
 
-    /*  Run the script again (nothing in its text changed)  */
+    /*  The region line was fitted to the models and written without a run: the viewport takes the new region  */
+    void regionFitted(QVector3D min, QVector3D max);
+
+    /*  Run again (nothing in its text changed)  */
     void rerunRequested();
 
     /*  Highlight the shapes displayed by these (0-based) lines  */
-    void highlightLines(QList<int> lines0);
+    void highlightLines(QList<int> lines0, QList<int> parts=QList<int>());
     /*  An edit of the script was followed by the tree before it was run: every (0-based) line of the old text is moved[line] now, or -1
      *  when it is gone.  The viewport's shapes know the lines they were made on only from a run: they are told  */
     void sourceLinesMoved(QVector<int> moved);
@@ -491,12 +501,6 @@ protected:
      *  the number of lines of each.  False, with the reason, when a call cannot be rewritten  */
     bool wireStage(const Rewire& w, QStringList& lines, QStringList* targets, QHash<QString, int>* newLength, QString* why) const;
     void wireDropGone(QStringList& lines, QVector<int>& origin) const;
-    /*  A shadow cannot be above its original.  The tree gives a model its row under the FIRST statement that uses it (the original);
-     *  every later use is a shadow.  Whatever an edit does -- a copy or a moved shadow dropped above the original, a statement that holds
-     *  a shadow moved above it, the original moved below -- a shadow that would then come first is found in the tree the edit is
-     *  predicted to give (ownershipFlips), and ONE message lists them all (confirmFlips): the row would move to the first use and the
-     *  old place would show a reference.  That is the easy fix, and it is what is done unless the user cancels (or has asked for it
-     *  always, with "do not show again")  */
     struct Flip { QString model, from, to; bool added = false; };
     QList<Flip> ownershipFlips(const QJsonObject& predicted) const;
     bool confirmFlips(const QList<Flip>& flips);
@@ -508,6 +512,7 @@ protected:
     void insertAmong(const QList<QJsonObject>& models, const QJsonObject& parent, const QString& relative, bool after, bool copy);
     QList<QJsonObject> m_dropModels;
     QHash<QString, int> m_dragSourceLine;                // (model key -> the line of the statement it is dragged out of)
+    QJsonObject m_dragSourceStmt;
     bool m_dragShadow = false;                           // (the drag began on a shadow row)
     bool m_dropShadow = false;
     /*  The definition of a variable as a statement on `line` (1-based) sees it  */
@@ -614,7 +619,6 @@ protected:
      *  and the tree waits for the run, as it always did  */
     bool editFollowed(const QList<TextEdit>& edits, const QString& what,
                       const std::function<void(QJsonObject&, const QVector<int>&)>& patch, bool silent = false);
-    /*  (H208) `bool(line0, show)`: the viewport puts the shape of the statement on that line away or back at once; false when it cannot -- the eye is a run of the script then  */
     std::function<bool(int, bool)> m_fastVisible;
     /*  The tree of the last run of a text is kept (by the text's md5 and by the program and library that made it): the next time the
      *  text is opened, the tree is there at once, before the script has run  */
@@ -625,13 +629,15 @@ protected:
 
     /*  Actions (all become script edits)  */
     void toggleVisible(const QJsonObject& it);
+    void showClicked(QTreeWidgetItem* row);
     /*  Shows (or hides) all these models in one edit of the script (the eye of a "boundary conditions" row)  */
     void setVisibleAll(const QList<QJsonObject>& models, bool show);
     void reimport(const QJsonObject& it);
     void importMenu(const QJsonObject& it, const QPoint& global);
     /*  The edit raising the import call's rev= (false if it cannot be found)  */
     bool reimportEdit(const QJsonObject& it, QList<TextEdit>& edits);
-    void showPart(const QJsonObject& imp, int part);
+    /*  `select` false: the part is shown without the selection moving to the row it adds (the key and the eye of the import row act on all its parts and the import row stays the selected one -- also when a part is added later, after the run that the one before it started)  */
+    void showPart(const QJsonObject& imp, int part, bool select = true);
     void switchPart(const QJsonObject& imp, int part);
     void showOtherPart(const QJsonObject& imp, int part);
     /*  The item whose gizmo a part row edits: the part's variable's item
@@ -683,7 +689,6 @@ protected:
     /*  A click on a placement row that is not written (or the number of the gizmo of a model that has none): the model is made ready for its gizmo, and the argument is selected
      *  in the code once the script has run  */
     void writePlacement(const QJsonObject& target, const QString& argument);
-    // The position of a body made of points (H151): the argument `position=` is written into its call by the click on its dimmed row, and kept in step with its points after every run
     void writeBodyPosition(const QJsonObject& body);
     void scheduleBodyPositions();
     void applyBodyPositions();
@@ -727,7 +732,7 @@ protected:
      *  a little room (the line is added when the script has none).  The region only grows.  Off (auto_scale=False): it is what is written  */
     void fitRegion();
     /*  The call that sets the region, written with the six numbers `text` (low x y z, high x y z)  */
-    void writeRegion(const QStringList& text, const double nlo[3], const double nhi[3]);
+    void writeRegion(const QStringList& text, const double nlo[3], const double nhi[3], bool silent = false);
     QString m_lastRegionEdit;
     bool m_regionFitted = false;       // (the first scene of a file has been seen: from then on the region may also shrink)
     bool m_frameAfterFit = false;      // (a model was imported and the camera is framed again once the region has been fitted to it: frameWhenFitted)
@@ -786,6 +791,8 @@ protected:
     bool fromSelection(const QString& primitive) const;
     /*  The (0-based) lines that show the selected rows, for highlighting them in the viewport  */
     QList<int> selectedLines() const;
+    QList<int> withParts(const QList<int>& lines, QList<int>* madeOf=nullptr) const;
+    void lightSelected();
     QList<int> rowLines(QTreeWidgetItem* row) const;
     /*  The row of the model displayed by a line  */
     QTreeWidgetItem* rowForLine(int line0) const;
@@ -803,7 +810,6 @@ protected:
     void noteLockedInMulti(bool warn);
     void warnLockedMultiSelect();
     void prepareSelection();
-    /*  The extrusions of the scene that are shown and have no numbers for the pull of their ends yet: they are given them after every run, selected or not (H125)  */
     QList<QJsonObject> extrusionsToPrepare() const;
     void updateProvisional();
     void updateFieldView();
@@ -826,6 +832,15 @@ protected:
     QStringList m_reselect;                   // (keys to select once the run that named some expressions is done)
     int m_reselectTries = 0;
     QElapsedTimer m_editClock;
+    QString m_alignedMd5;
+    struct PendingCornerSet { int line0; QList<int> indices; QList<QVector3D> places; };
+    QList<PendingCornerSet> m_cornerSetsWaiting;
+    bool m_cornerSetsReplaying = false;
+    bool m_cornerSetsFailed = false;
+    bool m_cornerSetsScheduled = false;
+    int m_cornerSetsTries = 0;
+    void scheduleCornerSets();
+    void replayCornerSets();
     QTimer m_prepareTimer;
 
     /*  The keys of the selected rows in the order they were selected; the modifiers of the last mouse click on the
@@ -906,7 +921,7 @@ protected:
     bool m_autoDeleted = false;         // (deleteItems wrote the removal of an edge that was lost)
     QHash<int, QString> m_cacheStates;
     QString m_selectedKey;
-    QString m_lastPointVar;                         // (the point the user used last -- selected -- : a point made by a surface drag takes its type: the user, 2026-11-03, H76)
+    QString m_lastPointVar;
     QHash<QString, bool> m_expandState;   // user's expand / collapse, by row key
     std::function<QString()> m_fileKey;
     QTimer m_expandSaveTimer;             // (what is collapsed is written a moment after it was changed)
@@ -960,7 +975,7 @@ protected:
      *  answered (move_check: the problems and the statements that have to go along), `along` their labels.  True: move them along; false: leave the script as it is  */
     bool confirmPythonMove(const QString& what, const QJsonObject& check, const QStringList& along);
     QJsonObject m_dragPython;                   // (the block being dragged; empty: the drag is of models)
-    QJsonObject m_dragResult;                   // (H103: the analysis whose property is being dragged out of its drawer)
+    QJsonObject m_dragResult;
     QString m_dragResultName;                   // (... and the property)
     bool m_dragResultOn = false;                // (an entry of a drawer is being dragged into the tree)
     bool m_insertSet = false;
@@ -971,7 +986,7 @@ protected:
     void openProperties(QTreeWidgetItem* row, const QPoint& global);
     void addProperty(const QJsonObject& item, const QString& property);
     void addPropertyAt(const QJsonObject& item, const QString& property, int atLine);       // (the same, written before a line of the script; -1: below the analysis)
-    void beginResultDrag(const QJsonObject& item, const QString& property, const QPoint& global);       // (H103: an entry of the property drawer is dragged into the tree)
+    void beginResultDrag(const QJsonObject& item, const QString& property, const QPoint& global);
     void moveResultDrag(const QPoint& global);
     void finishResultDrag(const QPoint& global);
     void dropResult(const QJsonObject& item, const QString& property, QTreeWidgetItem* over, int at);
@@ -982,7 +997,7 @@ protected:
     void showPropertyTab(QTreeWidgetItem* row);
     void placePropertyTab();
     void hidePropertyTab();
-    void applyPropertyGutter();         // (a window of its own: a gutter at the right of the panel for the tab of the properties, so that it covers no button, H194)
+    void applyPropertyGutter();
     bool m_showOnly = false;                    // (a step of the tour: only the rows it is about are open)
     QStringList m_showOnlyOpen;
     void applyShowOnly();

@@ -101,8 +101,6 @@ bool TetThermalProblem::prepare(std::string& error)
     run_progress::Task task("meshing");
     task.set(0.0, "meshing the part");
     auto mesh = std::make_shared<TetMesh>();
-    // (a shape that is symmetric about a plane through the middle of its region is meshed on one side of the plane and mirrored: the mesh of a symmetric problem
-    // is then exactly symmetric, and so are the temperature and the design on it -- a lattice cut by the shape cannot be, see meshShapeMirrored; meshShape does it itself since H226)
     if (m_given) *mesh = *m_given;      // (a mesh the user made: the elements are theirs, see setMesh)
     else if (!meshShape(m_shape, m_lo, m_hi, m_h, *mesh, error)) return false;
     task.set(0.5, "resolving the boundary conditions");
@@ -626,7 +624,6 @@ bool TetThermalProblem::solve(int maxIterations, double tolerance, std::string& 
     res->elementStress.resize(nt);
     for (size_t t = 0; t < nt; ++t)
         res->elementStress[t] = {float(flux[t].x()), float(flux[t].y()), float(flux[t].z()), float(flux[t].norm()), 0.0f, 0.0f, 0.0f};
-    // (the flux at the nodes: the plane through the fluxes of the elements round each node, taken at the node, not their average -- see patchRecovery, H199)
     std::vector<double> elementFlux(nt * 3), nodalFlux;
     for (size_t t = 0; t < nt; ++t)
         for (size_t a = 0; a < 3; ++a) elementFlux[t * 3 + a] = flux[t][Eigen::Index(a)];

@@ -35,7 +35,7 @@ C++-defined shapes). It descends from **libfive**, Matt Keeter's kernel for impl
 | `src/oracle` | *Oracles*: nodes of a tree that are evaluated by code instead of by arithmetic (fitted surfaces, meshes, FEA results, data fields), with per-point memoisation |
 | `src/solve` | The small solver that turns a drag in the viewport into changes of `var()` numbers |
 | `src/step` | STEP: parser, assembly structure, geometry, per-face reconstruction, B-spline fitting, **reconstruction to CSG**, units, and the exact **tessellator** (see below) |
-| `src/mesh_import` | STL/OBJ/PLY/3MF/glTF → cleaned triangles → exact signed-distance oracle (spatial search structure, generalised winding numbers) |
+| `src/mesh_import` | STL/OBJ/PLY/3MF/glTF/FBX/OFF/DXF → cleaned triangles → exact signed-distance oracle (spatial search structure, generalised winding numbers) |
 | `src/fields` | Field oracles: distance to curves, wall thickness, curvature, scattered data, noise |
 | `src/lattice` | Graph lattices (beams along a graph) |
 | `src/fea` | The finite-element solvers: voxel hexahedra, body-fitted **tetrahedral meshing** (isosurface stuffing), static, modal and thermal analysis, topology optimisation, multigrid and PCG |
@@ -434,7 +434,7 @@ as the script built it (`Shape::built_tree`), not of the optimized one: the opti
 run in the order of operands. A mesh an oracle holds is keyed by the surface, not by the order the mesher wrote it
 in (`meshContentKey`: each triangle from its smallest corner, the triangles sorted). `render_cache_key()` shows the key. When anything about the math
 changes the key is another one: a miss, the usual progressive render, and the new mesh is kept. The folder is
-limited to 2 GB (`FIELDES_RENDER_CACHE_MB`), the least recently used files first out (a mesh that is read back counts as used again); a mesh is tied to the build that made it (the key holds the time of the executable and of the Python library, `fieldesBuildKey`): the first start of another build deletes the meshes of the one before, and 20 s after a start and every six hours the program deletes the meshes that no recently opened file still holds (`fieldesSweepRenderCache`, by `owners.idx`: which file was open when a mesh was kept); `Settings → Clear the caches` empties it (and the field cache).
+limited to 2 GB (`FIELDES_RENDER_CACHE_MB`), the least recently used files first out (a mesh that is read back counts as used again); a mesh is tied to the build that made it (the key holds the time of the executable and of the Python library, `fieldesBuildKey`): the first start of another build deletes the meshes of the one before, and 20 s after a start and every six hours the program deletes the meshes that no recently opened file still holds (`fieldesSweepRenderCache`, by `owners.idx`: which file was open when a mesh was kept); `Settings → Clear caches` empties it (and the field cache).
 The model tree's cache button writes and deletes the opt-out line `x = render_cache(x, False)` under the shape's definition
 (under its `handles()` call) like every other button of the tree (`ScenePanel::toggleCache`; the script
 parser records the line as `cache_off`, an explicit `render_cache(x)` as `cache`).
@@ -475,7 +475,7 @@ quiet)` from `setScene`).
 recorded by the scene parser as `locked`, so toggling the way of editing (the gizmo mode, which the tree keeps by the name of the model, or `handles`) and the lock
 never write each other's calls. `ScenePanel::applyModes` and `applyLock` build one edit for all the selected models.
 
-The right-click in the viewport opens a menu (`View::showSurfaceMenu` on a model: Primitives, Parametric shapes, Operations (`View::fillOperationsMenu`), the quick operations, and Select Surface, which opens
+The right-click in the viewport opens a menu (`View::showSurfaceMenu` on a model: Primitives, Parametric shapes, Operations (`View::fillOperationsMenu`), the quick operations, and Select surface, which opens
 `View::showSelectMenu`; `View::showEmptyMenu` on empty space: Primitives -- the basic 3D shape / 2D shape / 1D shape / point / surface / field, `menu_catalog.BASIC` --, Parametric shapes (the rest of the shapes) and Operations). Select emits `surfaceSelectRequested`;
 `ScenePanel::addSurfaceSelection` writes the call into the script as an edit, so the selection is code like everything else (and selects the new model).
 A `SurfaceSelection` displays itself through `_display()`: the part it was picked on, coloured by `patch - whole`
@@ -640,7 +640,7 @@ their defaults.
 | File | Where | Holds |
 |---|---|---|
 | `<name>.step.fieldes-cache.py` and `.fieldes-cache.trees/` | next to each imported STEP file | the import cache; safe to delete |
-| `field-cache/<key>.fdtree`, `.fdfield` | FielDes's cache folder (beside the render cache) | the field cache; safe to delete (Settings → Clear the caches) |
+| `field-cache/<key>.fdtree`, `.fdfield` | FielDes's cache folder (beside the render cache) | the field cache; safe to delete (Settings → Clear caches) |
 | `<name>.step.fieldes-tessellation/` | next to a STEP file imported with `tessellate` (or tessellated parts of `import_model`) | its tessellation (`meta.json`, one `.mesh` per solid); safe to delete |
 | autosave | the script's own file, every 5 s once it has a name | your script |
 | settings | the usual per-user location (`QSettings`: `FielDes`) | window, splitter, recent files, shortcuts, and per app (`apps/<id>/...`) the values last chosen |

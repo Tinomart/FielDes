@@ -1,5 +1,5 @@
 '''
-Checks of the faces of a body of points (H164): they are made of the points at every run (see morph_faces), follow every edit, and a part of the body far from an edit keeps the faces it had.  Library checks, no window.
+Checks of the faces of a body of points: they are made of the points at every run (see morph_faces), follow every edit, and a part of the body far from an edit keeps the faces it had.  Library checks, no window.
 Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/ (not with -I).
 '''
 import math
@@ -102,7 +102,6 @@ def many_points():
 
 
 def repair():
-    # a sliver: the long edge of two triangles with a corner of 157 degrees (the point 2 is almost on the edge 0 - 1) is flipped to the edge 2 - 3 (the faces of a thin horn, H170)
     places = [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (2.0, 0.4, 0.0), (2.0, -1.5, 0.1)]
     flipped = M._slivers_flipped([(0, 1, 2), (1, 0, 3)], places)
     check('a triangle with a corner of 157 degrees: its long edge is flipped (both faces now have the points 2 and 3)', all(2 in f and 3 in f for f in flipped) and len(flipped) == 2, flipped)
@@ -134,7 +133,7 @@ def same_faces(a, b):
 
 
 def function_of_the_points():
-    ''' H171 (the user, 2026-11-11): "The face is deterministic always and is exactly what it would be when you run the code fresh.  Otherwise the user works on something closes and opens their file and it is completely different".  The faces of a run
+    ''' "The face is deterministic always and is exactly what it would be when you run the code fresh.  Otherwise the user works on something closes and opens their file and it is completely different".  The faces of a run
         are the faces its points make by themselves whatever the runs before were: a point pressed out on one side, deleted, and a new point pressed out on the other side was given the faces of the first (joined to its neighbours through the body) '''
     pts = sphere_points(20)
     e = (14.0, 0.5, 0.5)
@@ -158,7 +157,7 @@ def function_of_the_points():
 
 
 def deleting_a_point():
-    ''' H171: the faces are healed when a point is deleted -- the hole is closed by faces of points that are near each other, never by a fan from whichever point comes first, and the faces that are left never pass through each other '''
+    ''' The faces are healed when a point is deleted -- the hole is closed by faces of points that are near each other, never by a fan from whichever point comes first, and the faces that are left never pass through each other '''
     pts = sphere_points(24)
     faces = [tuple(x) for x in M._default_faces('morph_body', pts)]
     longest = max(math.dist(pts[face[k]], pts[face[(k + 1) % len(face)]]) for face in faces for k in range(len(face)))

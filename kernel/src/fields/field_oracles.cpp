@@ -35,7 +35,6 @@ namespace {
 
 enum Kind { GRADIENT, THICKNESS, CURVATURE };
 
-// (FIELDES_ORACLE_TIMING=1: where the time of a field of this file goes, written to stderr -- H214, the measurement before the fix)
 bool timingOn()
 {
     static const bool on = std::getenv("FIELDES_ORACLE_TIMING") != nullptr;
@@ -142,9 +141,6 @@ public:
     }
 
 private:
-    // (every free variable of the tree, at zero until the evaluator that holds this oracle says what it is)
-    // (every free variable of the shape, at zero until the evaluator that holds this oracle says what it is: the ones the shape's own deck holds.  They were found by flattening the tree and walking
-    // every node of it, twice for every oracle an evaluator made -- for an imported part that did not end in a minute: H214, measured with FIELDES_ORACLE_TIMING)
     static std::map<Tree::Id, float> varsOf(const std::shared_ptr<Deck>& deck)
     {
         Stopwatch w;
@@ -288,7 +284,6 @@ private:
             if (going.empty()) break;
             if (timingOn() && (round == 5 || round == 10 || round == 20 || round == 40 || round == 80 || round == 160 || round == 320))
             {
-                // (H214: how many rays are still marching, and how many of them creep at the least step -- grazing a surface -- at this round)
                 double least = 1e30;
                 size_t atLeast = 0;
                 for (size_t r : going)

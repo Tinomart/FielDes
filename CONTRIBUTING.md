@@ -2,6 +2,14 @@
 
 Thanks for looking. FielDes is a young program, so reports of what does not work are as valuable as patches.
 
+## One code base: where a change goes
+
+FielDes is the core. [FielDev](https://github.com/FieldDrivenAssets/FielDev), for game and CGI asset creation, is forked from it, and the two are maintained as one.
+
+- A fix or change to anything FielDes has (the kernel, the Python library, the application and their documents) is made **in FielDes** and reaches FielDev by
+  merging FielDes into it. Send it to FielDes, also when you found the problem in FielDev.
+- Only what FielDes does not have (the asset creation features) is changed in FielDev.
+
 ## Reporting a problem
 
 Include:

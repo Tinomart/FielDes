@@ -130,21 +130,6 @@ def takes_mesh(fn):
     return fn
 
 
-# H225 (the user, 2026-11-15: "The threshold of when elements are removed ... sound like something that should be an argument that the user can choose to have an active choice between less odd elements or more
-# surface conformity"): the argument `surface_fit` of the meshing and analysis functions.  A mesh cut from a lattice has odd elements near the surface, and the mender decides which of them go: a tetrahedron whose
-# mean ratio is under `poor` is swapped, collapsed or split, and a collapse of the skin is allowed while the surface stays within a tolerance (a fraction of the element size).  Measured on the real bracket at 3 mm
-# (python tests/internal/surface_fit_checks.py and the probes of the worklist line H225): the higher the threshold, the better the bulk of the mesh (the tetrahedra at the 0.1 percentile of the mean ratio 0.52, 0.60, 0.64 for
-# a threshold of 0.5, 0.6, 0.7), the coarser the skin (26.0, 25.4 and 24.0 thousand boundary faces) and the longer the mesh takes (6.2, 6.6 and 7.2 s).  The edge pass has two limits of its own -- the poorest tetrahedron
-# and the smallest dihedral angle that a move of a node onto an edge may leave -- which trade the number of faces that lean away from the surface for the worst tetrahedron.  The number of the
-# argument sets the four numbers together; the kernel holds them while a mesh is made.  (floor, sliver degrees, surface tolerance, mender poor)
-# H225, SECOND VERSION (the user, 2026-11-15, capitals: "I ASKED FOR AN ARGUEMTN THAT LETS THE FUCKING USER DETERMINE THIS SO WE DONT SET IT ARBITRARILY"; the first version had three WORDS with numbers of mine): the argument is
-# a NUMBER from 0 to 1 that the user types, 0.5 the default (what the mesher has always done).  Towards 0 the mesher keeps fewer odd elements and lets the skin stand farther from the exact surface; towards 1 it keeps
-# the surface and lets odd elements stay.  The number sets the four limits together, by straight lines between the three values they have at 0, 0.5 and 1 (the table is in docs/analysis.md):
-#                               at 0     at 0.5 (default)   at 1
-#   floor   (the poorest tetrahedron a move of a node onto an edge may leave, mean ratio)   0.15     0.15      0.03
-#   sliver  (the smallest dihedral angle such a move may leave, degrees)                    10       10        2
-#   skin    (how far the skin may stand off the exact surface, a fraction of the element)  0.12     0.06      0.02
-#   poor    (the mender works on every tetrahedron under this mean ratio)                  0.70     0.60      0.50
 FIT_DEFAULT = 0.5
 _FIT_ANCHORS = ((0.15, 10.0, 0.12, 0.70), (0.15, 10.0, 0.06, 0.60), (0.03, 2.0, 0.02, 0.50))        # (floor, sliver degrees, surface tolerance, mender poor) at 0, 0.5 and 1
 
@@ -196,10 +181,6 @@ def _set_limits(fit):
     fn(*fit_limits(fit))
 
 
-# H226 (the user, 2026-11-16: "this should certainly be an argument for each meshing that can turn it off. But I would definitely have it on by default"): the argument `symmetry` of the meshing and analysis functions.  A part that is
-# symmetric about a plane through the middle of its box is meshed as the mirror image of a half, so that its mesh is symmetric too (a lattice cut by a shape cannot be: the cut of a square goes along the diagonal through its
-# lowest-numbered vertex, and a mirror reverses the numbers).  The decision is made in the kernel, in the one function every tetrahedral mesh passes through (meshShape); this is what the argument says to it, as the bit set of
-# the planes it may mirror about.  The words are those of the symmetry of topology_optimization: 'auto' (the default), None, and the axes
 SYMMETRY_ALL = 7
 _AXIS_BITS = {'x': 1, 'y': 2, 'z': 4}
 _symmetry_stack = [SYMMETRY_ALL]

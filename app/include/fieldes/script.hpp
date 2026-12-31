@@ -229,8 +229,6 @@ protected:
     bool goToDefinition(const QString& name, int fromLine, const QString& owner=QString());
     int findDefinitionLine(const QString& name, int fromLine, bool onlyDefs=false) const;
     bool resolvable(const QString& name, const QString& owner);
-    // The identifier in front of the dot ("*" for "(a + b).max"); for a name that may be the keyword of a call (after "(" or ",", or first on its line, and followed by "="): "@line:column" -- the
-    // resolver finds in the syntax tree whether it is one and whose parameter it names (H216)
     static QString ownerBefore(const QString& line, int wordStart, int blockNumber = -1);
     bool handleMultiCursorKey(QKeyEvent* e);
     int indentOf(const QTextBlock& b) const;
@@ -265,6 +263,7 @@ protected:
     int m_holeFirst = -1, m_holeLast = -1;          // (the lines the completed call is on: the placeholders are given up when the cursor leaves them)
     Support m_support;
     bool nextHole();
+    bool fillPlaceholder(QKeyEvent* e);
     Breakpoint makeBreakpoint(const QTextBlock& block) const;
     void trackBreakpoints(int position, int removed, int added);
 

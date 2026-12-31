@@ -107,8 +107,6 @@ void CardController::settle(QWidget* card)
     if (to != now) card->move(to.topLeft());
 }
 
-// Every card against every other, until none lies over another (H184, the user, 2026-11-14: "H184 straight up does not work" -- the cards of his picture lay over each other by a few tens of pixels: a card that
-// grew, or was put somewhere by what shows it, after the cards beside it had settled).  A card that is being dragged is the user's and is left where the hand has it
 void CardController::settleAll(QWidget* parent)
 {
     if (!parent) return;
@@ -213,8 +211,6 @@ void CardController::drag(const QPoint& global)
     if (!parent) return;
     const QPoint d = global - m_press;
     const QRect room = parent->rect();
-    // (H184: a card that does not lie over another where the drag began stops at the edge of the others: it slides along an edge it meets, and does not go through it; one that does lie over
-    // another is free to go, so that it can leave)
     const QList<QRect> others = obstaclesOf(m_card);
     const bool bound = !collides(m_start, others);
     if (m_mode == 1)
@@ -241,7 +237,25 @@ void CardController::drag(const QPoint& global)
         if (m_edges & Top) r.setTop(std::min(r.top() + d.y(), r.bottom() - m_min.height() + 1));
         if (m_edges & Bottom) r.setBottom(std::max(r.bottom() + d.y(), r.top() + m_min.height() - 1));
         r = r.intersected(room);
-        if (bound && collides(r, others)) r = m_validRect;          // (a card that is sized grows up to the edge of another and no farther)
+        if (bound && collides(r, others))
+        {
+            QRect ok = m_validRect;
+            const int target[4] = {r.left(), r.right(), r.top(), r.bottom()};
+            for (int side = 0; side < 4; ++side)
+            {
+                for (;;)
+                {
+                    const int now = side == 0 ? ok.left() : side == 1 ? ok.right() : side == 2 ? ok.top() : ok.bottom();
+                    if (now == target[side]) break;
+                    const int next = now + (target[side] > now ? 1 : -1);
+                    QRect t = ok;
+                    if (side == 0) t.setLeft(next); else if (side == 1) t.setRight(next); else if (side == 2) t.setTop(next); else t.setBottom(next);
+                    if (collides(t, others)) break;
+                    ok = t;
+                }
+            }
+            r = ok;
+        }
         m_validRect = r;
         m_card->setGeometry(r);
     }
@@ -251,8 +265,6 @@ void CardController::remember()
 {
     QWidget* parent = m_card->parentWidget();
     if (!parent) return;
-    // (a scripted test never changes the user's settings -- except a test window that has settings of its own, FIELDES_SETTINGS_DIR, an .ini file of the test: the places the cards were left at are part of what
-    // they do, and a card restored over another at the start is a path no test window went by (H184, the user, 2026-11-14))
     if (qEnvironmentVariableIsSet("FIELDES_AUTOMATION") && !qEnvironmentVariableIsSet("FIELDES_SETTINGS_DIR")) return;
     const int fw = std::max(1, parent->width() - m_card->width()), fh = std::max(1, parent->height() - m_card->height());
     m_fx = std::max(0.0, std::min(1.0, double(m_card->x()) / fw));
@@ -366,7 +378,7 @@ bool CardController::eventFilter(QObject* obj, QEvent* e)
     {
         restore();
         tameLabels();           // (the labels that were made after the card was)
-        scheduleSettle();       // (H184: a card that opens where another is opens at the nearest free place)
+        scheduleSettle();
         return false;
     }
     if (obj == m_card && (e->type() == QEvent::Resize || e->type() == QEvent::Move) && m_card->isVisible()) scheduleSettle();       // (it grew, or was put somewhere by what shows it)

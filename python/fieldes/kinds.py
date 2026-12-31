@@ -76,7 +76,6 @@ DOMAIN_OF_FUNCTION = {
     'mesh_tet4': 'mesh', 'mesh_tet10': 'mesh', 'mesh_hex_quanta': 'mesh', 'mesh_hex20_quanta': 'mesh', 'mesh_cartesian': 'mesh', 'mesh_hex_extrusion': 'mesh',
     'mesh_surface_tri': 'mesh', 'mesh_surface_quad': 'mesh',
     'solve': 'custom',
-    # (the Optimization section of the menu, the user, 2026-11-02: "this should be ordered into its own optimization section here, obviously and get different icons")
     'topology_optimization': 'optimization', 'parametric_optimization': 'optimization', 'optimization_condition': 'optimization',
     'keep_below': 'optimization', 'keep_above': 'optimization', 'keep_between': 'optimization', 'minimize': 'optimization', 'maximize': 'optimization',
 }
@@ -157,6 +156,8 @@ def kind_of(value):
             if cls.__name__ in _BY_CLASS:
                 return _BY_CLASS[cls.__name__]
         axes = _axes(value)
+        if axes == 0:
+            return 'field'              # (a number: no x, y or z in it -- not a body: no gizmo, no handles)
         return 'profile' if axes and not axes & 4 else 'solid'
     for cls in type(value).__mro__:
         found = _BY_CLASS.get(cls.__name__)

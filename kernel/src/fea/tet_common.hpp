@@ -65,20 +65,12 @@ struct Assembly
     std::vector<uint32_t> vtStart, vtList;      // each vertex's tetrahedra (CSR)
     Bsr K;
     std::vector<double> inv;                    // per vertex: the inverse of its diagonal block, held directions as identity
-    std::vector<TurnConstraint> turns;          // the restraints of turning (H192): springs on the mean turn of a set of nodes, part of the operator
+    std::vector<TurnConstraint> turns;
     std::vector<double> coords;                 // the nodes' positions, x y z each (for the rigid-body modes of the multigrid; empty = no multigrid)
 };
 
-/*  y += the springs on the turns of the nodes (H192), applied to x: for each constraint 1/2 k (coef . u - target)^2, the matrix k coef coef^T  */
 void addTurnOperator(const Assembly& A, const double* x, double* y);
 
-/*  Values at the nodes from values that are constant in each tetrahedron (a stress, a heat flux): the plane through the values of the elements round a node -- a least-squares fit of a + b.x to
- *  them, weighted by volume, taken AT the node (superconvergent patch recovery, Zienkiewicz and Zhu) -- instead of their average (H199, the user, 2026-11-13: the colours of a result "smeared").  An average
- *  at a node of a surface takes in the deeper elements of the patch, which carry less of a bending stress, and every node does it by its own mix of them: a field that is a plane, as the stress of a
- *  beam is, comes out low and the lower the more deep elements a node has.  The plane gives such a field back exactly, at the surface too.  The patch is two rings of elements -- the node's and its
- *  neighbours' --: one ring keeps the oscillation of the size of an element that a linear tetrahedron's stress has.  A node whose patch cannot fix a plane (fewer than four elements, or all
- *  on a plane) takes its own ring, and last their average; a value never leaves the range of its patch by more than the range itself.
- *  values: `channels` numbers for each tetrahedron (row by row); out: `channels` numbers for each vertex  */
 void patchRecovery(const TetMesh& mesh, const Assembly& A, const std::vector<double>& values, int channels, std::vector<double>& out);
 
 /*  The elements' geometry and the matrix's block pattern  */

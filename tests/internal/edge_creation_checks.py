@@ -1,5 +1,5 @@
 '''
-Checks of the edges that the commands of the right-click menu make (the user, 2026-11-03: a message that an edge was removed came the moment he made the lines along connected edges of a pyramid, and an edge must not be made twice).  Library checks, no window.  Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
+Checks of the edges that the commands of the right-click menu make.  Library checks, no window.  Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''
 import json
 from fieldes import *
@@ -15,7 +15,6 @@ def check(label, ok, extra=''):
         bad.append(label)
 
 
-# --- H110: a lost edge is removed by the tree only when it was found before
 def go(shape):
     return edge_at(shape, (10, 10, 0))
 
@@ -29,7 +28,6 @@ after = go(sphere(12))
 check('the same call on a sphere afterwards is lost', bool(getattr(after, '_lost', None)))
 check('... and it was found before: the tree removes it', getattr(after, '_lost_after_found', None) is True, getattr(after, '_lost_after_found', None))
 
-# --- H110 and H111: the connected edges of the pyramid of his picture, each written once, none a dud
 pyramid_1 = pyramid(0.2, 0.2, position=(-0.1, -1.11, 1.23))
 runner.last_globals = {'pyramid_1': pyramid_1, 'plate': box((20, 20, 20), position=(0, 0, 0))}
 
@@ -69,21 +67,16 @@ def exists(var, point, existing):
 
 check('a click on an edge that a statement has says which statement', exists('plate', (10, 0, 10), [[0, 10, -10], box_places[0], [10, 0, 10]]).get('index') is not None)
 check('a click on an edge that no statement has says nothing', exists('plate', (10, 0, 10), [[0, 10, -10], [-10, 0, 10]]) == {})
-# --- H113: the memory of found edges is of the statement, not of the place it writes (the user, 2026-11-04, his file edge_notdeleted..py: placed the edge, dragged the handles, it got lost, it was not removed).
-# While an edge follows a drag the program writes the place it is at now into the script; the run after that has a place no run found before
 def go_at(shape, near):
     return edge_at(shape, near)
 
 
 found_first = go_at(box((20, 20, 20), position=(0, 0, 0)), (10, 9.7, 5.0))
-check('H113: the call finds its edge at a place a little off the one it writes', not getattr(found_first, '_lost', None))
+check('the call finds its edge at a place a little off the one it writes', not getattr(found_first, '_lost', None))
 lost_after_rewrite = go_at(sphere(12), (10.0, 10.0, 5.2))
-check('H113: lost at the place the program wrote for it (a place no run found before): it is lost', bool(getattr(lost_after_rewrite, '_lost', None)))
-check('H113: ... and it was found before by this statement: the tree removes it', getattr(lost_after_rewrite, '_lost_after_found', None) is True, getattr(lost_after_rewrite, '_lost_after_found', None))
+check('lost at the place the program wrote for it (a place no run found before): it is lost', bool(getattr(lost_after_rewrite, '_lost', None)))
+check('... and it was found before by this statement: the tree removes it', getattr(lost_after_rewrite, '_lost_after_found', None) is True, getattr(lost_after_rewrite, '_lost_after_found', None))
 
-# --- H113 again (measured in the library and in the window, 2026-11-04): selecting a shape writes a handles(...) line above the call, so the call stands on another line, and the edge lost after that counted as
-# 'never found' and stayed in the script.  The statement is its function and the name it gives its result, and the place it writes must be where the edge was last found.  Run the way the program runs a
-# script: the file is called <file> and its text is runner.running_source
 SCRIPT = '''from fieldes import *
 {pad}s = sphere(2.5, position=(0.512616, -6, 1.6))
 c = cylinder(2.5, 5, position=({cx}, {cy}, {cz} + 2.5))
@@ -104,16 +97,13 @@ def as_the_program_runs(pad, cylinder_at, near=(0.012616, -6.0, 4.0494897)):
 
 
 placed = as_the_program_runs(0, (2.512616, -6.0, 2.0))
-check('H113: a sphere minus a cylinder, the edge placed on their intersection: found', not getattr(placed, '_lost', None))
+check('a sphere minus a cylinder, the edge placed on their intersection: found', not getattr(placed, '_lost', None))
 moved = as_the_program_runs(2, (2.51262, -3.0, -1.1))
-check('H113: the cylinder moved away and two lines written above the call: the edge is lost', bool(getattr(moved, '_lost', None)))
-check('H113: ... it is the same statement on another line, so the tree removes it', getattr(moved, '_lost_after_found', None) is True, getattr(moved, '_lost_after_found', None))
+check('the cylinder moved away and two lines written above the call: the edge is lost', bool(getattr(moved, '_lost', None)))
+check('... it is the same statement on another line, so the tree removes it', getattr(moved, '_lost_after_found', None) is True, getattr(moved, '_lost_after_found', None))
 elsewhere = as_the_program_runs(0, (2.51262, -3.0, -1.1), near=(5.0, 5.0, 5.0))
-check('H113: an edge of that name at another place, that never was found there, is left alone', bool(getattr(elsewhere, '_lost', None)) and getattr(elsewhere, '_lost_after_found', None) is False, getattr(elsewhere, '_lost_after_found', None))
+check('an edge of that name at another place, that never was found there, is left alone', bool(getattr(elsewhere, '_lost', None)) and getattr(elsewhere, '_lost_after_found', None) is False, getattr(elsewhere, '_lost_after_found', None))
 
-# --- E2 (measured in the window and in the library, 2026-11-04): the two faces of an edge are the biggest two that turn against each other, not a cluster of samples that straddle the crease -- at the rim of the dent
-# of a sphere in a cylinder the search found the sphere (35 samples), the cylinder (25) and a straddling cluster (12) whose normal turns most against the cylinder's, took that one for the second face, and the trace
-# of the edge that started from it was lost at once
 from fieldes.stdlib import features as F
 dent = difference(cylinder(10, 40, position=(0, 0, 20)), sphere(14.8548, position=(8, 0, 20)))          # (a model stands by its position, its middle: the cylinder is from z = 0 to z = 40)
 _near, _scale, _size, _values = F._prepare(dent, (6.9512, -7.1887, 28.259), None, None, 'edge_at')

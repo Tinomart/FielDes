@@ -410,10 +410,6 @@ bool runDensityDesign(const TetMesh& mesh, const std::vector<double>& vol, doubl
                 if (!(vals[a] < 0)) startVals[a] = 0.0f;
         }
     }
-    // H159 (the user's report, 2026-11-08, "Grow topology optimization seemingly broken ... it grows to over 200% volume at the first optimization step, when the restriction is 40%"; his picture: "material 236.9 % of
-    // the part" at iteration 1): the elements outside the part each start with 0.02, and a design space round a thin part holds many times the part's volume, so the skin alone was more material than the
-    // design may have.  What lies outside starts with no more than a tenth of what the part itself starts with, in all of it: 0.02 where that is less than that, less where there is a lot of it (never under
-    // 0.001: material put in nothing grows only where the neighbours' strain says so)
     double outsideStart = 0.02;
     if (grown && s.startField.is_valid() == false)
     {
@@ -954,12 +950,6 @@ bool runDensityDesign(const TetMesh& mesh, const std::vector<double>& vol, doubl
     {
         if (best.valid) x = best.x;
         physical(x, xPhys);
-        // H160 (the user, 2026-11-08, his rifle: every iteration clean and the result torn into pieces; 2026-11-09, again: "THERE IS STILL RANDOM BULLSHIT GARBAGE OUTSIDE" -- MEASURED on the design given back: the surface of its
-        // density had 8 connected pieces, the part and seven islands of 270 to 4 triangles).  The loose-material rule only pushes a piece down by one move per iteration, so the design given back still holds scraps, and
-        // what no support holds carries nothing: it is taken out of the design that is given back.  WHICH material is held has to be asked of the set the design IS -- the part is where the NODAL density is above the level
-        // that gives the volume of the design (TetProblem::cutThreshold) --, not of the elements above 0.3: two elements that share a face are two pieces of that set where the nodal average of the neck between them lies below
-        // the level, and the old test, made on the elements, called them one part and left the island.  So: the level, the tetrahedra that hold a point above it, two of them joined when the face between them does, held
-        // when joined to a tetrahedron that holds a support; the rest is taken out, and since the nodal averages change with it the test is made again until nothing more goes
         if (!supported.empty())
         {
             static const int cornerOf[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};

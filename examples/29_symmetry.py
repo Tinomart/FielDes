@@ -77,9 +77,9 @@ leg_path_p4 = point(
 )
 leg_path_p4
 leg_path_p5 = point(
-    position=(var(14.3), var(12.5), var(35.5)),
+    position=(var(14.3), var(12.5), var(35)),
     rotation=(var(0), var(0), var(0)),
-    scale=(var(1.3), var(1.3), var(1.3)),
+    scale=(var(1), var(1), var(1)),
 )
 leg_path_p5
 leg_path = spline(

@@ -80,13 +80,6 @@ def body():
     check('morph_body: inside at the middle', inside(blob, (20, 15, 10)))
     through = [abs(evaluate(blob, [c])[0]) for c in corners((0, 0, 0), (40, 30, 20))]
     check('morph_body: the surface goes THROUGH its spline points (the field is 0 at each of the eight corners of its box)', inside(cube, (1, 1, 1)) and max(through) < 0.3, max(through))
-    # (a surface that is smooth in all directions through the eight corners of a box bulges between them: the middle of the face x = 40 is inside the body, by 3.8 now that the faces meet in one tangent
-    # plane along their edges, by 2.9 when they only did at the points; a flat face would be 0, a sphere through the corners 14.7)
-    # (2026-11-10: the patches cross a face at constant speed -- the arc speed of the way across -- and the edges leave a spline point with the length of the chord, so that the cage edges show no ridge: the pillow is 8.4 on this box, was 3.8 -- 5.0;
-    # a sphere through the eight corners is 14.7 and a flat face 0; 2026-11-10 night, H170: the handle of an edge is 0.42 of the chord, not a third -- it is what a curve that turns 110 degrees wants, and it took the creases
-    # of the horn and of the dragged bodies down -- and the pillow is 9.4 on this box; 2026-11-10, H170: the surface is made from its edges, a patch crosses a face at the speed of the arc and bends as the edges beside it do, and the pillow
-    # is 10.4 on this box -- still short of a sphere through the corners, 14.7)
-    # (2026-11-10 night, H170: the surface is the limit of a Catmull-Clark subdivision through the points, the algorithm that was seen to be beautiful: the pillow is 12.7 on this box, between a flat face and the sphere through the corners, 14.7)
     check('morph_body: a spline surface bulges out between its points (the middle of a face is inside the body by more than 1 and less than the 14.7 of a sphere through the corners)', -14.7 < evaluate(blob, [(40, 15, 10)])[0] < -1.0, evaluate(blob, [(40, 15, 10)])[0])
     mostly_sharp = morph_body([point(position=c, smooth=(i == 7)) for i, c in enumerate(corners((0, 0, 0), (40, 30, 20)))])
     check('morph_body: the points that say smooth=False are corners (the corner at the origin is sharp) and the one that says smooth=True is a spline point the surface goes through',
@@ -98,8 +91,6 @@ def body():
 
 
 def symmetric_and_drawn():
-    # the default body of a box is as round on one side as on the other (the user, 2026-10-29: "the morph body is not symmetrical like it should be"): the field at a place and at its mirror image
-    # in each of the three middle planes is the same
     import random
     pts = [point(position=c) for c in corners((0, 0, 0), (40, 30, 20))]
     blob = morph_body(pts)
@@ -110,9 +101,6 @@ def symmetric_and_drawn():
         a = _tree_values(blob, [(x, y, z), (40 - x, y, z), (x, 30 - y, z), (x, y, 20 - z)])
         worst = max(worst, abs(a[0] - a[1]), abs(a[0] - a[2]), abs(a[0] - a[3]))
     check('morph_body of a box: the field is the same at a place and at its mirror image in each middle plane (the largest difference %.2g)' % worst, worst < 1e-3)
-    # what is drawn (H170, 2026-11-10: the limit of a Catmull-Clark subdivision of control points made from the points, see the module): the control points as expressions of the points' numbers, every vertex as a sum of control
-    # points times weights, and the triangles -- the viewport shades every triangle flat, so the six faces of the cube are drawn in n pieces to an edge, n an even number (32 at the default resolution):
-    # 6 n^2 + 2 vertices, 12 n^2 triangles
     from fieldes.stdlib import morph as morph_module
     vertices = len(blob._morph_vstart) - 1
     n = int(round(math.sqrt(len(blob._morph_tris) / 12.0)))
@@ -150,8 +138,6 @@ def spheres():
 
 
 def sphere_strength():
-    # The sphere point makes a STRONG radius, as a round corner of a profile does (the user, 2026-11-02: "I want it to straight up make a strong radius, just like it does in a profile. Not to be a subtle tiny
-    # rounding, that doesnt even seem to get affected with the influence"): measured along the diagonal of a box from its corner, where the surface starts; a sphere of radius r cuts a box corner r * 0.73 deep
     n = 1.0 / math.sqrt(3.0)
     ts = [0.02 * k for k in range(1500)]
 
@@ -179,8 +165,6 @@ def sphere_strength():
 
 
 def sphere_faces_flat():
-    # A sphere point rounds the corner and nothing else: the faces round it stay where they are (the user, 2026-11-02: "a strong radius, just like it does in a profile"): the middle of each of the three faces
-    # at a corner with a sphere point of radius 5 on a box of 40 x 30 x 20 is on the face
     cube = morph_polyhedron([point(position=c, radius=5 if i == 0 else None) for i, c in enumerate(corners((0, 0, 0), (40, 30, 20)))])
     middles = evaluate(cube, [(20, 15, 0), (20, 0, 10), (0, 15, 10)])
     check('a sphere point of radius 5 on a box of 40 x 30 x 20 rounds the corner and leaves the faces round it flat: the field at their middles is %s (at most 0.6 off, the faces next to a rounded corner dip a little toward it)'
@@ -188,8 +172,6 @@ def sphere_faces_flat():
 
 
 def sphere_ball():
-    # A cube whose eight points are sphere points of half an edge is a sphere (the user, 2026-11-02: "the Radius still does not make the shape end in a proper sphere"): the field on the sphere of radius 20
-    # about the middle of the cube, in eleven directions -- along the axes, along the diagonals of the faces and of the cube, and in between -- is zero, up to 5 per cent of the radius
     ball = morph_body([point(position=c, radius=20) for c in corners((0, 0, 0), (40, 40, 40))])        # (a body: sphere points belong to it, a polyhedron is flat triangles -- F37a)
     directions = [(1, 0, 0), (0, -1, 0), (0, 0, 1), (1, 1, 0), (-1, 0, 1), (0, 1, -1), (1, 1, 1), (-1, -1, 1), (1, 2, 3), (-3, 1, 2), (2, -3, 1)]
     unit = [tuple(v / math.sqrt(sum(w * w for w in d)) for v in d) for d in directions]
@@ -205,8 +187,6 @@ def sphere_ball():
     again = evaluate(huge, [tuple(20.0 + 20.0 * u[k] for k in range(3)) for u in unit])
     check('... a radius beyond half an edge is the same sphere (radius 1000: the field differs by %.6f at most)' % max(abs(a - b) for a, b in zip(on, again)), max(abs(a - b) for a, b in zip(on, again)) < 1e-6, again)
     half = morph_body([point(position=c, radius=10) for c in corners((0, 0, 0), (40, 40, 40))])
-    # (2026-11-10 night, H170: eight sphere points are eight spline points at the tips of their balls, so the body is the smooth surface through them -- rounder than the box, flatter than the sphere through its corners: a face of a box of 40 is 4.1 inside it at its middle (the sphere
-    # through the corners is 14.7, a flat face 0) -- and its corners are cut)
     check('... half that radius is a body rounder than the box and flatter than the sphere: the middle of a face is inside it by %.2f (at least 1, less than 14.7) and the corner is cut' % -evaluate(half, [(20, 20, 0)])[0],
           -14.7 < evaluate(half, [(20, 20, 0)])[0] < -1.0 and not inside(half, (0.5, 0.5, 0.5)), evaluate(half, [(20, 20, 0)])[0])
 
@@ -232,7 +212,6 @@ def errors():
 
 
 def hull_faces():
-    # Four points or more make a body (the user, 2026-11-02: "at least 4 points", the body 3D): its faces are the convex hull of the points, a flat piece of four corners one face of four
     import random
     from fieldes.stdlib import morph as M
 
@@ -359,7 +338,6 @@ def insertion():
         check('%s: after the edit the script runs and the body has nine points and its faces are split round the new point (a polyhedron: 12 triangles, the one pressed in three, 14; a body: 6 faces, the quad pressed in four, 9)' % name,
               len(obj2.points) == n0 + 1 and len(obj2._morph_faces) == (14 if name == 'morph_polyhedron' else 9),
               (len(obj2.points), len(obj2._morph_faces)))
-        # (a body says no faces -- they are made of the points at every run, the user, 2026-11-03: "YOU DO NOT REEXPOSE THE FACES" --; a polyhedron keeps the list it has, an imported mesh has faces of its own: one list above the call, no argument of it)
         check('%s: the script says its faces %s, no argument of it' % (name, 'in a list above the call' if name == 'morph_polyhedron' else 'not at all'),
               (name + '_1_faces = [' in script2 if name == 'morph_polyhedron' else '_faces = [' not in script2) and 'faces=' not in script2)
         # a second press: the call that says its faces is edited, not given another
@@ -380,7 +358,7 @@ def insertion():
         up = script2.replace('%s = point(\n    position=(var(%s), var(%s), var(%s)),' % (new_name, '%g' % round(press[0], 4), '%g' % round(press[1], 4), '%g' % round(press[2], 4)),
                              '%s = point(\n    position=(var(%s), var(%s), var(%s)),' % (new_name, '%g' % round(press[0], 4), '%g' % round(press[1], 4), '%g' % round(press[2] + 10.0, 4)))
         down = script2.replace('%s = point(\n    position=(var(%s), var(%s), var(%s)),' % (new_name, '%g' % round(press[0], 4), '%g' % round(press[1], 4), '%g' % round(press[2], 4)),
-                               '%s = point(\n    position=(var(%s), var(%s), var(%s)),' % (new_name, '%g' % round(press[0], 4), '%g' % round(press[1], 4), '%g' % round(press[2] - 2.0, 4)))        # (2, not 4: the faces of a body are made of its points at every run, and a point pulled in by 4 on a cube of 10 is nearer the side face than the top one, so it dents that face -- measured 2026-11-10 with the point exact on the surface; the dent of the top face is what is asked here)
+                               '%s = point(\n    position=(var(%s), var(%s), var(%s)),' % (new_name, '%g' % round(press[0], 4), '%g' % round(press[1], 4), '%g' % round(press[2] - 2.0, 4)))
         check('%s: the text of the new point is what the test expects (a bump and a dent are made by changing its z)' % name, up != script2 and down != script2)
         bump = make(up)[name + '_1']
         dent = make(down)[name + '_1']
@@ -389,7 +367,6 @@ def insertion():
         check('%s: dragged out the body bulges there (a point 0.5 above the old top face is inside) and dragged in it dents (a point 1 under it is outside)' % name,
               inside(bump, above) and not inside(dent, below) and inside(obj2, below), [inside(bump, above), inside(dent, below), inside(obj2, below)])
         if name == 'morph_body':
-            # a point made by a surface drag takes the type of the point he used last (H76): a double click makes p1 a sphere point (a radius in mm), and the press that follows names p1 as that point
             p1_line = next(i for i, l in enumerate(script.split('\n'), 1) if l.strip() == name + '_1_p1')
             sphere = apply_edits(script, json.loads(profile_edit.edit(json.dumps({'op': 'toggle', 'source': script, 'line': p1_line})))['edits'])
             line3 = max(i for i, l in enumerate(sphere.split('\n'), 1) if l.strip() == name + '_1')
@@ -397,7 +374,6 @@ def insertion():
             styled = json.loads(profile_edit.edit(json.dumps(dict(request, source=sphere, line=line3, style_of=name + '_1_p1'))))
             text3 = apply_edits(sphere, styled['edits'])
             made = text3.split(styled['name'] + ' = point(')[1].split('\n)')[0]
-            # (the influence of 1 is written with the point: the tree wrote it a moment later otherwise, one line inside the statement, and the drag of the new point never began -- H88)
             check('%s: a point made by a surface drag takes the type of the last point used (a sphere point: a radius in mm and an influence of 1, no other edit follows)' % name, 'radius=var(' in made and 'influence=var(1)' in made, made)
             made_obj = make(text3)[name + '_1']
             check('%s: the script with it runs and the new point is a sphere point' % name, bool(getattr(made_obj._ctrls[-1], 'rounded', False)), made)
@@ -421,9 +397,8 @@ def toggling():
             before = script
             script = apply_edits(script, answer['edits'])
             found = re.search(r'radius=var\(([-0-9.e]+)\)', script)
-            if found and 'radius=var(' not in before:        # (the body's own `radius=0` is written with every argument, H201: the point's radius is the one with var)
+            if found and 'radius=var(' not in before:
                 radii.append((float(found.group(1)), profile_edit._floor_figures(0.5 * dot._curve_edge, 2)))
-        # (a polyhedron is flat triangles only: its points move and nothing else, a double click changes nothing there -- the user, 2026-11-02, F37a)
         want = ['corner', 'corner', 'corner', 'corner'] if name == 'morph_polyhedron' else ['spline', 'round', 'corner', 'spline']
         check('%s: four double clicks on a point make %s' % (name, ', '.join(want)), seen == want, seen)
         if name == 'morph_polyhedron':
@@ -433,11 +408,6 @@ def toggling():
 
 
 def tangent_planes():
-    # SMOOTH IN ALL DIRECTIONS (the user, 2026-11-01).  Until 2026-11-10 this was measured on the control points of the patches of each face (one tangent plane along every edge, to a thousandth of a degree).  The
-    # surface is now the limit of a Catmull-Clark subdivision of control points made from the points (H170, see the module): C2 and with one tangent plane at every point (C1 at a point of a valence other than 4), so the
-    # planes are the same along an edge by construction, and there are no patches left to ask.  What is checked is the drawn mesh: no two neighbouring triangles turn away from each other by more than a few
-    # degrees (the mesh has 32 pieces to an edge: a cage edge that was a crease -- a box with a sharp edge turns by 90 degrees there -- would show as one jump), for the cases the old check had; a corner is a
-    # kink by design and must show.
     from fieldes.stdlib import morph as morph_module
 
     def sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
@@ -490,9 +460,6 @@ def tangent_planes():
 
 
 def cache():
-    # the cache keeps a statement that took long enough and hands it back for the same inputs.  A body made of points marks the points of ITS run (curves.mark: what each is, how long its edges are), which a
-    # result handed back would not do for the points of a later run: the double click on a point of the user's morph cube found "not a point of a profile or a curve" (2026-11-01), once the finer field made the
-    # body slow enough to be kept (0.25 s)
     from fieldes import field_cache
     from fieldes.shape import Shape
     saved = field_cache._write
@@ -513,8 +480,6 @@ def cache():
 
 
 def rotation_of_a_spline_point():
-    # The rotation of a spline point turns the plane its surface leaves it in (the user, 2026-11-02: a requirement of the feature, as for the line of a spline): the surface still goes through the
-    # point, leaves it another way, and the faces that meet there still have one tangent plane with the faces beyond their edges
     box = corners((0, 0, 0), (40, 30, 20))
     plain = morph_body([point(position=c) for c in box])
     turned = morph_body([point(position=c, rotation=((0, 0, 60) if i == 7 else (0, 0, 0))) for i, c in enumerate(box)])
@@ -530,8 +495,6 @@ def rotation_of_a_spline_point():
 
 
 def polyhedra():
-    # A morph shape made only of corner points is exactly the polyhedron of its faces (the user, 2026-11-02: "a morph shape that is only made from edge points should actually be a polygon ... I remember this
-    # not being the case all the time"): every vertex of what is drawn lies in the plane of one of its faces -- also with a corner point pulled out of a face, or pushed in
     def drawn(body):
         out = []
         for v in range(len(body._morph_vstart) - 1):
@@ -564,8 +527,6 @@ def polyhedra():
 
 
 def symmetry_link():
-    # A symmetry applied LATER to a shape that was made without one (the user, 2026-11-02): Shift+S with the shape selected links the points that already have an exact mirror partner -- the later
-    # point of a pair becomes the image of the earlier one, nothing is put on top of a point, a point on the plane stays -- and a second symmetry on the same points applies as well
     def point_text(name, x, y, z):
         return ('%s = point(\n    position=(var(%s), var(%s), var(%s)),\n    rotation=(var(0), var(0), var(0)),\n    scale=(var(1), var(1), var(1)),\n)\n%s\n' % (name, x, y, z, name))
 
@@ -628,8 +589,6 @@ def symmetry_link():
 
 
 def resolution_of_the_view():
-    # What is drawn of a body of points follows the resolution of the view (the user, 2026-11-02: "It does not appear to respond to the resolution when you set it"): half the resolution, about a quarter of
-    # the vertices; the resolution 10 is what it always was (20 pieces to an edge, 2402 vertices for a cube)
     from fieldes import view
     box = [point(position=c) for c in corners((0, 0, 0), (40, 30, 20))]
     counts = {}
@@ -642,8 +601,6 @@ def resolution_of_the_view():
         view.settings.pop('resolution', None)
     check('the drawn surface of a morph body has more vertices the higher the resolution (3, 5, 10, 20: %s)' % ', '.join(str(counts[r][0]) for r in (3, 5, 10, 20)),
           counts[3][0] < counts[5][0] < counts[10][0] < counts[20][0], counts)
-    # (H170, 2026-11-10: the pieces to a cage edge are the argument of the mesher, any even number that follows the resolution -- 10, 16, 32 and 64 at the resolutions 3, 5, 10 and 20 for a cube: 602, 1538, 6146 and
-    # 24578 vertices, 6146 and 12288 triangles at the default 10; it was 20 pieces, 2402 vertices.  A cube may go to 64 pieces (_drawn_top), a body of more faces or with a sphere point keeps 32)
     check('... at the resolution 10 it is what it is now (6146 vertices, 12288 triangles)', counts[10] == (6146, 12288), counts[10])
     check('... and half the resolution draws about a quarter of the vertices (%.2f)' % (counts[5][0] / counts[10][0]), 0.2 < counts[5][0] / counts[10][0] < 0.35)
     none = morph_body(box)
@@ -651,7 +608,6 @@ def resolution_of_the_view():
 
 
 def points_in_place():
-    # The standard operations with the points of a morph shape selected (the user, 2026-11-01/02): move, scale, rotate and mirror change the points themselves, in place, and the shape follows
     box = [(x, y, z) for z in (0, 20) for y in (0, 30) for x in (0, 40)]
     script = ''.join('p%d = point(\n    position=(var(%s), var(%s), var(%s)),\n)\np%d\n' % (k + 1, x, y, z, k + 1) for k, (x, y, z) in enumerate(box))
     script += 'sh = morph_polyhedron([%s])\nsh\n' % ', '.join('p%d' % k for k in range(1, 9))
@@ -685,8 +641,6 @@ def points_in_place():
 
 
 def symmetry_menu():
-    # A morph cube made from the menu while a symmetry is selected: the symmetry is applied to every individual point, and an image that lands on a point that is there IS that point (the user,
-    # 2026-11-02) -- a cube with its middle on the plane has four points of its own and four that are their images; a cube beside the plane is mirrored as a whole, as it was
     import json
     from fieldes import menu_catalog as mc
 
@@ -701,9 +655,6 @@ def symmetry_menu():
     off = text(30, one)
     check('menu with a symmetry: a cube beside the plane has eight points of its own and its whole mirror image',
           off.count('= point(') == 8 and '= symmetry_image(' not in off and 'symmetry_images(morph_polyhedron_1, symmetry_1)' in off)
-    # The symmetry has to be selected to be in use, and the window then sends it as `body` of every entry that can be made from the selection (a morph body, a field of a point): what is made is
-    # mirrored on creation all the same (H204, the user, 2026-11-14: "when symmetry is active morph body ... DO NOT AUTOMATICALLY GET MIRRORED ON CREATION LIKE OTHER BODIES"), and only a call
-    # made OF the models selected -- the points a body is made through -- has its images in them already
 
     def selected(name, x, **more):
         r = dict(kind='primitive', name=name, x=x, y=0, z=0, scale=10, indent=0, var=name + '_1', body='mirror', other='', body_info={'type': 'symmetry', 'role': '', 'cls': '', 'part': ''},

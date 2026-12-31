@@ -166,12 +166,10 @@ public:
     std::function<void()> run;
     std::function<void(int)> history;
     std::function<void()> leave;            // (Escape: back to the script -- the window's own Escape, which cancels a render, is not for this line)
-    std::function<QStringList(const QString&)> words;       // (the words that complete what is typed before the cursor: asked of the library at the moment of typing, H206)
+    std::function<QStringList(const QString&)> words;
 
     ConsoleInput()
     {
-        // The line Python is typed in completes Python (H206, the user, 2026-11-14: "it should obviously do auto completes for everything python realted in real time, not just parts internal to FielDes"):
-        // what the console has, the library, the built-ins, the modules that can be imported now, and after a dot what an object offers
         m_model = new QStringListModel(this);
         m_completer = new QCompleter(m_model, this);
         m_completer->setWidget(this);
@@ -353,7 +351,6 @@ QWidget* Editor::buildTerminal()
     };
     input->history = [this](int step) { consoleHistory(step); };
     input->leave = [this] { script->setFocus(Qt::OtherFocusReason); };
-    // (what completes what is typed in the console is Python's: the library is asked at the moment of typing -- H206)
     input->words = [this](const QString& before) {
         QStringList list;
         QString error;
@@ -545,8 +542,8 @@ void Editor::applyTheme()
         "QPlainTextEdit { background-color: %1; color: %2; selection-background-color: %8; border: none; }"
         "QPlainTextEdit#Output { background-color: %3; border: none; padding: 2px 4px; }"
         "QPlainTextEdit#Aux { background-color: %9; }"
-        "QTabBar { background: %3; }"
-        "QTabBar::tab { background: %3; color: %5; padding: 4px 12px 3px 10px; border: none;"
+        "QTabBar { background: %3; font-weight: bold; }"          /* (the widths of the tabs are measured with the bar's font: with a plain one the bold first tab was cut) */
+        "QTabBar::tab { background: %3; color: %5; font-weight: normal; padding: 4px 12px 3px 10px; border: none;"
         "               border-right: 1px solid %4; border-bottom: 2px solid transparent; }"
         "QTabBar::tab:selected { background: %1; color: %2; border-bottom: 2px solid %6; }"
         "QTabBar::tab:first { color: %2; font-weight: bold; }"
@@ -615,9 +612,12 @@ Editor::Editor(Language::Type language)
     // one with the accent line)
     applyTheme();
 
-    // Emit the script whenever text changes
-    connect(script, &QPlainTextEdit::textChanged,
-            &m_textChangedDebounce, QOverload<>::of(&QTimer::start));
+    connect(script, &QPlainTextEdit::textChanged, this, [this] {
+        const bool same = script->toPlainText() == m_askedText;
+        if (std::getenv("FIELDES_TIMING"))
+            fprintf(stderr, "[editor] the script's text is reported changed: %s\n", same ? "it is the text of the last run" : "another text");
+        if (!same) m_textChangedDebounce.start();
+    });
     // ... and read the model tree from it, at once: it does not wait for a run
     m_outlineTimer.setSingleShot(true);
     m_outlineTimer.setInterval(80);
@@ -713,9 +713,9 @@ Editor::Editor(Language::Type language)
         m_iconPause = glyphIcon(Glyph::Pause);
         m_iconPlay = glyphIcon(Glyph::Play);
         m_retryButton->setIcon(glyphIcon(Glyph::Retry));
-        m_retryButton->setToolTip(T("Run the script again from the beginning (Ctrl+Shift+F5)"));
+        m_retryButton->setToolTip(T("Run again from the beginning (Ctrl+Shift+F5)"));
         m_terminateButton->setIcon(glyphIcon(Glyph::Terminate));
-        m_terminateButton->setToolTip(T("Terminate the script (Shift+F5)"));
+        m_terminateButton->setToolTip(T("Terminate script (Shift+F5)"));
         connect(m_pauseButton, &QToolButton::clicked, this, &Editor::togglePause);
         connect(m_retryButton, &QToolButton::clicked, this, &Editor::retryRun);
         connect(m_terminateButton, &QToolButton::clicked, this, &Editor::terminateRun);
@@ -788,9 +788,9 @@ Editor::Editor(Language::Type language)
     // (a script that is paused when the program ends is let go: its thread waits on a flag that is about to be destroyed)
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [] { libfive::run_progress::requestPause(false); });
 
-    m_terminateRepeat.setInterval(1000);
+    m_terminateRepeat.setInterval(250);
     connect(&m_terminateRepeat, &QTimer::timeout, this, [this] {
-        if (!m_terminating || !m_scriptRunning || !m_language || m_terminateSends >= 6)
+        if (!m_terminating || !m_scriptRunning || !m_language)
         {
             m_terminateRepeat.stop();
             return;
@@ -840,6 +840,16 @@ void Editor::loadDefaultScript() {
     setModified(false);
 }
 
+static QList<int> hiddenLinesOf(const QString& text)
+{
+    static const QRegularExpression hidden(R"(^\s*#\s*hidden:)");
+    QList<int> out;
+    const QStringList lines = text.split('\n');
+    for (int i = 0; i < lines.size(); ++i)
+        if (hidden.match(lines[i]).hasMatch()) out << i;
+    return out;
+}
+
 void Editor::onInterpreterPartialResult(Result r)
 {
     // What the run has shown so far, before a statement that takes long: drawn now, as anything is -- the viewport follows an edit (a part
@@ -849,6 +859,7 @@ void Editor::onInterpreterPartialResult(Result r)
         for (auto s : r.shapes) s->deleteLater();
         return;
     }
+    emit(linesHidden(hiddenLinesOf(script_doc->toPlainText())));        // (the last run's shape of a statement that is hidden now is not kept while this one goes on)
     emit(partialShapes(r.shapes, r.keepFromLine));
     emit(settingsChanged(r.settings, first_change));
 }
@@ -1006,7 +1017,7 @@ void Editor::onSpinner()
     QString text, shown;
     if (r.step < 0)
     {
-        text = shown = state + T("Starting the script");
+        text = shown = state + (r.ran ? T("Updating the view") : T("Starting the script"));
     }
     else
     {
@@ -1050,16 +1061,12 @@ Editor::~Editor()
 void Editor::refreshOutline(bool runDone)
 {
     if (!m_language) return;
-    // (a drag writes numbers into the text and changes nothing that the tree shows: the rows are read when it is over, by the run that follows it.  Reading them now, on this thread, is 3 to 5 seconds for a script of a thousand points
-    // -- and the timer of 80 ms after a text change fires between the writes of a drag now that they are 100 ms apart --, H90, the user: "it lags at the beginning heavily and ... freezes for like 30 seconds")
     if (m_dragActive && !m_outlineWanted)
     {
         if (qEnvironmentVariableIsSet("FIELDES_TIMING")) std::cerr << "[outline] not read: a drag is active" << (runDone ? " (a run is done)" : "") << std::endl;
         m_outlineRunDone = m_outlineRunDone || runDone;          // (a run that ended during the drag is read when the drag is over)
         return;
     }
-    // (the tree is read from the text in a thread of its own: for a script of a thousand points that is 3 to 5 seconds of python, and the window that waited for it did not answer -- the freezes of H90.  One reading
-    // at a time; a text that changed while it was read is read again when it is back, and what was read of the older one is not shown)
     m_outlineRunDone = m_outlineRunDone || runDone;
     if (m_outlineBusy)
     {
@@ -1122,17 +1129,12 @@ void Editor::onInterpreterDone(Result r)
     QTimer::singleShot(0, this, [this] { refreshOutline(true); emit(runFinished()); });
     // (a run that ended in an exception after the red dot was pressed was terminated by it; one that got to its end anyway shows its result)
     const bool terminated = m_terminating && !r.okay;
-    const bool again = m_retryAfter;            // (Retry on a running script: the run that was in flight is over, the next one begins)
-    const bool wipe = m_wipeOnRetry;
     m_terminating = false;
-    m_retryAfter = false;
-    m_wipeOnRetry = false;
     m_terminateRepeat.stop();
     m_pauseWanted = false;
     libfive::run_progress::requestPause(false);
     m_runText.clear();
     updateControls();
-    if (again) QTimer::singleShot(0, this, [this, wipe] { if (wipe) wipeCaches(); m_textChangedDebounce.start(); });
     if (m_runRow->isVisible() && qEnvironmentVariableIsSet("FIELDES_TIMING"))
         std::cerr << "[bar-script] " << std::fixed << QDateTime::currentMSecsSinceEpoch() / 1000.0
                   << " done after " << m_runClock.elapsed() / 1000.0 << " s" << std::endl;
@@ -1163,11 +1165,12 @@ void Editor::onInterpreterDone(Result r)
     if (terminated)
     {
         // The exception that ended the run is the termination itself, not an error of the script: nothing of the run is shown (the
-        // viewport keeps what the last run that finished made), and the result line says so (unless a new run is on its way)
+        // viewport keeps what the last run that finished made), and the result line says so
         for (auto s : r.shapes) s->deleteLater();
+        emit(linesHidden(hiddenLinesOf(script_doc->toPlainText())));    // (what the run was started to hide goes although the run did not get that far)
         script->setSelections(Script::SEL_ERROR, selections);
         clearErrorNow();
-        if (!again) setResult(Theme::muted, T("The script was terminated before it finished."));
+        setResult(Theme::muted, T("The script was terminated before it finished."));
         return;
     }
     if (r.okay) {
@@ -1194,7 +1197,7 @@ void Editor::onInterpreterDone(Result r)
         QElapsedTimer doneStage;
         doneStage.start();
         if (r.script == script_doc->toPlainText()) setVarSpans(r.vars);
-        if (qEnvironmentVariableIsSet("FIELDES_TIMING")) std::cerr << "[done] the places of the numbers were made in " << doneStage.restart() << " ms (the window thread, H90)" << std::endl;
+        if (qEnvironmentVariableIsSet("FIELDES_TIMING")) std::cerr << "[done] the places of the numbers were made in " << doneStage.restart() << " ms" << std::endl;
 
         // (a number edited in the call of a shape that was dragged is the number it has: the list of numbers under the call follows it; so does the place that a point on a body is made at -- a corner
         // that a pulled face took away from it).  What the run asked to be written goes with the edit that the run was of -- the drag, the typed number -- as one step of undo: an undo that took only the
@@ -1214,7 +1217,7 @@ void Editor::onInterpreterDone(Result r)
         doneStage.restart();
         emit(shapes(r.shapes));
         emit(fieldSources(r.fields));
-        if (qEnvironmentVariableIsSet("FIELDES_TIMING")) std::cerr << "[done] the shapes of the run were taken in by the viewport in " << doneStage.restart() << " ms (the window thread, H90)" << std::endl;
+        if (qEnvironmentVariableIsSet("FIELDES_TIMING")) std::cerr << "[done] the shapes of the run were taken in by the viewport in " << doneStage.restart() << " ms" << std::endl;
     } else {
         setResult(Color::red, r.error.error);
         {
@@ -1236,6 +1239,10 @@ void Editor::onInterpreterDone(Result r)
         if (!r.shapes.isEmpty())
         {
             emit(shapes(r.shapes));
+        }
+        else
+        {
+            emit(linesHidden(hiddenLinesOf(script_doc->toPlainText())));    // (no new picture: what is hidden now still goes from the last one; the shapes' lines follow the document)
         }
 
         // Add new selections for errors in the script doc.  A null range
@@ -1455,6 +1462,7 @@ void Editor::setScript(const QString& s, bool reload, const QString& path)
     }
     m_breakpointsFrozen = true;
     script->clearBreakpoints();     // (their lines mean nothing in new text)
+    m_askedText.clear();
     script->setPlainText(s);
     m_breakpointsFrozen = false;
     // ... the ones the file had when it was last open come back, on the lines that still hold the text they were set on
@@ -1573,6 +1581,7 @@ void Editor::onTextChangedDebounce()
         return;
     }
     auto txt = script_doc->toPlainText();
+    m_askedText = txt;
     m_pauseWanted = false;          // (a run that is asked for takes the place of the one that waits: it is let go, to end)
     updateControls();
     saveBreakpoints();      // (the lines they are on have moved with the text)
@@ -1635,9 +1644,6 @@ void Editor::togglePause()
     if (m_runRow->isVisible()) onSpinner();
 }
 
-// H166 (the user, 2026-11-08: "I want restarting a script to clear caches. Because there needs to be a simple way for a clean wipe and pressing on the restart button on the script feels like that reset"):
-// the Python library forgets what it kept in memory (the content caches, the field cache, the solved analyses and optimisations, the imported meshes), and the window deletes what the program kept on
-// disk (see Window::clearCaches).  Nothing of the user's is touched: no script, no setting, no file he made
 void Editor::wipeCaches()
 {
     if (m_language)
@@ -1649,18 +1655,145 @@ void Editor::wipeCaches()
     emit cachesWipeRequested();
 }
 
+void Editor::showStarting(bool on)
+{
+    spinner.stop();
+    m_interpreterBusyDebounce.stop();
+    m_runRow->setVisible(on);
+    if (on) m_runLabel->setText(T("Starting the script"));
+}
+
+namespace {
+
+QJsonObject keptOf(Script* s)
+{
+    auto doc = s->document();
+    const int cursor = s->textCursor().position(), anchor = s->textCursor().anchor(), scroll = s->verticalScrollBar()->value();
+    const QString now = doc->toPlainText();
+    QStringList texts{now};
+    int back = 0, forward = 0, cleanBack = doc->isModified() ? -1 : 0, cleanForward = -1;
+    {
+        const QSignalBlocker quietEditor(s), quietDocument(doc);          // (the walk through the history is no edit: nothing runs because of it)
+        while (doc->isUndoAvailable() && back < 500)
+        {
+            doc->undo();
+            ++back;
+            texts.prepend(doc->toPlainText());
+            if (!doc->isModified()) cleanBack = back;
+        }
+        for (int i = 0; i < back; ++i) doc->redo();
+        while (doc->isRedoAvailable() && forward < 500)
+        {
+            doc->redo();
+            ++forward;
+            texts << doc->toPlainText();
+            if (!doc->isModified()) cleanForward = forward;
+        }
+        for (int i = 0; i < forward; ++i) doc->undo();
+    }
+    QJsonArray steps, folds, marks;
+    QVector<int> to(texts.size(), 0);          // (a step that changed no text is left out)
+    for (int i = 1; i < texts.size(); ++i)
+    {
+        const QString& a = texts[i - 1];
+        const QString& b = texts[i];
+        if (a != b)
+        {
+            const int n = std::min(a.size(), b.size());
+            int p = 0, q = 0;
+            while (p < n && a[p] == b[p]) ++p;
+            while (q < n - p && a[a.size() - 1 - q] == b[b.size() - 1 - q]) ++q;
+            steps << QJsonArray{p, a.size() - p - q, b.mid(p, b.size() - p - q)};
+        }
+        to[i] = steps.size();
+    }
+    const int clean = cleanBack >= 0 ? back - cleanBack : cleanForward >= 0 ? back + cleanForward : -1;
+    int end = 0;
+    for (int i = 0; i < doc->blockCount(); ++i)
+        if (s->foldRange(i, &end)) folds << QJsonArray{i, s->isFolded(i)};
+    for (const int line : s->breakpoints()) marks << line;
+    return QJsonObject{{"first", texts.first()}, {"text", now}, {"steps", steps}, {"at", to[back]}, {"clean", clean < 0 ? -1 : to[clean]},
+                       {"cursor", cursor}, {"anchor", anchor}, {"scroll", scroll}, {"folds", folds}, {"breakpoints", marks}};
+}
+
+// (the editor holds the first text of the history already)
+void putBack(Script* s, const QJsonObject& o)
+{
+    auto doc = s->document();
+    const int clean = o["clean"].toInt(), at = o["at"].toInt();
+    const QString now = o["text"].toString();
+    const QJsonArray steps = o["steps"].toArray();
+    doc->setModified(clean != 0);
+    for (int i = 0; i < steps.size(); ++i)
+    {
+        const QJsonArray step = steps[i].toArray();
+        QTextCursor c(doc);
+        c.setPosition(step[0].toInt());
+        c.setPosition(step[0].toInt() + step[1].toInt(), QTextCursor::KeepAnchor);
+        c.beginEditBlock();
+        c.insertText(step[2].toString());
+        c.endEditBlock();
+        if (i + 1 == clean) doc->setModified(false);
+    }
+    for (int i = at; i < steps.size() && doc->toPlainText() != now; ++i) doc->undo();
+    if (doc->toPlainText() != now) s->setPlainText(now);          // (the text is what counts: never anything but it)
+
+    const int last = doc->characterCount() - 1;
+    QTextCursor c(doc);
+    c.setPosition(std::min(o["anchor"].toInt(), last));
+    c.setPosition(std::min(o["cursor"].toInt(), last), QTextCursor::KeepAnchor);
+    s->setTextCursor(c);
+    int end = 0;
+    for (const auto& f : o["folds"].toArray())
+    {
+        const int block = f.toArray()[0].toInt();
+        if (s->foldRange(block, &end)) s->setFolded(block, f.toArray()[1].toBool());
+    }
+    QList<int> marks;
+    for (const auto& m : o["breakpoints"].toArray()) marks << m.toInt();
+    if (!marks.isEmpty()) s->setBreakpoints(marks);
+    const int scroll = o["scroll"].toInt();
+    QTimer::singleShot(100, s, [s, scroll] { s->verticalScrollBar()->setValue(scroll); });
+}
+
+}   // namespace
+
+QJsonObject Editor::sessionState()
+{
+    QJsonArray tabs, typed, said;
+    for (const auto& a : m_aux)
+    {
+        QJsonObject o = keptOf(a->script);
+        o["path"] = a->path;
+        o["crlf"] = a->crlf;
+        tabs << o;
+    }
+    for (const auto& h : m_consoleHistory) typed << h;
+    for (const auto& e : m_consoleEntries) said << QJsonArray{e.first, e.second};
+    return QJsonObject{{"script", keptOf(script)}, {"tabs", tabs}, {"tab", m_tabs->currentIndex()}, {"typed", typed}, {"said", said}};
+}
+
+void Editor::restoreSession(const QJsonObject& o, const QString& path)
+{
+    const QJsonObject main = o["script"].toObject();
+    setScript(main["first"].toString(), true, path);
+    putBack(script, main);
+    for (const auto& t : o["tabs"].toArray())
+    {
+        const QJsonObject tab = t.toObject();
+        Aux* a = addAux(tab["path"].toString(), tab["first"].toString(), tab["crlf"].toBool());
+        putBack(a->script, tab);
+    }
+    m_tabs->setCurrentIndex(o["tab"].toInt());
+    for (const auto& h : o["typed"].toArray()) m_consoleHistory << h.toString();
+    m_consoleAt = int(m_consoleHistory.size());
+    for (const auto& e : o["said"].toArray()) m_consoleEntries << qMakePair(e.toArray()[0].toString(), e.toArray()[1].toInt());
+    rebuildTerminal();
+}
+
 void Editor::retryRun()
 {
-    if (m_scriptRunning)
-    {
-        // The run in flight is ended first; the next one begins when it is over (onInterpreterDone), from nothing
-        m_retryAfter = true;
-        m_wipeOnRetry = true;
-        terminateRun();
-        return;
-    }
-    wipeCaches();
-    m_textChangedDebounce.start();
+    emit restartRequested();
 }
 
 void Editor::terminateRun()
@@ -1733,9 +1866,6 @@ void Editor::onDragEnd()
 void Editor::setVarValues(QMap<libfive::Tree::Id, float> vs)
 {
     if (m_dragActive) m_dragGuard.start();          // (the drag goes on: it is not left to the guard)
-    // (H90, the user, 2026-11-03: "moving points is WORSE IN EVERY WAY ... lags completely".)  A move of the mouse gives the numbers it makes, and writing them into the text costs 6-11 ms on a script of
-    // a few thousand lines (the document is edited in place and laid out again) while a mouse reports a hundred times a second or more: the writes piled up behind the hand.  While a drag goes on the
-    // text is written at most every 100 ms, with the latest numbers, and at once when the drag ends -- what is drawn does not wait for the text: the viewport has the numbers already
     for (auto it = vs.begin(); it != vs.end(); ++it) m_pendingDragVars[it.key()] = it.value();
     if (m_dragActive && m_dragWriteClock.isValid() && m_dragWriteClock.elapsed() < 100)
     {
@@ -1904,8 +2034,6 @@ void Editor::applyEditsNoted(QList<TextEdit> edits, const QString& description, 
     const bool joined = live && m_liveRevision >= 0 && m_liveRevision == script_doc->revision();
     const bool chain = m_readyDoc == script_doc && m_readyRevision >= 0 && script_doc->toPlainText() == m_readyText;
     applyEditsAs(edits, live, silent);
-    // What the guided tour writes -- the model of a step, a line it hides or takes out -- is not a step of the user's: an undo that took it would take the model of the step away (the user, 2026-10-27, of the
-    // step "Snap one body onto another": "when I press ctrl+z then it deletes the cylinder"), and an undo that finds the program's own lines on top takes the edit before them too, which there is the tour's
     if (description == "Tour") script_doc->clearUndoRedoStacks();
     if (joined)
     {
@@ -2059,6 +2187,7 @@ QString Editor::callSupport(const QString& function, const QString& arg, QString
     }
     return m_language->callSupport(function, arg, error);
 }
+
 
 Language::Type Editor::getLanguage() const {
     return m_language->type();
@@ -2231,8 +2360,6 @@ void Editor::onTabChanged(int index)
     auto doc = scriptWidget()->document();
     emit undoAvailable(doc->isUndoAvailable());
     emit redoAvailable(doc->isRedoAvailable());
-    // (the user's own click on a tab or key moves the keyboard into it; the program's switch, to show where a
-    // selected model is defined, does not)
     if (!m_quietTab) scriptWidget()->setFocus();
 }
 
@@ -2281,10 +2408,20 @@ void Editor::openFile(const QString& file, int line0, const QString& name)
         return;
     }
     const QByteArray data = f.readAll();
+    const bool crlf = data.contains("\r\n");
+    QString text = QString::fromUtf8(data);
+    if (crlf) text.replace("\r\n", "\n");
+    Aux* a = addAux(file, text, crlf);
+    m_tabs->setCurrentIndex(int(m_aux.size()));
+    reveal(a->script);
+}
 
+// (a tab for a file with the text given: what is on disk when it is opened, what the editor held after Run again)
+Editor::Aux* Editor::addAux(const QString& file, const QString& text, bool crlf)
+{
     auto aux = std::make_unique<Aux>();
     aux->path = QFileInfo(file).absoluteFilePath();
-    aux->crlf = data.contains("\r\n");
+    aux->crlf = crlf;
     aux->page = new QWidget;
     auto pageLayout = new QVBoxLayout(aux->page);
     pageLayout->setContentsMargins(0, 0, 0, 0);
@@ -2304,8 +2441,6 @@ void Editor::openFile(const QString& file, int line0, const QString& name)
     pageLayout->addWidget(aux->script);
     pageLayout->addWidget(aux->find);
 
-    QString text = QString::fromUtf8(data);
-    if (aux->crlf) text.replace("\r\n", "\n");
     aux->script->setPlainText(text);
     aux->script->document()->setModified(false);
 
@@ -2327,12 +2462,10 @@ void Editor::openFile(const QString& file, int line0, const QString& name)
 
     m_pages->addWidget(a->page);
     m_aux.push_back(std::move(aux));
-    const int index = int(m_aux.size());
     m_tabs->addTab(QFileInfo(file).fileName());
     updateAuxTitle(*a);
     updateTabs();
-    m_tabs->setCurrentIndex(index);
-    reveal(a->script);
+    return a;
 }
 
 void Editor::showScriptTab()

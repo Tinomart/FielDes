@@ -87,7 +87,7 @@ def compare(part, result, lo, hi, n=200000, seed=3):
 
 def surface_distances(part, points, step=0.02):
     ''' How far each point is from the surface of the part: the part's own field over its slope there (the field is read at the point and a step either side of it on the three axes).  A box's
-        field is a distance, and the field of a part made of boxes need not be: a fin 0.5 mm thick was -5 inside and +4.7 at 0.04 mm outside it (H200, 2026-11-14), and a point of the skin that
+        field is a distance, and the field of a part made of boxes need not be: a fin 0.5 mm thick was -5 inside and +4.7 at 0.04 mm outside it, and a point of the skin that
         the tool put on the fin read as "4.7 mm from the part", a piece floating beside it '''
     probe = []
     for p in points:

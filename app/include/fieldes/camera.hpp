@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <QMatrix4x4>
 #include <QObject>
 #include <QPropertyAnimation>
+#include <QStringList>
 
 namespace FielDes {
 class Camera : public QObject
@@ -107,6 +108,26 @@ public:
 
     float getScale() const { return scale; }
 
+    QString saved() const
+    {
+        QStringList s;
+        for (float v : {scale, center.x(), center.y(), center.z(), pitch, yaw, perspective, axis.scalar(), axis.x(), axis.y(), axis.z()}) s << QString::number(v, 'g', 9);
+        return s.join(' ');
+    }
+    void restore(const QString& text)
+    {
+        const QStringList s = text.split(' ');
+        if (s.size() != 11) return;
+        anim.stop();
+        scale = s[0].toFloat();
+        center = QVector3D(s[1].toFloat(), s[2].toFloat(), s[3].toFloat());
+        pitch = s[4].toFloat();
+        yaw = s[5].toFloat();
+        perspective = s[6].toFloat();
+        axis = QQuaternion(s[7].toFloat(), s[8].toFloat(), s[9].toFloat(), s[10].toFloat());
+        emit changed();
+    }
+
     /*  Window size  */
     QSize size;
 
@@ -117,7 +138,7 @@ signals:
 protected:
     void animateAxis(QQuaternion end);
 
-    float scale=0.05;           // (ten times farther than it was, 0.5: what is made from the menu is as large as the view says, and the shapes were 0.5 mm -- the user, 2026-10-29: "the default is so tiny, please make it 10 fold bigger")
+    float scale=0.05;
     QVector3D center={0,0,0};
     float pitch=128;
     float yaw=-59;

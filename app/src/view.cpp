@@ -52,6 +52,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <map>
+#include <set>
 #include <unordered_map>
 
 #include "fieldes/i18n.hpp"
@@ -132,6 +134,8 @@ View::View(QWidget* parent)
     });
     m_waitTimer.setInterval(40);
     connect(&m_waitTimer, &QTimer::timeout, this, &View::startWaitingGrip);
+    m_cornerTimer.setInterval(40);
+    connect(&m_cornerTimer, &QTimer::timeout, this, &View::startWaitingCorner);
     pick_timer.setSingleShot(true);
     pick_timer.setInterval(250);
     connect(&pick_timer, &QTimer::timeout, this, &View::redrawPicker);
@@ -164,8 +168,6 @@ View::View(QWidget* parent)
             if (s->hasResult() && i >= 0 && size_t(i) < s->channels().size()) { m_choiceChannel = s->channels()[size_t(i)].name; break; }
         forResults([i](Shape* s) { s->setChannel(i); }, true);
     });
-    // H191 (the user, 2026-11-13: "Legend bounds should be adjustable in the legend"): the ends typed in the legend of the result are those of the field shown; Auto gives the values' own back.
-    // They are kept by the viewer too, by the name of the field, so that the next run's result has them (applyViewerChoices)
     connect(m_resultPanel, &ResultPanel::rangeEdited, this, [=](float lo, float hi) {
         QString name, label;
         for (auto s : shapes)
@@ -295,6 +297,18 @@ View::View(QWidget* parent)
         connect(&plane->timer, &QTimer::timeout, this, [this, plane]{ startSliceAt(*plane, false); });
         connect(&plane->watcher, &QFutureWatcher<FieldSlice>::finished, this, [this, plane]{ onSliceFinished(*plane); });
     }
+    // The finer sampling of what is zoomed in on (see m_detail): once the view comes to rest
+    m_detail.timer.setSingleShot(true);
+    m_detail.timer.setInterval(120);
+    connect(&m_detail.timer, &QTimer::timeout, this, [this]{ startSliceAt(m_detail, true); });
+    connect(&m_detail.watcher, &QFutureWatcher<FieldSlice>::finished, this, [this]{ onSliceFinished(m_detail); });
+    connect(this, &View::frameSwapped, this, [this, seen = QMatrix4x4()]() mutable {
+        if (!(section.enabled && section.field)) return;
+        const QMatrix4x4 now = camera.M();
+        if (now == seen) return;
+        seen = now;
+        m_detail.timer.start();
+    });
 }
 
 View::~View()
@@ -305,7 +319,7 @@ View::~View()
         kv.second->plane.generation++;
         kv.second->plane.watcher.waitForFinished();
     }
-    for (Plane* plane : {&m_sec})
+    for (Plane* plane : {&m_sec, &m_detail})
     {
         plane->generation++;              // abandon any sampling in flight
         plane->watcher.waitForFinished();
@@ -319,7 +333,7 @@ View::~View()
         if (kv.second->plane.vao.isCreated()) kv.second->plane.vao.destroy();
         if (kv.second->plane.vbo.isCreated()) kv.second->plane.vbo.destroy();
     }
-    for (Plane* plane : {&m_sec})
+    for (Plane* plane : {&m_sec, &m_detail})
     {
         plane->tex.reset();
         plane->colorTex.reset();
@@ -360,7 +374,6 @@ void View::applyViewerChoices(Shape* s) const
         s->setOpacity(m_flowOpacity);
         if (m_choiceLines >= 0) s->setShowFlowLines(m_choiceLines != 0);
     }
-    // (H191: the ends typed in a legend stay while the design changes: a coloured field by the label of its legend)
     if (!s->hasResult() && s->hasColorField() && !m_choiceRanges.isEmpty())
     {
         const auto it = m_choiceRanges.constFind("field:" + s->colorLabel());
@@ -387,7 +400,6 @@ void View::applyViewerChoices(Shape* s) const
     if (m_choiceElements >= 0 && s->hasElements()) s->setShowElements(m_choiceElements != 0);
 }
 
-// The shape of a statement whose eye is closed, taken out of the picture and kept, and put back: no run of the script, no render (H208)
 bool View::parkShape(int line0)
 {
     Shape* found = nullptr;
@@ -432,6 +444,43 @@ bool View::unparkShape(int line0)
     return true;
 }
 
+void View::dropLines(QList<int> lines0)
+{
+    bool dropped = false;
+    for (auto itr = shapes.begin(); itr != shapes.end(); )
+    {
+        Shape* s = *itr;
+        if (!lines0.contains(s->sourceLine())) { ++itr; continue; }
+        if (s == drag_target)
+        {
+            drag_target->setGrabbed(false);
+            drag_target = nullptr;
+            emit(dragEnd());
+            mouse.state = mouse.RELEASED;
+        }
+        if (s == hover_target)
+        {
+            hover_target->setHover(false);
+            hover_target = nullptr;
+        }
+        if (s == m_dotHover) m_dotHover = nullptr;
+        disconnect(s, nullptr, this, nullptr);
+        disconnect(this, nullptr, s, nullptr);
+        s->deleteLater();
+        itr = shapes.erase(itr);
+        dropped = true;
+    }
+    if (!dropped) return;
+    if (shapes.isEmpty() && m_sec.slice.valid())
+    {
+        m_sec.slice = FieldSlice();
+        m_sec.dirty = true;
+        m_sec.generation++;
+        emit(sliceReady(m_sec.slice));
+    }
+    afterParking();
+}
+
 void View::afterParking()
 {
     m_liveDrawn = false;
@@ -449,6 +498,7 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
     // (a run has made the statements again: what was parked is of the run before, and is dropped)
     for (auto it = m_parked.begin(); it != m_parked.end(); ++it) it.value().first->deleteLater();
     m_parked.clear();
+    ++m_runSerial;
     auto lapClock = std::chrono::steady_clock::now();
     const bool lapping = std::getenv("FIELDES_TIMING") != nullptr;
     auto lap = [&](const char* what) {
@@ -472,8 +522,39 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
     std::map<ShapeKey, Shape*> new_shapes_map;
     std::map<Shape*, ShapeKey> new_shapes_key;
     const auto tKeys = std::chrono::steady_clock::now();
+    std::map<Shape*, Shape*> sameTree;          // old -> new
+    std::set<Shape*> takenByTree;               // the new ones that are matched so
+    {
+        std::multimap<ShapeKey, Shape*> byTree;
+        for (auto& s : new_shapes) byTree.insert({ShapeKey{s->givenId(), s->identityKey(canonical, true)}, s});
+        for (auto& o : shapes)
+        {
+            auto found = byTree.find(ShapeKey{o->givenId(), o->identityKey(canonical, true)});
+            if (found == byTree.end()) continue;
+            sameTree[o] = found->second;
+            takenByTree.insert(found->second);
+            byTree.erase(found);
+        }
+    }
+    {
+        std::multimap<std::pair<QString, QString>, Shape*> byContent;
+        for (auto& s : new_shapes)
+            if (!takenByTree.count(s) && s->matchableByContent()) byContent.insert({{s->geometryKey(), s->identityKey(canonical, true)}, s});
+        for (auto& o : shapes)
+        {
+            if (byContent.empty()) break;
+            if (sameTree.count(o) || !o->matchableByContent()) continue;
+            auto found = byContent.find({o->geometryKey(), o->identityKey(canonical, true)});
+            if (found == byContent.end()) continue;
+            sameTree[o] = found->second;
+            takenByTree.insert(found->second);
+            byContent.erase(found);
+        }
+    }
+    lap("the shapes whose tree is the run before's");
     for (auto& s : new_shapes)
     {
+        if (takenByTree.count(s)) continue;
         const auto tOne = std::chrono::steady_clock::now();
         const ShapeKey key{s->getUniqueId(canonical), s->identityKey(canonical)};
         new_shapes_key.insert({s, key});
@@ -487,6 +568,9 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
                 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tKeys).count());
 
     lap("the keys of the new shapes");
+    std::map<int, bool> litBefore;          // line of a lit shape -> lit only as a part of a selected model
+    for (const Shape* o : shapes)
+        if (o->isLit()) litBefore[o->sourceLine()] = !o->isSelected();
     // Erase all existing shapes that aren't in the new_shapes list
     bool vars_changed = false;
     bool any_running = false;
@@ -494,6 +578,16 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
     int keptShapes = 0;
     for (auto itr=shapes.begin(); itr != shapes.end(); /* no update */ )
     {
+        const auto same = sameTree.find(*itr);
+        if (same != sameTree.end())
+        {
+            vars_changed |= (*itr)->updateFrom(same->second);
+            (*itr)->setSourceLine(same->second->sourceLine());
+            any_running |= !(*itr)->done();
+            ++keptShapes;
+            ++itr;
+            continue;
+        }
         // (same geometry coloured differently -- another field or range -- is a different shape: its colours are computed while meshing)
         auto n = new_shapes_map.find(ShapeKey{(*itr)->getUniqueId(canonical), (*itr)->identityKey(canonical)});
         if (n == new_shapes_map.end() && keepFromLine >= 0 && (*itr)->sourceLine() >= keepFromLine)
@@ -506,7 +600,6 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
         {
             if (std::getenv("FIELDES_TIMING"))
             {
-                // (why a shape of the run before is not found among the new ones -- its tree or its colours differ: its render is dropped and made again; H189)
                 std::fprintf(stderr, "[view] setShapes: the shape of line %d (tree %p, key '%s') of the run before has no match among the new ones: ", (*itr)->sourceLine() + 1,
                              (void*)(*itr)->getUniqueId(canonical), (*itr)->identityKey(canonical).toUtf8().constData());
                 for (const auto& kv : new_shapes_map)
@@ -542,8 +635,6 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
             ++itr;
         }
     }
-    // H207 (the user, 2026-11-14: "When openeing a new file and in section cut mode: The section cut does not get cleared immediately as it should upon opening a new file."): not one shape of the picture
-    // before is in the one that comes -- another file -- and the plane that was sampled from them is of nothing that is shown: it goes at once, and a pass that is on its way for the old shapes is not shown
     if (oldShapeCount > 0 && keptShapes == 0 && m_sec.slice.valid())
     {
         m_sec.slice = FieldSlice();
@@ -562,10 +653,10 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
 
     // Connect all new shapes
     std::vector<std::map<libfive::Tree::Id, float>> graveyard;           // (the numbers of the new shapes that an old one stands for: freed on another thread, see Shape::giveUpNumbers)
-    graveyard.reserve(new_shapes.size() * 3);                              // (reserved at once: the move of a std::map of MSVC is not noexcept, so a vector that grows COPIES every map in it -- 3321 maps of 3321 numbers were 5.5-6.9 s of "connecting the new shapes" in the window, H90; probe: 600 maps 387 ms without reserve, 0 ms with)
+    graveyard.reserve(new_shapes.size() * 3);
     for (auto s : new_shapes)
     {
-        if (new_shapes_map.count(new_shapes_key[s]))
+        if (!takenByTree.count(s) && new_shapes_map.count(new_shapes_key[s]))
         {
             connect(s, &Shape::redraw, this, &View::update);
             connect(s, &Shape::gotMesh, this, &View::checkMeshes);
@@ -577,6 +668,8 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
                     s, [=](Settings st) { s->startRender(st, this->alg); });
             s->startRender(settings, alg);
             s->setParent(this);
+            const auto was = litBefore.find(s->sourceLine());
+            if (was != litBefore.end()) s->setSelected(true, was->second);
             any_running = true;
 
             shapes.push_back(s);
@@ -625,20 +718,30 @@ void View::setShapes(QList<Shape*> new_shapes, int keepFromLine)
     lap("linkFollowers");
     applyActiveCopy();              // (the copies are linked to their points now: the one that was pressed shows the gizmo again)
     lap("applyActiveCopy");
+    if (m_wait.on) startWaitingGrip();
 }
 
 void View::linkFollowers()
 {
     std::map<libfive::Tree::Id, Shape*> made;
     for (Shape* s : shapes) made[s->sourceId()] = s;
+    std::map<libfive::Tree::Id, bool> onScreen;
+    for (const Shape* s : shapes)
+    {
+        onScreen[s->sourceId()] = true;
+        if (s->objectTreeId()) onScreen[s->objectTreeId()] = true;
+    }
     for (Shape* s : shapes)
     {
         Shape* model = nullptr;
+        bool originalShown = false;
         if (const auto of = s->followId())
         {
             const auto it = made.find(of);
             if (it != made.end() && it->second != s) model = it->second;
+            originalShown = onScreen.count(of) > 0;
         }
+        s->setOriginalShown(originalShown);
         s->linkSource(model);
     }
 }
@@ -647,6 +750,11 @@ bool View::isRendering() const
 {
     for (const auto* s : shapes) if (!s->done()) return true;
     return false;
+}
+
+bool View::workPending() const
+{
+    return isRendering();
 }
 
 QString View::graphicsInfo()
@@ -684,14 +792,14 @@ double View::renderFraction() const
     return total > 0 ? sum / total : 1.0;
 }
 
-void View::highlightLines(QList<int> lines0)
+void View::highlightLines(QList<int> lines0, QList<int> parts)
 {
     for (auto& s : shapes)
     {
-        bool on = lines0.contains(s->sourceLine());
+        int line = s->sourceLine();
         // (the dot of an image -- the point of a placed copy, of an image in a symmetry -- is the point it is the image of: selected with it)
-        if (!on && s->gizmo().dotOnly && s->followedShape()) on = lines0.contains(s->followedShape()->sourceLine());
-        s->setSelected(on);
+        if (!lines0.contains(line) && s->gizmo().dotOnly && s->followedShape()) line = s->followedShape()->sourceLine();
+        s->setSelected(lines0.contains(line), parts.contains(line));
     }
     if (m_copyLine >= 0 && !lines0.contains(m_copyLine)) m_copyLine = -1;          // (another row is selected: no copy of the point is the one that was pressed any more)
     applyActiveCopy();
@@ -718,7 +826,7 @@ QList<int> View::highlightedLines() const
     QList<int> out;
     for (const auto* s : shapes)
     {
-        if (s->isSelected() && !out.contains(s->sourceLine())) out << s->sourceLine();
+        if (s->isLit() && !out.contains(s->sourceLine())) out << s->sourceLine();
     }
     return out;
 }
@@ -748,7 +856,7 @@ QList<int> View::linesInside(const QRect& r) const
     };
     for (const auto* s : shapes)
     {
-        if (s->sourceLine() < 0 || out.contains(s->sourceLine())) continue;
+        if (s->sourceLine() < 0 || out.contains(s->sourceLine()) || s->offScreen()) continue;
         QVector3D dot;
         if (s->isPoint() && s->dotPosition(dot))
         {
@@ -1186,7 +1294,18 @@ void View::paintGL()
     }
     if (section.enabled && section.field)
     {
-        drawSlicePlane(m, m_sec, section);
+        const bool finer = m_sec.slice.valid() && m_sec.slice.fine && m_detail.slice.valid() && m_detailOf == m_sec.slice.generation &&
+                           m_sec.slice.axis == section.axis && m_detail.slice.axis == section.axis;
+        QVector4D hole;
+        if (finer)
+        {
+            const int ua = FieldSlice::uAxis(section.axis), va = FieldSlice::vAxis(section.axis);
+            const float du = m_sec.slice.max[ua] - m_sec.slice.min[ua], dv = m_sec.slice.max[va] - m_sec.slice.min[va];
+            hole = QVector4D((m_detail.slice.min[ua] - m_sec.slice.min[ua]) / du, (m_detail.slice.min[va] - m_sec.slice.min[va]) / dv,
+                             (m_detail.slice.max[ua] - m_sec.slice.min[ua]) / du, (m_detail.slice.max[va] - m_sec.slice.min[va]) / dv);
+        }
+        drawSlicePlane(m, m_sec, section, hole);
+        if (finer) drawSlicePlane(m, m_detail, section);
     }
     for (auto& kv : m_viewers)
     {
@@ -1291,6 +1410,7 @@ void View::paintGL()
     // The lattice of the snapping mode: lines over everything that was drawn, made by the graphics card from the lines that were chosen for this camera
     ensureSnapLattice();
     drawSnapLattice(m);
+    drawWorkPlaneGrid();
 
     glDisable(GL_DEPTH_TEST);
     painter.endNativePainting();
@@ -1319,24 +1439,19 @@ void View::paintOverlay(QPainter& painter)
     if (show_axes) drawOriginMarker(painter);
     drawMarkers(painter);
     drawPointDots(painter);
+    drawMeshCorners(painter);
     drawGizmo(painter);
+    if ((m_wait.on && m_wait.fresh) || m_corner.waiting)
+    {
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Qt::white, 2));
+        painter.setBrush(QColor(80, 200, 195));
+        painter.drawEllipse(QPointF(m_lastPos), 6.0, 6.0);
+        painter.restore();
+    }
     drawSnapMark(painter);
     drawHints(painter);
-    if (!section_readout.isEmpty() && !section_drag)
-    {
-        QFont font = painter.font();
-        font.setPointSizeF(8.5);
-        painter.setFont(font);
-        const QFontMetrics fm(font);
-        const QRectF box(section_readout_pos + QPointF(14, 10),
-                         QSizeF(fm.horizontalAdvance(section_readout) + 12, fm.height() + 6));
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(22, 76, 94, 215));
-        painter.drawRoundedRect(box, 4, 4);
-        painter.setPen(QColor(0xee, 0xe8, 0xd5));
-        painter.drawText(box, Qt::AlignCenter, section_readout);
-    }
-
     drawBoundaryLabels(painter);
     if (m_appMode) drawNameLabels(painter);
     legend_close.clear();
@@ -1359,6 +1474,27 @@ void View::paintOverlay(QPainter& painter)
         painter.drawRect(r.adjusted(0, 0, -1, -1));
     }
 
+    auto clearOfCards = [this](QRectF box, QPointF pointer, double lift) {
+        auto cut = [this](const QRectF& r) {
+            if (r.left() < 0 || r.top() < 0 || r.right() > width() || r.bottom() > height()) return true;
+            for (QObject* o : children())
+            {
+                auto w = qobject_cast<QWidget*>(o);
+                if (w && w != m_overlay && w->isVisible() && !w->isWindow() && !w->testAttribute(Qt::WA_TransparentForMouseEvents) &&
+                    r.intersects(QRectF(w->geometry()))) return true;
+            }
+            return false;
+        };
+        if (!cut(box)) return box;
+        QRectF left = box, above = box;
+        left.moveRight(pointer.x() - 12);
+        if (!cut(left)) return left;
+        above.moveBottom(pointer.y() - 10 - lift);
+        if (!cut(above)) return above;
+        left.moveBottom(pointer.y() - 10 - lift);
+        return cut(left) ? box : left;
+    };
+
     if (probe_valid && cursor_pos_valid)
     {
         // The field's value at the surface point under the cursor
@@ -1368,13 +1504,30 @@ void View::paintOverlay(QPainter& painter)
         const QString text = (probe_label.isEmpty() ? T("value") : Units::shownLabel(probe_label)) +
                              ":  " + QString::number(Units::shownValue(probe_label, probe_value), 'g', 5);
         const QFontMetrics fm(font);
-        const QRectF box(probe_pos + QPointF(16, 12),
-                         QSizeF(fm.horizontalAdvance(text) + 14, fm.height() + 8));
+        const QRectF box = clearOfCards(QRectF(probe_pos + QPointF(16, 12),
+                                               QSizeF(fm.horizontalAdvance(text) + 14, fm.height() + 8)), probe_pos, 0);
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(22, 76, 94, 225));
         painter.drawRoundedRect(box, 4, 4);
         painter.setPen(QColor(0xee, 0xe8, 0xd5));
         painter.drawText(box, Qt::AlignCenter, text);
+    }
+
+    if (!section_readout.isEmpty() && !section_drag)
+    {
+        QFont font = painter.font();
+        font.setPointSizeF(8.5);
+        painter.setFont(font);
+        const QFontMetrics fm(font);
+        const bool below = probe_valid && cursor_pos_valid;
+        const QRectF box = clearOfCards(QRectF(section_readout_pos + QPointF(14, below ? 28 + fm.height() : 10),
+                                               QSizeF(fm.horizontalAdvance(section_readout) + 12, fm.height() + 6)),
+                                        section_readout_pos, below ? fm.height() + 14 : 0);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(22, 76, 94, 215));
+        painter.drawRoundedRect(box, 4, 4);
+        painter.setPen(QColor(0xee, 0xe8, 0xd5));
+        painter.drawText(box, Qt::AlignCenter, section_readout);
     }
 
     if (cursor_pos_valid)
@@ -1756,7 +1909,7 @@ void View::drawLegends(QPainter& painter)
     }
 
     // One bar per distinct colouring (label, map, range), right to left
-    struct Bar { QString label, map; float lo, hi; bool manual; };       // (manual: its ends were typed in the legend, H191)
+    struct Bar { QString label, map; float lo, hi; bool manual; };
     QVector<Bar> bars;
     for (auto s : shapes)
     {
@@ -1778,10 +1931,6 @@ void View::drawLegends(QPainter& painter)
         }
         if (!dup && !hidden_legends.contains(b.label)) bars.push_back(b);
     }
-    // H183 and H184 (the user, 2026-11-12: "Some cards are linked when they shouldnt be, like an analysis result and the legend for boundary conditions. Every card should always move
-    // independently"; "Every card should have collision"): the legends stand in the bottom-right corner on their own, one beside the other, and do not hang on the result card -- they used to
-    // be laid out from its left edge, so that moving the card moved them.  The rectangles they take are what the cards of the viewport keep off (CardController::settle): a card that would
-    // be over one is put at the nearest free place
     QVariantList fixedRects;
     auto publishFixed = [this, &fixedRects] {
         if (property("fixedCardRects").toList() == fixedRects) return;
@@ -1790,8 +1939,6 @@ void View::drawLegends(QPainter& painter)
     };
     // (only selected surfaces shown: the key is called so)
     const QString bcTitle = (bcCategories.size() == 1 && bcCategories.contains(6)) ? "Selection" : "Boundary conditions";     // (the key of the legend: shown through T())
-    // H191 (the user, 2026-11-14: "the boundary conditions, which are not movable for some reason"): the key of the boundary conditions is a card of its own (KeyCard), which stands in the bottom-right
-    // corner until it is moved, and the bars of the other legends beside it; the others stay painted here
     QList<int> bcCats = bcCategories.values();
     std::sort(bcCats.begin(), bcCats.end());
     const bool bcWanted = !bcCategories.isEmpty() && !hidden_legends.contains(bcTitle) && show_legends;
@@ -1812,9 +1959,18 @@ void View::drawLegends(QPainter& painter)
     if (bcWanted && m_bcCard && m_bcCard->isVisible() && !CardController::moved(m_bcCard)) right = m_bcCard->x() - 8;
     for (const auto& b : bars)
     {
-        auto num = [&b](float v) { return QString::number(Units::shownValue(b.label, v), 'g', 4); };      // (in the units chosen in Settings > Units, as the label names them)
+        const double span = std::abs(double(Units::shownValue(b.label, b.hi)) - double(Units::shownValue(b.label, b.lo)));
+        auto num = [&b, span](float v) {          // (in the units chosen in Settings > Units, as the label names them)
+            double w = Units::shownValue(b.label, v);
+            if (span > 0)
+            {
+                const double step = std::pow(10.0, std::floor(std::log10(span)) - 3.0);
+                w = std::round(w / step) * step + 0.0;          // (+ 0.0: no "-0")
+            }
+            return QString::number(w, 'g', 4);
+        };
         const int ticks = 5;
-        const QString shownTitle = Units::shownLabel(b.label);
+        const QString shownTitle = b.label.isEmpty() ? T("value") : Units::shownLabel(b.label);
         int textW = fm.horizontalAdvance(shownTitle) + 16;   // (+ the close button)
         for (int k = 0; k < ticks; k++)
         {
@@ -1822,7 +1978,7 @@ void View::drawLegends(QPainter& painter)
                 num(b.lo + (b.hi - b.lo) * k / (ticks - 1))));
         }
         const int boxW = textW + 20;
-        const int boxH = barH + fm.height() * 2 + 32;       // (room for the Auto pill under the bar, H191: with 18 it stood half over the edge of the card)
+        const int boxH = barH + fm.height() * 2 + 36;
         const QRect box(right - boxW, height() - boxH - 12, boxW, boxH);
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(22, 76, 94, 200));
@@ -1834,7 +1990,7 @@ void View::drawLegends(QPainter& painter)
         bottom_items.push_back(QRectF(box));
         fixedRects << box;
 
-        // Its close button (View > Show legends brings it back)
+        // Its close button (View > Legends brings it back)
         const QRect close(box.right() - 18, box.top() + 4, 14, 14);
         painter.setPen(QColor(0xee, 0xe8, 0xd5, 170));
         painter.drawText(close, Qt::AlignCenter, QString(QChar(0x00d7)));
@@ -1854,15 +2010,12 @@ void View::drawLegends(QPainter& painter)
         {
             const int y = bar.bottom() - (bar.height() * k) / (ticks - 1);
             const bool end = k == 0 || k == ticks - 1;
-            // (H191: the lowest and the highest number are typed over by a click on them -- underlined with dots to say so, in blue when they are the ones typed)
             painter.setPen(b.manual && end ? QColor(0x7c, 0xc0, 0xff) : QColor(0xee, 0xe8, 0xd5));
             painter.drawLine(bar.right(), y, bar.right() + 4, y);
             const QString text = num(b.lo + (b.hi - b.lo) * k / (ticks - 1));
             const QRect labelRect(bar.right() + 8, y - fm.height() / 2, textW, fm.height());
             if (end)
             {
-                // (H191, the user, 2026-11-14: "NOT COMMUNICATED TO THE USER AT ALL HOW TO EDIT IT. MAKE IT CLEAR WHERE THEY CAN EDIT. And with the legend I mean EVERY LEGEND."): the two numbers that can be typed are in
-                // a box like a field to type in, a pencil after them, and the Auto switch is always there -- dim when the ends are the values', lit when they were typed
                 const int w = fm.horizontalAdvance(text);
                 const QRect field(labelRect.left() - 3, labelRect.top() - 1, w + 22, labelRect.height() + 2);
                 painter.setPen(QPen(QColor(0x7c, 0xc0, 0xff, b.manual ? 230 : 150), 1));
@@ -1877,7 +2030,7 @@ void View::drawLegends(QPainter& painter)
             else painter.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, text);
         }
         {
-            const QRect pill(box.left() + 10, bar.bottom() + 5, fm.horizontalAdvance(T("Auto")) + 12, fm.height() + 2);
+            const QRect pill(box.left() + 10, bar.bottom() + fm.height() / 2 + 5, fm.horizontalAdvance(T("Auto")) + 12, fm.height() + 2);
             painter.setPen(QPen(b.manual ? QColor(38, 139, 210, 230) : QColor(0x93, 0xa1, 0xa1, 160), 1));
             painter.setBrush(b.manual ? QBrush(QColor(38, 139, 210, 120)) : QBrush(Qt::NoBrush));      // (QBrush on both sides: `QColor : Qt::NoBrush` is a QColor, and Qt::NoBrush a black one)
             painter.drawRoundedRect(pill, 4, 4);
@@ -1890,8 +2043,6 @@ void View::drawLegends(QPainter& painter)
     publishFixed();
 }
 
-// H191 (the user, 2026-11-13: "Legend bounds should be adjustable in the legend"): a click on the lowest or the highest number of a legend bar opens a box on it; Return takes the number typed
-// (in the unit the numbers are shown in) as that end of the scale, Escape gives it up
 void View::editLegendEnd(const LegendEnd& end)
 {
     if (!m_legendEdit)
@@ -2146,7 +2297,26 @@ void View::mouseMoveEvent(QMouseEvent* event)
     QOpenGLWidget::mouseMoveEvent(event);
     event->accept();
     m_lastPos = event->pos();
+    if (m_wait.on || m_corner.waiting) m_overlay->update();
 
+    if (m_corner.pressed)
+    {
+        dragCorners(event->pos());
+        mouse.pos = event->pos();
+        return;
+    }
+    if (!m_leftDown)
+    {
+        int k = -1;
+        Shape* mesh = meshCornerUnder(event->pos(), k);
+        const int line = mesh ? mesh->sourceLine() : -1;
+        if (line != m_cornerHoverLine || (mesh ? k : -1) != m_cornerHover)
+        {
+            m_cornerHoverLine = line;
+            m_cornerHover = mesh ? k : -1;
+            m_overlay->update();
+        }
+    }
     if (m_insertBody)
     {
         // (a press on the surface of a body made of points that moves: the point is put where it was pressed -- the script is edited, and when the point is there and selected the drag of it goes on: see
@@ -2155,12 +2325,31 @@ void View::mouseMoveEvent(QMouseEvent* event)
         {
             Shape* body = m_insertBody;
             m_insertBody = nullptr;
+            if (!body->meshCorners().empty())
+            {
+                // (an imported mesh: the point is written into its import_model call; it is numbered after the others, and the drag goes on with it)
+                const int line = body->sourceLine();
+                m_corner = CornerDrag();
+                m_corner.pressed = true;
+                m_corner.waiting = true;
+                m_corner.line = line;
+                m_corner.corner = int(body->meshCorners().size());
+                m_corner.corners = QList<int>{m_corner.corner};
+                m_corner.press = m_insertPressPos;
+                m_cornerPicked.remove(line);
+                emit(newPointWait(true));
+                emit(surfaceInsertRequested(line, m_insertPress));
+                setPullVirtual(m_insertPress);
+                m_cornerTimer.start();
+                m_overlay->update();
+                mouse.pos = event->pos();
+                return;
+            }
             m_wait = WaitGrip{true, 3, 0, 0, QList<int>{}, true, m_insertPressPos, true, true};
             m_waitTimer.start();
-            setCursor(Qt::BusyCursor);
-            emit(newPointWait(true));           // (the tree of the run that the point makes is read while the button is down: the drag goes on with the point that it names -- the user, 2026-11-10: "the point gets created but doesnt followed the held down cursor")
+            emit(newPointWait(true));
             emit(surfaceInsertRequested(body->sourceLine(), m_insertPress));
-            setPullVirtual(m_insertPress);          // (the point is drawn where it was pressed at once, the script has it a moment later: the user, 2026-11-02, "the point should at least be created insnatly")
+            setPullVirtual(m_insertPress);
             m_overlay->update();
         }
         mouse.pos = event->pos();
@@ -2405,8 +2594,6 @@ void View::mouseMoveEvent(QMouseEvent* event)
             drag_dir * QVector3D::dotProduct(cursor_pos - drag_start, n2) /
             QVector3D::dotProduct(drag_dir, n2);
 
-        // The snapping mode, with Snap handles on: the surface that is pulled goes to the lines of the grid -- the point of it that was pressed, moved along the pull, lands on a line of the grid (a node, when
-        // the pull is along an axis), or in whole steps of it along a pull that is not (the user, 2026-10-28: "Snapping needs to work for handle dragging as well, this should also be a toggable option")
         if (snapActive() && m_snap.snapHandles && drag_dir.lengthSquared() > 1e-12f)
         {
             const QVector3D dir = drag_dir.normalized();
@@ -2417,12 +2604,30 @@ void View::mouseMoveEvent(QMouseEvent* event)
         static const bool timing = std::getenv("FIELDES_TIMING") != nullptr;
         QElapsedTimer clock;
         if (timing) clock.start();
-        // (the numbers of a gizmo on the same part stay where they are)
+        auto from = drag_target->getVars();
+        const auto& idle = drag_target->pullIdle();
+        for (const auto& kv : idle) from[kv.first] = kv.second;
+        const Eigen::Vector3f target(cursor_pos.x(), cursor_pos.y(), cursor_pos.z());
         auto sol = libfive::Solver::findRoot(
-                *drag_eval.first, drag_eval.second,
-                drag_target->getVars(),
-                {cursor_pos.x(), cursor_pos.y(), cursor_pos.z()},
+                *drag_eval.first, drag_eval.second, from, target,
                 drag_target->pullMask(), 25000, drag_weights);
+        // The surface still does not reach the pointer: something that was not at the press cuts it off.  Those idle numbers alone are solved for, on the part of the field that holds the pointer: a number
+        // that shapes any surface is never moved by this
+        if (!idle.empty())
+        {
+            for (const auto& kv : sol.second) drag_eval.first->setVar(kv.first, kv.second);
+            const auto at = drag_eval.first->valueAndPush(target);
+            if (at.first > 1e-4f)
+            {
+                std::map<libfive::Tree::Id, float> now = from;
+                for (const auto& kv : sol.second) now[kv.first] = kv.second;
+                auto held = drag_target->pullMask();
+                for (const auto& kv : now) if (!idle.count(kv.first)) held.insert(kv.first);
+                const auto more = libfive::Solver::findRoot(*drag_eval.first, at.second, now, target, held, 25000, drag_weights);
+                for (const auto& kv : more.second) sol.second[kv.first] = kv.second;
+                sol.first = more.first;
+            }
+        }
         const qint64 tSolved = timing ? clock.nsecsElapsed() : 0;
         emit(varsDragged(QMap<libfive::Tree::Id, float>(sol.second)));
         const qint64 tWritten = timing ? clock.nsecsElapsed() : 0;
@@ -2562,7 +2767,6 @@ void View::mousePressEvent(QMouseEvent* event)
         return;
     }
 
-    // H191: a click on the lowest or the highest number of a legend types that end of the scale; on the Auto under a bar that has typed ends gives the values' own back
     if (event->button() == Qt::LeftButton)
     {
         for (const auto& a : legend_auto)
@@ -2658,6 +2862,13 @@ void View::mousePressEvent(QMouseEvent* event)
                 beginGizmoDrag(grip, event->pos());
                 if (gizmo_drag)
                 {
+                    if (!(event->modifiers() & Qt::ControlModifier))
+                        if (Shape* under = pointDotAt(event->pos()))
+                        {
+                            m_dotPressLine = dotLine(under);
+                            m_dotPressPos = event->pos();
+                            m_dotMoved = false;
+                        }
                     press_pos = QPoint(-100000, -100000);   // not a selection click
                     press_target = nullptr;
                     return;
@@ -2742,12 +2953,15 @@ void View::mousePressEvent(QMouseEvent* event)
                     press_pos = QPoint(-100000, -100000);   // (a click is made at the release)
                     press_target = nullptr;
                     drag_target = nullptr;
-                    m_dotPressLine = dotLine(dot);
-                    m_dotPressPos = event->pos();
-                    m_dotMoved = false;
+                    const int pressed = dotLine(dot);
                     beginGizmoDrag(GizmoGrip{dot, 3, 0}, event->pos());
-                    if (gizmo_drag) return;
-                    m_dotPressLine = -1;
+                    if (gizmo_drag)
+                    {
+                        m_dotPressLine = pressed;
+                        m_dotPressPos = event->pos();
+                        m_dotMoved = false;
+                        return;
+                    }
                 }
                 if (direct && !numbers)
                 {
@@ -2756,7 +2970,7 @@ void View::mousePressEvent(QMouseEvent* event)
                     setCursor(Qt::BusyCursor);
                     press_pos = QPoint(-100000, -100000);   // (the select is made here, not by the release)
                     press_target = nullptr;
-                    emit(shapeClicked(dotLine(dot)));
+                    emit(dotClicked(dotLine(dot)));
                     return;
                 }
                 drag_target = nullptr;
@@ -2767,6 +2981,36 @@ void View::mousePressEvent(QMouseEvent* event)
                 rect_add = press_ctrl;
                 mouse.state = mouse.DRAG_RECT;
                 return;
+            }
+            // A corner of an imported mesh: its dot is drawn while the model is selected, and is pressed and dragged as the dot of a point is.  Ctrl + click picks several, which move together
+            {
+                int k = -1;
+                if (Shape* mesh = meshCornerUnder(event->pos(), k))
+                {
+                    const int line = mesh->sourceLine();
+                    press_pos = QPoint(-100000, -100000);   // not a selection click
+                    press_target = nullptr;
+                    drag_target = nullptr;
+                    QList<int>& chosen = m_cornerPicked[line];
+                    if (event->modifiers() & Qt::ControlModifier)
+                    {
+                        if (!chosen.removeOne(k)) chosen << k;
+                    }
+                    else
+                    {
+                        if (!chosen.contains(k)) chosen.clear();
+                        m_corner = CornerDrag();
+                        m_corner.pressed = true;
+                        m_corner.line = line;
+                        m_corner.corner = k;
+                        m_corner.corners = QList<int>{k};
+                        for (int other : chosen)
+                            if (other != k) m_corner.corners << other;
+                        m_corner.press = event->pos();
+                    }
+                    m_overlay->update();
+                    return;
+                }
             }
             syncPicker();
             auto picked = pickedNear(event->pos());
@@ -2805,9 +3049,6 @@ void View::mousePressEvent(QMouseEvent* event)
                     if (!lineShape->isCurve()) beginPull(event->pos());
                     return;
                 }
-                // The line of an edge of a body (edge_at) cannot be pulled, but it is a model of the tree like any other, and a click on it selects it.  It has no pixel in the picture of what is pressed, so the
-                // press found the body behind it, or nothing (the user, 2026-11-04: "when left clicking an edge it does not get selected in the model tree like every other obejct does"; measured in a window:
-                // "nothing to pull at ... picked 0 (line -1)").  A press within a few pixels of it -- the test the right click makes -- is the line's: a click selects it, and a drag from it draws the selection rectangle
                 {
                     Shape* edgeShape = nullptr;
                     QVector3D edgeHit;
@@ -2911,9 +3152,6 @@ void View::mousePressEvent(QMouseEvent* event)
                 else if (prism->hasPrism() && prism->isSelected() && !prism->isLocked() && !prism->isSymmetryImage() && prism->sourceLine() >= 0 && !(event->modifiers() & Qt::ShiftModifier)
                          && prism->prismEndAt(toModelPos(event->pos()), wall, false))
                 {
-                    // The press is on the end of the extrusion that is selected, but the end is not a number of its own yet: the first selection writes `handles(extrusion, [a, b])` and the run that answers that edit
-                    // is still going.  The press used to be dropped ("nothing to pull ... numbers to pull it by no"; the user, 2026-11-04: "it does work, but only after the script has ran fully ... like 5 seconds"):
-                    // it is held now and made again when the run is in, if the button is still down
                     press_pos = QPoint(-100000, -100000);
                     press_target = nullptr;
                     drag_target = nullptr;
@@ -2969,10 +3207,25 @@ void View::mousePressEvent(QMouseEvent* event)
                     std::swap(pick_depth, pick_depth_bodies);
                 }
             }
-            // A body made of points (morph_polyhedron, morph_body): a press on its surface that moves puts a point there and goes on dragging it, as a press on the outline of a profile does (the user, 2026-10-28:
-            // "dragging the surfcae should do the exact same thing as it does for the profile just in 3d, which is inserting a point and moving that point around"); one that does not move selects the body
-            if (drag_target && drag_target->isPointBody() && !(event->modifiers() & Qt::ControlModifier) && drag_target->sourceLine() >= 0 && !drag_target->isLocked())
+            if (drag_target && (drag_target->isPointBody() || (drag_target->morphPlaced() && !drag_target->meshCorners().empty()) ||
+                                (showsCorners(drag_target) && !pullableAt(drag_target, event->pos()))) && !(event->modifiers() & Qt::ControlModifier) &&
+                drag_target->sourceLine() >= 0 && !drag_target->isLocked())
             {
+                if (qEnvironmentVariableIsSet("FIELDES_TIMING") && !drag_target->meshCorners().empty())
+                {
+                    int nearest = -1;
+                    double away = 1e18;
+                    for (int k = 0; k < int(drag_target->meshCorners().size()); ++k)
+                    {
+                        if (!drag_target->meshCorners()[size_t(k)].shown) continue;
+                        const QPointF q = toScreen(cornerDotAt(drag_target, k));
+                        const double d = std::hypot(q.x() - event->pos().x(), q.y() - event->pos().y());
+                        if (d < away) { away = d; nearest = k; }
+                    }
+                    fprintf(stderr, "[corner] press at %d %d took no corner: dots shown %d, nearest corner %d at %.1f px\n",
+                            event->pos().x(), event->pos().y(), showsCorners(drag_target) ? 1 : 0, nearest, away);
+                    fflush(stderr);
+                }
                 press_pos = QPoint(-100000, -100000);       // (the click is made at the release, below)
                 press_target = nullptr;
                 m_insertBody = drag_target;
@@ -3069,9 +3322,6 @@ void View::mousePressEvent(QMouseEvent* event)
             right_press_pos = event->pos();
             right_press_target = (picked && int(picked) <= shapes.size()) ? shapes.at(picked - 1) : nullptr;
             right_press_point = right_press_target ? toModelPos(event->pos()) : QVector3D();
-            // A line -- the outline of a 2D shape, a curve, an edge made of a body -- has no pixel in the picture of what is pressed, so the body behind it was what the click found and the menu of
-            // the body was shown (the user, 2026-10-29, right-clicking an edge on a box: "it instead counts as a right click for the body in the background ... 2D bodies should always be
-            // prioritized over bodies").  What is within a few pixels of a line is the line's: its menu is the one that has fillet and chamfer.  The same test as the hover and the left press make
             Shape* lineShape = nullptr;
             QVector3D lineHit;
             int linePiece = 0;
@@ -3094,12 +3344,11 @@ static int editRootLine(const Shape* s)
 
 void View::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (event->button() == Qt::LeftButton) m_clickModelPos = toModelPos(event->pos());
     if (event->button() == Qt::LeftButton) m_endPressHeld = false;            // (a held press of an end face is let go: see replayEndPress)
     QOpenGLWidget::mouseReleaseEvent(event);
     event->accept();
     if (event->button() == Qt::LeftButton) m_leftDown = false;
-    // (what was being moved has landed: the mark of where it landed goes, and the hover brings its own back -- not on a right click, which opens the menu that puts something down at the mark:
-    // the mark stays there until the menu is closed, 2026-10-27, the user: "the snap cursor disappears when you right click to place, that is unacceptable")
     if (event->button() == Qt::LeftButton) clearSnapMark();
     if (m_insertBody)
     {
@@ -3178,6 +3427,11 @@ void View::mouseReleaseEvent(QMouseEvent* event)
         cancelWaitingGrip();        // (a press that waited for the real gizmo and was let go: nothing to do)
         return;
     }
+    if (m_corner.pressed && event->button() == Qt::LeftButton)
+    {
+        releaseCorner();
+        return;
+    }
     if (gizmo_drag)
     {
         if (gizmo_drag && (gizmo_active.kind == 9 || gizmo_active.kind == 1 || gizmo_active.kind == 6) && gizmo_active.group) groupFrameCommit();
@@ -3198,7 +3452,7 @@ void View::mouseReleaseEvent(QMouseEvent* event)
             emit(regionGrown(m_grownMin, m_grownMax));
         }
         emit(dragEnd());
-        if (dotClickLine >= 0) emit(shapeClicked(dotClickLine));
+        if (dotClickLine >= 0) emit(dotClicked(dotClickLine));
         m_overlay->update();
         return;
     }
@@ -3237,6 +3491,10 @@ void View::mouseReleaseEvent(QMouseEvent* event)
         if (press_ctrl)
         {
             if (line >= 0) emit(shapeToggled(line));
+        }
+        else if (line >= 0 && press_target->isPoint())
+        {
+            emit(dotClicked(line));
         }
         else
         {
@@ -3675,16 +3933,11 @@ float View::snappedAlong(const QVector3D& from, const QVector3D& dir, float dist
     return std::round(distance / step) * step;
 }
 
-// How far from the cursor, in pixels, the spotlight of the snapping lattice reaches -- and the pick with it: the junction that the spotlight lights the strongest is the one that is marked (the user, 2026-10-28:
-// "the junction is not recognized as the closest one"; with the pick's own limit at forty pixels, a cursor between junctions lit one that the mark then did not go to)
 static double snapSpotRadius(int width, int height)
 {
     return std::max(56.0, std::min(96.0, 0.075 * double(std::min(width, height))));
 }
 
-// The lattice node that the cursor is over: the one nearest to the cursor on the screen, between the nearest and the farthest rows of the lattice that can be picked (see renderSnapLattice).  What is
-// put down by a click, and what is hovered, goes to what is SEEN -- near the viewport as far from it --, and not to one plane through the middle of the scene (2026-10-27, the user: "You cant seem to
-// place anything close to the viewport and only far away")
 QVector3D View::snapNodeAlongRay(QPoint pos, bool* hit) const
 {
     if (hit) *hit = false;
@@ -3712,9 +3965,6 @@ QVector3D View::snapNodeAlongRay(QPoint pos, bool* hit) const
     for (int k = 1; k < 3; ++k)
         if (std::fabs(u[k]) > std::fabs(u[ax])) ax = k;
     if (std::fabs(u[ax]) < 1e-4f) return QVector3D();
-    // A node is in the slice the way the picture has it: by its distance from the place of the viewer (the picture draws the nodes between two spheres round that place).  Its depth along this line of sight is
-    // not that distance: toward the edge of the picture a node is farther from the viewer than it is deep, so a test of the depth leaves out the drawn junctions at the near limit and the picture shows a
-    // junction that cannot be picked (the user, 2026-10-28: "The grid issue is not fixed" -- the cursor on a lit junction, the mark on a node of the plane through the origin, 70 pixels off)
     const float footSquared = (origin - eye).lengthSquared();
     const float nearSquared = dNear * dNear, farSquared = dFar * dFar;
     if (farSquared < footSquared) return QVector3D();
@@ -3729,8 +3979,6 @@ QVector3D View::snapNodeAlongRay(QPoint pos, bool* hit) const
         if (up) last = first + 4000;
         else first = last - 4000;
     }
-    // The node the cursor is nearest to ON THE SCREEN -- the plain distance in pixels from the cursor to where the node is drawn, whatever the projection (the user, 2026-10-28: "It hsould just be
-    // two dimensionally, where the cursor is the closest on the viewport") --, within a limit: what is pointed at is what is picked.  Of two that are as near (within half a pixel), the nearer to the viewer
     QVector3D best;
     float bestPixels = 1e30f;
     bool found = false;
@@ -3744,9 +3992,6 @@ QVector3D View::snapNodeAlongRay(QPoint pos, bool* hit) const
         const QVector3D p = origin + u * t;
         const QVector3D base(std::round(p.x() / step) * step, std::round(p.y() / step) * step, std::round(p.z() / step) * step);
         const int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-        // The nodes of this plane round the one that is nearest the line IN SPACE -- three by three of them: the node that is nearest on the SCREEN is not always that one.  Seen at a slant, the squares of a
-        // plane are parallelograms, and the junction that is under the cursor can be a neighbour of the one that is nearest the line (the user, 2026-10-28: "the junction is not recognized as the closest one",
-        // with the junction he was on shining by the spotlight, which goes by the distance on the screen)
         static const int around[3] = {0, -1, 1};
         for (int ii = 0; ii < 3; ++ii)
             for (int jj = 0; jj < 3; ++jj)
@@ -3781,8 +4026,6 @@ QVector3D View::snapNodeAlongRay(QPoint pos, bool* hit) const
     return found ? best : QVector3D();
 }
 
-// For a test window: the cursor put, one by one, on junctions that the lattice picture draws, and the node that the pick gives there.  What is hovered exactly on a drawn junction has to be that junction (the
-// user, 2026-10-28: "the junction is not recognized as the closest one"); the report says how many are, and for the ones that are not, where the pick went and why the junction was not a candidate
 QString View::snapSelfCheck(int limit, bool throughPlace)
 {
     if (!m_snapImageDrawn || m_snapLines.isEmpty()) return QStringLiteral("snapcheck: no lattice picture is drawn (is the snapping mode on, and the lattice shown?)\n");
@@ -3818,7 +4061,7 @@ QString View::snapSelfCheck(int limit, bool throughPlace)
         m_snapStickValid = false;
         bool hit = false;
         QVector3D node;
-        if (throughPlace) { node = snapPlace(pos, nullptr, false); hit = true; }       // (H157: what a hover puts the mark on, with a model under the cursor or not)
+        if (throughPlace) { node = snapPlace(pos, nullptr, false); hit = true; }
         else node = snapNodeAlongRay(pos, &hit);
         const double truePixels = std::hypot(j.at.x() - pos.x(), j.at.y() - pos.y());
         const QPointF got = toScreen(node);
@@ -3902,10 +4145,6 @@ QVector3D View::snapPlace(QPoint pos, const Shape* exclude, bool toPoints) const
     QVector3D surface;
     if (surfacePointAt(pos, surface))
     {
-        // H157 (the user's report, 2026-11-08, "Grid snapping further from the origin is inaccurate ... I expect the highlighted grid sections to have the snapping cursor attach to, instead of others in the
-        // vicinity but further away"): the node nearest the surface point IN SPACE is rounded coordinate by coordinate, and where the face is not on a plane of the lattice it is a node behind the face or in front of it,
-        // not the junction that is lit under the cursor -- the lit one is the nearest ON THE SCREEN (snapNodeAlongRay).  Of the eight nodes of the cell of the lattice that holds the surface point, the one
-        // nearest the cursor on the screen is taken; of two that are as near (within half a pixel), the nearer to the surface point
         const float step = snapStep();
         if (step > 0)
         {
@@ -3926,9 +4165,6 @@ QVector3D View::snapPlace(QPoint pos, const Shape* exclude, bool toPoints) const
                     best = node;
                 }
             }
-            // H157 again (the user, 2026-11-09, his picture of the far face of a long box: "WHEN THEY ARE HOVERED, THE GRID LOCK CURSOR IS NOT ON THE GRID JUNCTION THAT IT IS THE CLOSEST TO"): the lattice is drawn over
-            // everything, so the junction that is lit under the cursor is any junction of the slice along the line of sight, in front of the surface or behind it -- not only one of the eight nodes round the surface point.
-            // The junction that is nearest on the screen of ALL the junctions that are drawn (snapNodeAlongRay, the pick that has no model under the cursor) is taken; of two that are as near (within half a pixel), the one nearer to the surface point
             bool rayHit = false;
             const QVector3D rayNode = snapNodeAlongRay(pos, &rayHit);
             if (rayHit)
@@ -3946,8 +4182,6 @@ QVector3D View::snapPlace(QPoint pos, const Shape* exclude, bool toPoints) const
     return found ? node : snapPoint(plane, exclude, false);
 }
 
-// The mark of where it snaps to: a ring and a cross at the node (a square for a point that is there) with its numbers beside it -- under the cursor while nothing is held, and where it lands while
-// something is moved (2026-10-27, the user: "there is NO INDICATOR WHERE IT IS CURRENTLY SNAPPING TO")
 void View::setSnapMark(const QVector3D& at, bool onPoint)
 {
     if (m_snapMark.valid && m_snapMark.at == at && m_snapMark.onPoint == onPoint) return;
@@ -4002,9 +4236,6 @@ void View::announceSnap()
 {
     if (!m_snap.on) m_snapMark.valid = false;
     emit(snapChanged());
-    // H169 (the user, 2026-11-09, "IT IS UFCKING SLOW IT TAKES LIKE 10 SECONDS BEFORE IT APPEARS"): MEASURED in the log of an empty scene -- after `press gridShow` and 1.5 s of an idle event loop there was no "[snap] the grid's draw (shown)" line: it came only
-    // when the next picture forced a paint.  The grid is drawn by the 3D pass; `m_overlay->update()` repaints the 2D overlay only, so showing or hiding the grid, turning the mode on or off, or changing its step repainted the viewport only when
-    // something else did (a mouse move over it).  The viewport is painted now
     update();
     m_overlay->update();
 }
@@ -4093,22 +4324,10 @@ bool View::renderSnapLattice(int& stride) const
     const float pixelsOfStep = std::max(1.0f, stepV * 0.5f * float(std::min(W, H)));
     const int cap = 12000 + int(std::min(60000.0f, 3.0f * float(W) * float(H) / (pixelsOfStep * pixelsOfStep)));
 
-    // The lattice is seen out to the viewing distance of the card, a share of the way from the viewer to the place looked at (1 is that place: the card's 115 % is fifteen hundredths of the way
-    // farther on), and fades steadily out into that distance: the lines nearest the viewer are the strongest and the thinnest-drawn farthest, so that of two lines next to each other the nearer
-    // one is told by its tone and its width.  It is not thicker than its nodes can be told from each other and be counted: what the viewer sees between the two limits is a pyramid of the
-    // picture's shape, area (b^3 - a^3) / 12 view units cubed, with a node to every stepV^3 of it, and where that would be more than `cap` nodes both limits are brought in -- at the place looked
-    // at there are always a few rows
-    // The lattice fills the whole picture and fades only with the distance of its rows: it has no round patch and no rim (the tester's feedback on version 1.2.0, point 1, and the user, 2026-11-10: the round
-    // outline where the grid stops "looks trippy", "the solution is to remove that outline"; from 2026-10-28 it was a circle round the middle of the picture that faded out toward its rim)
     float hFar = float(m_snap.distance) / 100.0f - 1.0f;
     // (and at least about four rows deep however far the view is zoomed in: a step that is wider than the slice would leave nothing of the lattice to see or to snap to)
     hFar = std::max(hFar, 4.0f * stepV / (1.4f * eyeV));
-    // The slice is as it was -- a little in front of the place looked at to a share behind it -- and read as it was: that is what could be read (2026-10-27, the user, of a deeper slab: "the previous version
-    // looked way better and way way more readable ... I would have only tweaked it a little bit so that you can select some stuff closer to the viewport camera").  What is added toward the viewer,
-    // so that something can be put down nearer to it, is the same rows as before and then a stretch of fainter ones that fade in from the nearest limit
     float hOld = std::min(0.4f * hFar, 0.5f);
-    // (it reaches as far toward the viewer as the fog begins, about a third of how far it reaches away: the user, 2026-10-28, of the slice that reached a fifth of the way to the viewer and an eighth of it
-    // away from there: "there is no balance on how far you can see in the distance vs. how close to the screen you can get ... moving it somewhat back")
     float hNear = hOld;
     auto nodesIn = [&](float s) {
         const float b = 1.0f + s * hFar, a = 1.0f - s * hNear;
@@ -4139,7 +4358,6 @@ bool View::renderSnapLattice(int& stride) const
     // (how strong a line is at a distance t from the viewer, 1 being the place the view looks at: from where the slice began, in front of that place, it falls steadily to 0 at the far limit -- the distance
     // fog --; the rows that are added in front of it fade in from the nearest limit to that strength, so that the lattice does not start with an edge)
     auto strength = [&](float t) {
-        // (nearer than where the fog begins the lines are whole: the rows toward the viewer do not fade in -- 2026-10-28, the user: "their visbility should only fade in the distance, thats make depth easier to understand")
         if (t < tOld) return 1.0f;
         const float u = std::min(1.0f, (t - tOld) / std::max(1e-3f, tLimit - tOld));
         return (1.0f - u) * (1.0f - u);
@@ -4195,9 +4413,6 @@ bool View::renderSnapLattice(int& stride) const
         tOld = 1.0f - (1.0f - tOld) * 0.8f;
         if (attempt >= 8 || (tLimit - tNear) * eyeV < 2.0f * stepV) return false;
     }
-    // (the rows that are drawn, kept: a click and a move go to a node between these two limits -- see snapNodeAlongRay -- and a node that is too faint to be drawn is not one of them)
-    // (what can be picked is what is drawn, the faint far junctions too: one that is hovered and drawn has to be the one that is selected -- the user, 2026-10-28, of a faint junction in the background that was
-    // hovered and not selected, the pick having gone to the plane through the origin because nothing that was drawn was near)
     m_snapSlabNear = tNear;
     // (out to where the picture still draws a node: a strength of 0.06 -- (1 - u)^2 -- is at u = 0.755 of the way from where the fog begins to the far limit)
     m_snapSlabFar = tOld + 0.755f * (tLimit - tOld);
@@ -4250,8 +4465,6 @@ void View::ensureSnapLattice()
     if (m_snapImageKept && M == m_snapImageM && step == m_snapImageStep && m_snap.distance == m_snapImageDistance && size() == m_snapImageSize && ratio == m_snapImageRatio) return;
     if (!m_snap.on || !m_snap.show)
     {
-        // H169 (the user, 2026-11-09: "The grid is too slow sometimes. It should be prerendered and cached so that when hidden and unhidden it is there immediately, instead of this delay period."): while the grid is
-        // hidden (or the mode is off) its lines are still chosen for the camera, once the camera has stood still for a moment, so that showing it again finds them ready
         const unsigned gen = ++m_snapPrerenderGen;
         QTimer::singleShot(250, this, [this, gen] {
             if (gen != m_snapPrerenderGen || (m_snap.on && m_snap.show) || (m_wp.open && m_wp.exists)) return;
@@ -4400,7 +4613,6 @@ void main()
 void View::drawSnapLattice(const QMatrix4x4& m)
 {
     const bool visible = m_snap.on && m_snap.show;
-    // (H169: a grid that is hidden is drawn ONCE with the colours masked, so that the program is built, the lines are in the graphics card and the driver has compiled it when the grid is shown)
     if ((!visible && (m_latticeWarm || !m_snapImageKept)) || (m_wp.open && m_wp.exists) || m_latticeFailed || m_latticeVerts.empty()) return;
     if (!m_latticeProgram)
     {
@@ -4452,9 +4664,6 @@ void View::drawSnapLattice(const QMatrix4x4& m)
     if (timing) drawClock.start();
     if (!visible)
     {
-        // H169 (the user, 2026-11-09, twice: "THE GRID IS STILL SLOW TO LOAD!!!!! MY INSTRUCTION WAS THAT IT IS FUCKING PRERENDERED SO THAT IT ALWAYS APPEARS AND DISAPPEARS INSTANTLY"): the hidden grid is drawn once for real,
-        // with the state of the real draw (blend on, depth off, the same program and lines), into a buffer of 64 x 64 of its own.  The draw with every colour write off, used before, can be left uncompiled by a driver
-        // (a program with nothing to write is not worth its fragment stage), and the first real draw -- the show -- then paid the whole compile: 3.1 s in the timing log of the test
         GLint prevFbo = 0;
         GLint vp[4] = {0, 0, 0, 0};
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
@@ -4484,8 +4693,137 @@ void View::drawSnapLattice(const QMatrix4x4& m)
     glDisable(GL_BLEND);
 }
 
+static const char* kPlaneGridVert = R"GLSL(#version 150
+out vec2 vNdc;
+void main()
+{
+    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    vNdc = p;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)GLSL";
+
+static const char* kPlaneGridFrag = R"GLSL(#version 150
+uniform mat4 invM;
+uniform vec4 rowW;
+uniform vec3 o;
+uniform vec3 u;
+uniform vec3 v;
+uniform vec3 n;
+uniform float gridStep;
+uniform float showGrid;
+uniform float kPx;
+in vec2 vNdc;
+out vec4 color;
+
+// how much of a pixel the lines of the spacing sp cover in the coordinate c, where one pixel is fw wide
+float lines(float c, float sp, float fw, float halfW)
+{
+    float d = abs(fract(c / sp + 0.5) - 0.5) * sp / max(fw, 1e-20);
+    return clamp(halfW + 0.5 - d, 0.0, 1.0);
+}
+
+vec4 over(vec4 dst, vec4 src)
+{
+    float a = src.a + dst.a * (1.0 - src.a);
+    if (a <= 1e-6) return vec4(0.0);
+    return vec4((src.rgb * src.a + dst.rgb * dst.a * (1.0 - src.a)) / a, a);
+}
+
+void main()
+{
+    vec4 a4 = invM * vec4(vNdc, 0.0, 1.0);
+    vec4 b4 = invM * vec4(vNdc, 0.25, 1.0);
+    vec3 a = a4.xyz / a4.w;
+    vec3 d = b4.xyz / b4.w - a;
+    float denom = dot(n, d);
+    float ok = abs(denom) > 1e-9 * length(d) ? 1.0 : 0.0;
+    float t = dot(n, o - a) / (ok > 0.5 ? denom : 1.0);
+    vec3 P = a + t * d;
+    float w = dot(rowW, vec4(P, 1.0));
+    ok *= (w > 0.02) ? 1.0 : 0.0;
+    vec3 r = P - o;
+    float s = dot(r, u);
+    float q = dot(r, v);
+    // (the derivatives are taken before anything is left out: every pixel of a block has to take them)
+    float fws = fwidth(s);
+    float fwq = fwidth(q);
+    float fpm = max(max(fws, fwq), 1e-20);
+    float lod = log(max(fpm * kPx / gridStep, 1e-30)) / log(5.0);
+    float l0 = max(floor(lod), 0.0);
+    float f = clamp(lod - l0, 0.0, 1.0);
+    float spA = gridStep * pow(5.0, l0);
+    float spB = spA * 5.0;
+    float spC = spB * 5.0;
+    float covA = max(lines(s, spA, fws, 0.45), lines(q, spA, fwq, 0.45));
+    float covB = max(lines(s, spB, fws, mix(0.65, 0.45, f)), lines(q, spB, fwq, mix(0.65, 0.45, f)));
+    float covC = max(lines(s, spC, fws, 0.65), lines(q, spC, fwq, 0.65));
+    float gridA = max(max(covA * (52.0 / 255.0) * (1.0 - f), covB * mix(120.0, 52.0, f) / 255.0), covC * (120.0 / 255.0) * f) * showGrid;
+    float axisS = clamp(1.3 - abs(q) / max(fwq, 1e-20), 0.0, 1.0);      // (the plane's own axes through its origin, as the overlay drew them: u in red, v in green)
+    float axisT = clamp(1.3 - abs(s) / max(fws, 1e-20), 0.0, 1.0);
+    // (towards the horizon: nothing at all in a view without perspective, where w is 1 everywhere)
+    float toHorizon = 1.0 - smoothstep(3.0, 12.0, w);
+    vec4 c = vec4(38.0 / 255.0, 139.0 / 255.0, 210.0 / 255.0, 26.0 / 255.0);
+    c = over(c, vec4(147.0 / 255.0, 200.0 / 255.0, 235.0 / 255.0, gridA));
+    c = over(c, vec4(220.0 / 255.0, 50.0 / 255.0, 47.0 / 255.0, 170.0 / 255.0 * axisS));
+    c = over(c, vec4(116.0 / 255.0, 184.0 / 255.0, 31.0 / 255.0, 170.0 / 255.0 * axisT));
+    color = vec4(c.rgb, c.a * toHorizon * ok);
+}
+)GLSL";
+
+void View::drawWorkPlaneGrid()
+{
+    if (!m_wp.open || !m_wp.exists || m_wpGridFailed) return;
+    if (!m_wpGridProgram)
+    {
+        auto* p = new QOpenGLShaderProgram;
+        const bool ok = p->addShaderFromSourceCode(QOpenGLShader::Vertex, kPlaneGridVert) && p->addShaderFromSourceCode(QOpenGLShader::Fragment, kPlaneGridFrag) && p->link();
+        if (!ok)
+        {
+            std::fprintf(stderr, "[workplane] the grid's shader did not build: %s\n", p->log().toUtf8().constData());
+            delete p;
+            m_wpGridFailed = true;
+            return;
+        }
+        m_wpGridProgram = p;
+        m_wpGridVao.create();
+    }
+    const QMatrix4x4 M = camera.M();
+    bool invertible = false;
+    const QMatrix4x4 invM = M.inverted(&invertible);
+    if (!invertible) return;
+    const QVector3D o = m_wp.origin(), u = m_wp.u, v = m_wp.v, n = m_wp.normal();
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    m_wpGridProgram->bind();
+    m_wpGridProgram->setUniformValue("invM", invM);
+    m_wpGridProgram->setUniformValue("rowW", QVector4D(M(3, 0), M(3, 1), M(3, 2), M(3, 3)));
+    m_wpGridProgram->setUniformValue("o", o);
+    m_wpGridProgram->setUniformValue("u", u);
+    m_wpGridProgram->setUniformValue("v", v);
+    m_wpGridProgram->setUniformValue("n", n);
+    m_wpGridProgram->setUniformValue("gridStep", std::max(1e-6f, workPlaneStep()));
+    m_wpGridProgram->setUniformValue("showGrid", m_wp.grid ? 1.0f : 0.0f);
+    m_wpGridProgram->setUniformValue("kPx", 36.0f * float(devicePixelRatioF()));
+    m_wpGridVao.bind();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    m_wpGridVao.release();
+    m_wpGridProgram->release();
+    glDisable(GL_BLEND);
+}
+
+void View::releaseWorkPlaneGrid()
+{
+    if (m_wpGridVao.isCreated()) m_wpGridVao.destroy();
+    delete m_wpGridProgram;
+    m_wpGridProgram = nullptr;
+    m_wpGridFailed = false;
+}
+
 void View::releaseSnapLattice()
 {
+    releaseWorkPlaneGrid();
     if (m_latticeVao.isCreated()) m_latticeVao.destroy();
     if (m_latticeVbo.isCreated()) m_latticeVbo.destroy();
     m_latticeWarmFbo.reset();
@@ -4542,9 +4880,6 @@ void View::drawSnapGrid(QPainter& painter)
     painter.restore();
 }
 
-// The spotlight of the cursor (the user, 2026-10-28: "the junction that the mouse is the closest to hovering (and the beams as well) gain opacity in a circular region around the cursor ... the closer they are
-// to being hovered, the higher the opacity gain"): the junctions of the lattice picture within a circle round the cursor are drawn over it again with their beams, each as much stronger and with beams as much
-// longer as it is nearer the cursor, so that the junction nearest the cursor, with its beams, is the strongest.  The picture itself is not made again for it
 void View::drawSnapGlow(QPainter& painter)
 {
     // (a small circle -- about eighty pixels: the junctions that can be hovered are seen clearly, and the lattice farther off is left as it is)
@@ -4621,7 +4956,6 @@ void View::drawSnapMark(QPainter& painter)
     painter.setRenderHint(QPainter::Antialiasing, true);
     const QColor white(255, 255, 255, 235);
     painter.setBrush(Qt::NoBrush);
-    // (small: a cross with arms of five pixels and a ring of three -- the mark is a point, not a thing that covers what it marks; 2026-10-27, the user: "the cursor is way too big")
     for (int pass = 0; pass < 2; ++pass)
     {
         painter.setPen(QPen(pass == 0 ? white : violet, pass == 0 ? 2.6 : 1.2, Qt::SolidLine, Qt::RoundCap));
@@ -4718,9 +5052,6 @@ void View::setPreviewMesh(QVector<float> vertices, QVector<int> triangles, bool 
         if (a < 0 || b < 0 || c < 0 || a >= points || b >= points || c >= points) continue;
         picture->branes.push_back(Eigen::Matrix<uint32_t, 3, 1>(uint32_t(a), uint32_t(b), uint32_t(c)));
     }
-    // A 2D entry is drawn as the 2D shape the click makes: the same flat flag (so Shape::draw colours it as it colours that shape), as opaque as that shape is, and the boundary of its sheet in the
-    // blue of its outline (see drawOutlines) -- the user, 2026-11-04, H116: "YOU MAKE THE PREVIEW FOR THE 2D SHAPE EXACTLY WHAT THE USER WOULD SEE WHEN THEY PRESS IT".  Every other entry stays the
-    // see-through body it was
     m_ghost->setFlat(flat);
     m_ghostFlat = flat;
     m_ghostOutline.clear();
@@ -4839,9 +5170,6 @@ void View::placementAt(QPoint pos, QVector3D& point, double& scale) const
     }
     point = snapPlace(pos, nullptr, false);          // (the snapping mode: what a click puts down goes to the node of the grid that the cursor is over, near or far)
     scale = scaleAt(pos, point);
-    // (a region that grows to hold what is made -- auto_scale --: the place under the cursor, or in the snapping mode the node of the grid that the cursor is over, is where the model goes, near the viewer as far from
-    // it: the region grows to hold it, the model is not moved in.  It was so for the snapping mode only, and a region left small by a model that was deleted pulled everything made outside it to its edge -- the user,
-    // 2026-11-03, with `view.set_bounds([3, -11, -6], [11, -3, 2], auto_scale=True)` and nothing in the scene: "Creation placement does not work anymore. It does not create on the cursor anymore")
     if (settings.autoScale) return;
     // Nothing outside the render region is drawn: a primitive whose place is outside it goes to the nearest place
     // that is inside (half its size in from the edge), so it is always seen -- in the snapping mode to the nearest node of the grid that is inside, so that it stays on the grid
@@ -4906,6 +5234,13 @@ void View::placeAt(QPoint pos)
         finishPlacement(true);
         return;
     }
+    const bool nearLast = m_wp.mode != 3 && m_wpPlaced.size() >= 2 &&
+                          ((toScreen(m_wpPlaced.last()) - QPointF(pos)).manhattanLength() < 12 || (m_wpPlaced.last() - p).length() < 1e-4f * std::max(1.0f, m_wpPlaced.last().length()));
+    if (nearLast)
+    {
+        finishPlacement(false);
+        return;
+    }
     if (m_wp.mode == 3)
     {
         // (the point; with the symmetry on its images are made with it, by the scene)
@@ -4922,7 +5257,7 @@ void View::placeAt(QPoint pos)
         QList<QList<QVector3D>> strokes = symmetryStrokes(m_wpPlaced);
         QList<QList<QVector3D>> loops;
         joinMeeting(strokes, loops, std::max(1e-4f, 1e-3f * workPlaneStep()));
-        if (!loops.isEmpty()) finishPlacement(false);
+        if (!loops.isEmpty()) finishPlacement(true);
     }
 }
 
@@ -5075,9 +5410,6 @@ void View::createAt(const QString& name, QPoint pos)
     emit(createRequested("primitive", name, point, scale, -1, -1));
 }
 
-// A symmetry that is in use makes what is made at its images too, and a shape made ON one of its mirror planes lies on its own image: every corner is there twice -- the user, 2026-11-03, of a morph
-// polyhedron made with a symmetry in use: "the symmetry on creation ... causes overlapping poins for no reason".  It goes to the side of the plane that the cursor is on, as far as its size, so that it
-// touches the plane and its image does not lie on it (the turns of a symmetry have no plane).  The scripted creation (createAt) and the right-click menu (addCreateEntries) both put a model here
 QVector3D View::offSymmetryPlanes(QVector3D point, double scale)
 {
     if (!m_sym.on || m_sym.kind == Symmetry::Turn) return point;
@@ -5232,9 +5564,6 @@ void View::toggleSymmetry()
 
 void View::newSymmetryAtCursor()
 {
-    // Ctrl+Shift+S makes a new symmetry where the cursor is, and uses it (the user, 2026-10-28: "I want ctrl+shift+s to create a new symmetry at the cursor position when entering symmetry mode"): the point of
-    // the ray under the cursor that a new model would be put at, as the right-click menu finds it -- the middle of the view when the cursor is somewhere else --, its axis and its first plane those of a new symmetry
-    // (the work plane's while its view is open).  The new model is selected, which is to use it, whether there was a symmetry before or not
     QPoint pos = mapFromGlobal(QCursor::pos());
     if (!rect().contains(pos)) pos = rect().center();
     QVector3D point;
@@ -5310,9 +5639,9 @@ void View::setSymmetryAxis(int which)
     QVector3D axis, hint = t.a;
     switch (which)
     {
-    case 0: axis = QVector3D(1, 0, 0); break;
-    case 1: axis = QVector3D(0, 1, 0); break;
-    case 2: axis = QVector3D(0, 0, 1); break;
+    case 0: axis = QVector3D(1, 0, 0); hint = QVector3D(0, 0, 1); break;
+    case 1: axis = QVector3D(0, 1, 0); hint = QVector3D(1, 0, 0); break;
+    case 2: axis = QVector3D(0, 0, 1); hint = QVector3D(0, 1, 0); break;
     case 3:
         if (!m_wp.exists) return;
         axis = m_wp.normal();
@@ -5491,11 +5820,6 @@ static void drawTurns(QPainter& painter, const std::function<QPointF(const QVect
 
 void View::drawSymmetry(QPainter& painter)
 {
-    // The planes of a symmetry are drawn for the bodies that are bound to it -- an image made in it is in the scene --: pale when it is not in use, as the mark that those bodies are symmetry bound,
-    // and as they are while it is in use.  It is the symmetry the BODIES are made in that is drawn, whichever one is selected: a symmetry with no body bound that is off is not drawn at all -- it is
-    // only the one that Shift+S would turn on again, and its planes in the picture were of no use (the user, 2026-10-27: "I like having a small indicator that shows that these bodies are symmetry
-    // bound. Having only the current symmetry though is useless ... should just be hidden completely", and 2026-10-28: "I said it should be object bound and right now it is still just making the
-    // current symmetry see through").  Its row and its card are still there
     std::set<libfive::Tree::Id> bound;
     for (const Shape* s : shapes)
         if (s->isSymmetryImage() && s->symmetrySource()) bound.insert(s->symmetrySource());
@@ -5527,71 +5851,9 @@ void View::drawSymmetry(QPainter& painter)
 void View::drawWorkPlane(QPainter& painter)
 {
     if (!m_wp.open || !m_wp.exists) return;
-    const QVector3D o = m_wp.origin(), u = m_wp.u, v = m_wp.v, n = m_wp.normal();
-    // The part of the plane the picture shows: where the rays through the corners of the viewport meet it
-    float smin = 1e30f, smax = -1e30f, tmin = 1e30f, tmax = -1e30f;
-    int found = 0;
-    for (const QPoint corner : {QPoint(0, 0), QPoint(width(), 0), QPoint(width(), height()), QPoint(0, height())})
-    {
-        QVector3D hit;
-        if (!ringPoint(corner, o, n, hit)) continue;
-        const float s = QVector3D::dotProduct(hit - o, u), t = QVector3D::dotProduct(hit - o, v);
-        smin = std::min(smin, s);
-        smax = std::max(smax, s);
-        tmin = std::min(tmin, t);
-        tmax = std::max(tmax, t);
-        ++found;
-    }
-    const QVector3D lo = settings.min, hi = settings.max;
-    const float reach = (hi.x() > lo.x() ? (hi - lo).length() : 100.0f) * 0.75f;
-    if (found < 4)
-    {
-        // (a plane that is seen edge on: round the origin, as far as the render region reaches)
-        smin = tmin = -reach;
-        smax = tmax = reach;
-    }
-    const float cap = 3.0f * reach;
-    smin = std::max(smin, -cap);
-    tmin = std::max(tmin, -cap);
-    smax = std::min(smax, cap);
-    tmax = std::min(tmax, cap);
-    if (!(smax > smin) || !(tmax > tmin)) return;
-
+    // (the plane itself -- its tint, its grid, its axes -- is drawn by the graphics card, for every pixel of the viewport, so that it has no end: drawWorkPlaneGrid)
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
-    // The plane, a little tinted
-    QPolygonF quad;
-    quad << toScreen(o + u * smin + v * tmin) << toScreen(o + u * smax + v * tmin) << toScreen(o + u * smax + v * tmax) << toScreen(o + u * smin + v * tmax);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(38, 139, 210, 26));
-    painter.drawPolygon(quad);
-    // The grid: every line of its step, a stronger one at every fifth; a coarser one when the step would be closer than a few pixels
-    if (m_wp.grid)
-    {
-        const float step = workPlaneStep();
-        float shown = step;
-        const float span = std::max(smax - smin, tmax - tmin);
-        while (span / shown > 150.0f) shown *= 2.0f;
-        for (int pass = 0; pass < 2; ++pass)
-        {
-            const float lo0 = pass == 0 ? smin : tmin, hi0 = pass == 0 ? smax : tmax;
-            const float a0 = pass == 0 ? tmin : smin, a1 = pass == 0 ? tmax : smax;
-            for (int i = int(std::ceil(lo0 / shown)); i <= int(std::floor(hi0 / shown)); ++i)
-            {
-                const float c = float(i) * shown;
-                const bool strong = i % 5 == 0;
-                painter.setPen(QPen(QColor(147, 200, 235, strong ? 120 : 52), strong ? 1.2 : 0.8));
-                const QVector3D from = pass == 0 ? o + u * c + v * a0 : o + u * a0 + v * c;
-                const QVector3D to = pass == 0 ? o + u * c + v * a1 : o + u * a1 + v * c;
-                painter.drawLine(toScreen(from), toScreen(to));
-            }
-        }
-    }
-    // The plane's own axes through its origin
-    painter.setPen(QPen(QColor(220, 50, 47, 170), 1.6));
-    painter.drawLine(toScreen(o + u * smin), toScreen(o + u * smax));
-    painter.setPen(QPen(QColor(116, 184, 31, 170), 1.6));
-    painter.drawLine(toScreen(o + v * tmin), toScreen(o + v * tmax));
     // The view is a mode: a frame round the viewport says so
     painter.setBrush(Qt::NoBrush);
     painter.setPen(QPen(QColor(38, 139, 210, 150), 2.0));
@@ -5630,6 +5892,14 @@ void View::drawWorkPlane(QPainter& painter)
             painter.setPen(QPen(closing ? QColor(133, 153, 0) : QColor(238, 232, 213), 1.6));
             painter.setBrush(Qt::NoBrush);
             painter.drawEllipse(first, closing ? 13.0 : 11.0, closing ? 13.0 : 11.0);
+        }
+        if (m_wpPlaced.size() >= 2)
+        {
+            const QPointF last = toScreen(m_wpPlaced.last());
+            const bool ending = m_wpCursorValid && (last - toScreen(m_wpCursor)).manhattanLength() < 12;
+            painter.setPen(QPen(ending ? QColor(181, 137, 0) : QColor(181, 137, 0, 175), ending ? 2.2 : 1.5));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawEllipse(last, ending ? 12.0 : 9.0, ending ? 12.0 : 9.0);
         }
     }
     // The images of what is being put down, in the symmetry: the line through them (the way the real one will go) and their points, lighter than the stroke itself
@@ -5955,7 +6225,7 @@ void View::addExportEntries(QMenu* sub, int line)
     }
     if (field)
     {
-        auto grid = sub->addMenu(T("Field on a grid"));
+        auto grid = sub->addMenu(T("Sampled grid"));
         grid->setToolTipsVisible(true);
         grid->setToolTip(T("The field sampled on a regular grid at the resolution of the scene, for other programs"));
         add(grid, T("VTK image data (.vti)"), "field", ".vti", true, QString());
@@ -6124,10 +6394,6 @@ void View::showEmptyMenu(QPoint globalPos, QPoint pos, int atLine)
 void View::fillOperationsMenu(QMenu* ops, int line, const QVector3D& point, double scale, int atLine)
 {
     Q_UNUSED(atLine);
-    // Nothing is left out of it for want of a model: an operation with no model to work on -- the script has none, or nothing selected fits -- is written with a placeholder
-    // (`...`) where the model goes, as the analyses of the Engineering menu are.  What has no meaning without a model -- center and bounding_box, which measure one -- is
-    // in the menu of empty space only when the script has one
-    if (line < 0 && (!m_scene || m_scene->hasModel())) addQuickOperations(ops, -1, point, scale);
     fillOperations(ops, line, point, scale);
 }
 
@@ -6141,8 +6407,6 @@ void View::fillEngineeringMenu(QMenu* menu, int line, const QVector3D& point, do
     static const QList<QPair<QString, QString>> categories = {
         {"optimization", T("Optimization")}, {"structural", T("Structural")}, {"thermal", T("Thermal")}, {"fluid", T("Fluid")}, {"manufacturing", T("Manufacturing")}, {"mesh", T("Mesh")}};
     const int at = line < 0 ? atLine : line;
-    // The categories, the first of them Optimization: what designs for an analysis of any domain and what an optimization is given (topology_optimization, parametric_optimization, an analysis
-    // result, an optimization condition), each with a picture of its own (the user, 2026-11-02: "this should be ordered into its own optimization section here")
     for (const auto& c : categories)
     {
         auto sub = menu->addMenu(TypeIcons::icon("simulation", false, c.first), c.second);
@@ -6223,7 +6487,7 @@ void View::addCreateEntries(QMenu* menu, const QVector3D& point, const QVector3D
             if (entries.size() == 1 && g != "Custom blocks")
             {
                 auto a = make(menu, entries.first());
-                a->setText(T("New %1").arg(entries.first()["name"].toString().replace('_', ' ')));         // (a lone parametric surface says what it makes -- "New wave surface" -- not "New surface": the user, 2026-11-03, H92)
+                a->setText(T("New %1").arg(entries.first()["name"].toString().replace('_', ' ')));
                 a->setData(QStringLiteral("category"));         // (a category with one entry is shown as that entry: it goes when it is not valid, as a category does)
                 continue;
             }
@@ -6288,13 +6552,16 @@ void View::showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, d
     auto python = menu->addMenu(TypeIcons::icon("python"), T("Python"));
     python->setToolTipsVisible(true);
     fillPythonMenu(python, point, scale, -1);
-    menu->addSeparator();
-    addQuickOperations(menu, line, point, scale);
-    menu->addSeparator();
+    auto selection = menu->addMenu(TypeIcons::icon("point"), T("Selection"));
+    selection->setToolTipsVisible(true);
+    addQuickOperations(selection, line, point, scale);
+    selection->addSeparator();
     {
         // A resolution of its own for this model: the line is written under its definition (and the scene's resolution is its number)
         const QString type = m_scene ? m_scene->typeAtLine(line) : QString();
-        auto own = menu->addAction(T("Custom resolution"), this, [=]{ if (m_scene) m_scene->addCustomResolution(line); });
+        auto display = ops->addMenu(T("Resolution"));
+        display->setToolTipsVisible(true);
+        auto own = display->addAction(T("Custom resolution"), this, [=]{ if (m_scene) m_scene->addCustomResolution(line); });
         own->setToolTip(T("Draw this model at a resolution of its own -- the number the scene's resolution is, for this model alone: writes custom_resolution(x, number) under its "
                         "definition; the number is a row under the model in the tree, and a click on it selects it in the code"));
         if (type == "field" || type == "point" || type.isEmpty())
@@ -6303,9 +6570,7 @@ void View::showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, d
             own->setToolTip(T("A resolution of its own is for a model that is drawn: a shape, a surface"));
         }
     }
-    // (what makes a point, an edge or a face of the body -- Select Surface and the points -- stands together, below the rest)
-    menu->addSeparator();
-    auto select = menu->addAction(T("Select Surface"), this, [=]{
+    auto select = selection->addAction(T("Select surface"), this, [=]{
         // (after this menu has closed: the menu of the surface selection takes its place)
         QTimer::singleShot(0, this, [=]{ showSelectMenu(globalPos, line, point); });
     });
@@ -6316,7 +6581,6 @@ void View::showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, d
         select->setToolTip(T("The selection spreads from the place you click on the surface, so it is started by right-clicking "
                            "the surface in the viewport."));
     }
-    auto tail = std::make_shared<QList<QPointer<QAction>>>();           // (what stands below what the search puts in: the separator and Delete, taken out and put back below it)
     if (onSurface && m_scene)
     {
         // Near an edge or a corner of the body (the library looks at the surface round the click -- about thirty pixels -- and says what is there, so a click on a face or a smooth
@@ -6324,13 +6588,10 @@ void View::showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, d
         // `edge_at(...)`, like a selected surface is
         // The middle of the face the click is on, as a point (the centre of a disc: the way to put two round parts on one axis): it needs nothing from the search, so it is there at once
         {
-            auto f = menu->addAction(TypeIcons::icon("point"), T("Point at the centre of this face"), this, [=]{ emit(featureRequested(line, point, "face_center")); });
+            auto f = selection->addAction(TypeIcons::icon("point"), T("Face centre point"), this, [=]{ emit(featureRequested(line, point, "face_center")); });
             f->setToolTip(T("A point at the middle of the face of this body that the click is on: face_center(select_surface(body, (x, y, z))) -- the centre of a round face is the centre of its circle"));
         }
-        // (the search runs on a thread of its own, and what it finds is put into the menu, above Delete, when it is done: the menu opens at once, however long the field of the body takes to
-        // read -- the user, 2026-10-28: "try threading, so it doesnt freeze the program")
         const auto offer = [=](const QJsonObject& found) {
-        for (const auto& a : *tail) if (a) menu->removeAction(a);
         const bool corner = found["corner"].isArray(), edge = found["edge"].isObject();
         // (a circular edge has a centre, and a rounding has the corner or the edge it replaced: where the flat faces round it would meet)
         const bool circle = found["circle"].isObject();
@@ -6348,47 +6609,42 @@ void View::showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, d
         {
             if (circle)
             {
-                auto c = menu->addAction(TypeIcons::icon("point"), T("Point at the centre of the circle"), this, [=]{ emit(featureRequested(line, edgeAt, "circle_center")); });
+                auto c = selection->addAction(TypeIcons::icon("point"), T("Circle centre point"), this, [=]{ emit(featureRequested(line, edgeAt, "circle_center")); });
                 c->setToolTip(T("A point at the centre of the circular edge of this body that is nearest the click (the rim of a cylinder or a hole, the base of a cone): circle_center_at(body, (x, y, z)) -- snap parts together by their axes with it"));
             }
             if (roundedCorner)
             {
-                auto r = menu->addAction(TypeIcons::icon("point"), T("Point at the rounded corner"), this, [=]{ emit(featureRequested(line, point, "corner_rounded")); });
+                auto r = selection->addAction(TypeIcons::icon("point"), T("Rounded corner point"), this, [=]{ emit(featureRequested(line, point, "corner_rounded")); });
                 r->setToolTip(T("A point at the corner that the rounding of this body replaced, where the flat faces round it would meet: corner_at(body, (x, y, z), rounded=True)"));
             }
             if (roundedEdge)
             {
-                auto r = menu->addAction(TypeIcons::icon("point"), T("Point on the rounded edge"), this, [=]{ emit(featureRequested(line, point, "edge_rounded")); });
+                auto r = selection->addAction(TypeIcons::icon("point"), T("Rounded edge point"), this, [=]{ emit(featureRequested(line, point, "edge_rounded")); });
                 r->setToolTip(T("A point on the sharp edge that the rounding of this body replaced, where the flat faces on both sides would meet: edge_point_at(body, (x, y, z), rounded=True)"));
             }
             if (corner)
             {
-                auto a = menu->addAction(TypeIcons::icon("point"), T("Point at the corner"), this, [=]{ emit(featureRequested(line, cornerAt, "corner")); });
+                auto a = selection->addAction(TypeIcons::icon("point"), T("Corner point"), this, [=]{ emit(featureRequested(line, cornerAt, "corner")); });
                 a->setToolTip(T("A point exactly at the corner of this body that is nearest the click: corner_at(body, (x, y, z)) -- it is found from the body's field, so it follows the body when the body changes"));
             }
             if (edge)
             {
-                auto p = menu->addAction(TypeIcons::icon("point"), T("Point on the edge"), this, [=]{ emit(featureRequested(line, edgeAt, "edge_point")); });
+                auto p = selection->addAction(TypeIcons::icon("point"), T("Edge point"), this, [=]{ emit(featureRequested(line, edgeAt, "edge_point")); });
                 p->setToolTip(T("A point exactly on the edge of this body that is nearest the click: edge_point_at(body, (x, y, z)) -- any edge, a circle too"));
                 if (found["edge"].toObject()["straight"].isArray())
                 {
-                    auto l = menu->addAction(TypeIcons::icon("curve"), T("Line along the edge"), this, [=]{ emit(featureRequested(line, edgeAt, "edge")); });
+                    auto l = selection->addAction(TypeIcons::icon("curve"), T("Edge line"), this, [=]{ emit(featureRequested(line, edgeAt, "edge")); });
                     l->setToolTip(T("The straight edge of this body that is nearest the click, from corner to corner: edge_at(body, (x, y, z))"));
-                    // (H97, the user, 2026-11-03: "A line along connected edges operation ... accessible in the exact smae place": the same pick, but at every corner where the edge splits it goes on down every
-                    // branch, so every edge that is connected to it is made too)
-                    auto lc = menu->addAction(TypeIcons::icon("curve"), T("Lines along connected edges"), this, [=]{ emit(featureRequested(line, edgeAt, "edges")); });
+                    auto lc = selection->addAction(TypeIcons::icon("curve"), T("Connected edge lines"), this, [=]{ emit(featureRequested(line, edgeAt, "edges")); });
                     lc->setToolTip(T("Every straight edge of this body that is joined to the edge nearest the click, through the corners and on in every direction, each as a line: edge_at(body, (x, y, z)) once for each edge"));
                 }
                 else
                 {
-                    // (every edge that is not a line: a circle is exact -- the rim of a cylinder or a hole, the base of a cone --, any other is followed along the surface where the two faces meet; the user,
-                    // 2026-10-28: "on the diference shown it does not correctly recognize the edge and does not give the option for its selection")
-                    auto l = menu->addAction(TypeIcons::icon("curve"), T("Curve along the edge"), this, [=]{ emit(featureRequested(line, edgeAt, "edge")); });
+                    auto l = selection->addAction(TypeIcons::icon("curve"), T("Edge curve"), this, [=]{ emit(featureRequested(line, edgeAt, "edge")); });
                     l->setToolTip(T("The edge of this body that is nearest the click, as a curve: edge_at(body, (x, y, z)) -- a circle exactly (the rim of a cylinder or a hole, the base of a cone), any other edge followed along the surface where the two faces meet.  Fillet and chamfer take it"));
                 }
             }
         }
-        for (const auto& a : *tail) if (a) menu->addAction(a);
         };
         const auto job = m_scene->featuresNearJob(line, point, 0.3 * scale);
         if (job)
@@ -6402,11 +6658,6 @@ void View::showSurfaceMenu(QPoint globalPos, int line, const QVector3D& point, d
             });
             watcher->setFuture(QtConcurrent::run(job));
         }
-    }
-    if (m_scene)
-    {
-        tail->append(menu->addSeparator());
-        tail->append(menu->addAction(T("Delete"), this, [=]{ m_scene->deleteByLine(line); }));
     }
     watchPreview(menu);
     if (keepCategoriesWithValidEntries(menu)) menu->popup(globalPos);
@@ -6453,7 +6704,7 @@ void View::showSelectMenu(QPoint globalPos, int line, const QVector3D& point)
     form->setContentsMargins(10, 4, 10, 6);
     auto mode = new QComboBox;
     mode->addItem(T("Flat face"), "flat");
-    mode->addItem(T("Round / smooth faces"), "smooth");
+    mode->addItem(T("Round faces"), "smooth");
     mode->setToolTip(T("Flat: spreads while the surface faces the way it does at the click.\n"
                      "Smooth: spreads over round faces (cylinders, fillets) until the surface bends tighter than the angle allows, or to a sharp edge."));
     mode->setCurrentIndex(store.value("select/mode", "flat").toString() == "smooth" ? 1 : 0);
@@ -6609,7 +6860,7 @@ void View::mouseDoubleClickEvent(QMouseEvent* event)
             if (Shape* dot = pointDotAt(event->pos()))
             {
                 const Shape* base = (dot->gizmo().dotOnly && dot->followedShape()) ? dot->followedShape() : dot;
-                if (pointStyleOf(dot) != 0 && base->sourceLine() >= 0)
+                if (pointStyleOf(dot) != 0 && !base->typeFixed() && !dot->typeFixed() && base->sourceLine() >= 0)
                 {
                     cancelPlacement();
                     emit(pointToggleRequested(base->sourceLine()));
@@ -6626,9 +6877,18 @@ void View::mouseDoubleClickEvent(QMouseEvent* event)
     if (Shape* dot = pointDotAt(event->pos()))
     {
         const Shape* base = (dot->gizmo().dotOnly && dot->followedShape()) ? dot->followedShape() : dot;
-        if (pointStyleOf(dot) != 0 && base->sourceLine() >= 0)
+        if (pointStyleOf(dot) != 0 && !base->typeFixed() && !dot->typeFixed() && base->sourceLine() >= 0)
         {
             emit(pointToggleRequested(base->sourceLine()));
+            return;
+        }
+    }
+
+    {
+        int k = -1;
+        if (meshCornerUnder(event->pos(), k))
+        {
+            m_corner = CornerDrag();
             return;
         }
     }
@@ -6790,9 +7050,6 @@ void View::drawTriad(QPainter& p)
 
 int View::pointStyleOf(const Shape* s) const
 {
-    // H212 (the user, 2026-11-14, on a picture of a morph body and its mirror: "the points on the mirror ... DO NOT GET THE CORRECT POINT TYPES ... Double click to change the type, the special gizmos for each point
-    // type, the visual point type representation. ALL OF IT IS NOT THERE. It should be THE EXACT SAME ON THE ORIGINAL AND THE MIRROR"): the point of an image -- in a symmetry, of a copy -- is the kind of point
-    // that it is the image of: a corner, a spline point, a round corner.  It is not one of the controls of anything itself, so it was asked of nothing and was plain (style 0)
     if (s && s->isPoint() && s->isSymmetryImage())
         if (const Shape* original = originalOfImage(s)) return pointStyleOf(original);
     int index = -1;
@@ -6811,7 +7068,6 @@ bool View::pointOfBody(const Shape* s) const
 {
     // (a body of points has no list of controls to find the point in, as a profile or a line has: it is asked which points it is made of)
     if (!s || !s->isPoint()) return false;
-    // (the point of an image is a point of a body when the point it is the image of is: its rings are the original's, H212)
     if (s->isSymmetryImage())
         if (const Shape* original = originalOfImage(s)) return pointOfBody(original);
     for (const Shape* b : shapes)
@@ -6835,7 +7091,6 @@ bool View::planarRingNormal(const Shape* s, QVector3D& normal) const
 
 bool View::gizmoFrame(const Shape* s, QVector3D F[3]) const
 {
-    // (the frame held from the press is for a point and a symmetry, whose frame the drag does not move; a body's arrows follow its rotation numbers as they change: live, the user, 2026-11-04)
     if (gizmo_drag && gizmo_oriented && gizmo_frame_shape == s && s && ((s->isPoint() && !pointOfBody(s)) || s->isSymmetry()))
     {
         for (int a = 0; a < 3; ++a) F[a] = gizmo_frame[a];
@@ -6863,8 +7118,6 @@ bool View::gizmoFrame(const Shape* s, QVector3D F[3]) const
     }
     if (s && (!s->isPoint() || pointOfBody(s)) && !s->gizmoMapped())
     {
-        // (a point of a body of points is turned by its rings like any body: its arrows follow, live, the user, 2026-11-04, H135, "NOT ROTATING WITH THE GIZMO")
-        // A body that is turned has its arrows along its own axes (the user, 2026-11-04: "the positional gizmo does not get rotated with the body. It should."); a body that is not turned keeps the world's
         const auto& h = s->gizmo();
         const auto& vars = s->getVars();
         for (int a = 0; a < 3; ++a)
@@ -6887,19 +7140,25 @@ bool View::gizmoFrame(const Shape* s, QVector3D F[3]) const
     if (!s || !s->isPoint()) return false;
     int index = -1;
     const Shape* owner = controlOwner(s, index);
-    if (!owner || owner->isFace() || index < 0) return false;
     QVector3D T;
-    if (!owner->curveTangentAt(index, T)) return false;
-    // (the axis of the world that the curve is least along, across it: the same rule as the first frame of a sweep, so the frame is steady along a curve)
-    int axis = 0;
-    for (int i = 1; i < 3; ++i) if (std::fabs(T[i]) < std::fabs(T[axis])) axis = i;
-    QVector3D ref;
-    ref[axis] = 1.0f;
-    QVector3D N = ref - T * QVector3D::dotProduct(ref, T);
-    if (N.length() < 1e-6f) return false;
-    N.normalize();
-    F[0] = N;
-    F[1] = QVector3D::crossProduct(T, N).normalized();
+    if (owner)
+    {
+        if (owner->isFace() || index < 0 || !owner->curveTangentAt(index, T)) return false;
+    }
+    else
+    {
+        bool found = false;
+        for (const Shape* b : shapes) if (b->sweepPathTangent(s, T)) { found = true; break; }
+        if (!found) return false;
+    }
+    const QMatrix4x4 turnOfPoint = s->rotationOf(s->gizmoRotate());
+    const QVector3D way = turnOfPoint.transposed().mapVector(T).normalized();
+    const QVector3D ref = std::fabs(way.z()) < 0.999f ? QVector3D(0, 0, 1) : QVector3D(0, 1, 0);
+    const QVector3D up0 = ref - way * QVector3D::dotProduct(ref, way);
+    if (up0.length() < 1e-6f) return false;
+    const QVector3D up = turnOfPoint.mapVector(up0.normalized()).normalized();
+    F[0] = QVector3D::crossProduct(up, T).normalized();
+    F[1] = up;
     F[2] = T;
     // (the dot of a copy of a point: the frame is the original's, taken through the map of the copy -- where the copy's own curve faces there)
     if (s->gizmoMapped())
@@ -6910,14 +7169,9 @@ bool View::gizmoFrame(const Shape* s, QVector3D F[3]) const
     return true;
 }
 
-// The point a mirror point -- the image of a point in a symmetry -- is the image of: the point of the scene (not an image itself) that shares the most numbers with it, the numbers of the position the image
-// is made of.  The wheel over the dot of a mirror point acts on that point, as a drag of the dot does (the user, 2026-11-04, H119, "The points of the mirror are not scrollable. They should be."; measured
-// in the window: the notch selected the mirror point and changed nothing, for a mirror point has no scale or influence numbers of its own).  Null when there is none
 Shape* View::originalOfImage(const Shape* image) const
 {
     if (!image || !image->isPoint() || !image->isSymmetryImage()) return nullptr;
-    // (the point the image was made from, which the script names -- `_symmetry_of` -- and the scene links: the wheel over the mirror of a spline point of the sheep horn found the wrong original by the
-    // numbers below, a tie that went to the first point of the file, profile_1_p1: the user, 2026-11-04, H119, "IT IS OBVIOUSLY THE FUCKING SPLINE POINTS")
     if (Shape* followed = image->followedShape())
         if (followed->isPoint() && !followed->isSymmetryImage()) return followed;
     const auto& mine = image->getVars();
@@ -6938,12 +7192,6 @@ Shape* View::originalOfImage(const Shape* image) const
     return best;
 }
 
-// The scale numbers of `only` (or, with none given, of every selected shape) times `factor`: every shape that is scaled and has numbers to scale it by -- a point's are what a spline leaves it by
-// and how thick a sweep is at it.  False when none of them has numbers
-// The numbers the wheel scales on a shape, read from the gizmo it was made with -- selected or not: the wheel scales what the mouse is on, it does not pick it (the user, 2026-10-29, the wheel over a point
-// of a morph cube did nothing: Shape::hasGizmo is false for a point that is not selected, so the wheel had selected it, written, and waited for numbers that never counted).  A point's is its influence,
-// `influence=var(...)` -- or, for a point that says none of its own, its scale numbers, which are its influence --; the spline point of a path extrude has its size (its scale numbers) for the plain wheel and
-// its influence with Shift.  Any other shape: its scale numbers
 bool View::wheelNumbers(const Shape* s, bool shift, std::vector<libfive::Tree::Id>& ids) const
 {
     // (a mirror point has no numbers of its own: the numbers are its original's)
@@ -6960,7 +7208,6 @@ bool View::wheelNumbers(const Shape* s, bool shift, std::vector<libfive::Tree::I
     {
         if (!h.splinePoint || shift)
         {
-            // (the influence, for every point; the size only for the points of a path extrude -- the user, 2026-10-28.  A point that has not got the number is selected and given it, see scaleSelectionByWheel)
             if (h.influence && vars.count(h.influence) > 0) ids.push_back(h.influence);
         }
         else scaleIds();
@@ -6986,7 +7233,6 @@ bool View::applyWheelFactor(float factor, Shape* only, bool shift)
             const auto it = vars.find(id);
             if (it == vars.end()) continue;
             float v = std::max(0.01f, it->second * factor);
-            // (a number past what the drawing can show is pulled back to the limit by the first notch, either way: the user, 2026-11-02, "THE VALUES SHOULD BE FUCKING CAPPED, NOT JUST NOT DISPLAY")
             const auto& gz = owner->gizmo();
             if (gz.influenceMax > 0.0 && id == gz.influence) v = std::min(v, float(gz.influenceMax));
             numbers[id] = v;
@@ -7001,8 +7247,6 @@ bool View::applyWheelFactor(float factor, Shape* only, bool shift)
         // A selected sweep is placed by the points of its profile and its path (see groupGizmo): the wheel scales them about the middle of them all -- each point moves along the line from the middle to it -- as the ring of
         // its gizmo does
         bool sweepSelected = false;
-        // (and so is the image of a sweep in a symmetry: its group is its original's points, see groupGizmo -- the user, 2026-11-03, of a mirrored path extrude: "scaling it scales all points at once instead of the shape
-        // like it should")
         for (const Shape* s : shapes) sweepSelected = sweepSelected || (s->isSelected() && s->hasSweep());
         QList<Shape*> members;
         QVector3D middle;
@@ -7099,13 +7343,8 @@ bool View::scaleSelectionByWheel(int delta, QPoint at, bool shift, bool plain)
     if (hovered)
     {
         if (hovered->sourceLine() < 0) return false;
-        // (H98, the user, 2026-11-03: "When hovering a point that is not scrollable the zoom gesture still gets disabled.  This makes no sense and serves no purpose.  Only points that actually interact with
-        // getting hovered and scroll wheeled should ever take up the gesture".  A point that the ring of the gizmo does not scale -- the hard corner of a profile, a corner point of a body of points: see
-        // gizmoAt -- has nothing for the wheel to turn: the notch zooms the view, and the point is neither selected nor waited for)
         QVector3D wheelPlane;
         if (hovered->isPoint() && planarRingNormal(hovered, wheelPlane) && pointStyleOf(hovered) != 2 && pointStyleOf(hovered) != 3) return false;
-        // (H98, the window test of 2026-11-03: the wheel over a free point did not zoom and selected it.  A point that nothing uses -- no control of a profile, a line or a spline, no point of a body -- has nothing
-        // for the wheel to turn, whatever numbers it could be given: the notch zooms the view, and the point is neither selected nor written to)
         {
             int ownerIndex = -1;
             if (hovered->isPoint() && !controlOwner(hovered, ownerIndex) && !pointOfBody(hovered)) return false;
@@ -7114,9 +7353,6 @@ bool View::scaleSelectionByWheel(int delta, QPoint at, bool shift, bool plain)
         if (!wheelNumbers(hovered, shift, have))
         {
             if (hovered->isLocked()) return false;
-            // The point has not got the number the wheel scales -- a point made from the menu says no influence, and a point that was never selected has no gizmo numbers: selecting it writes them into the
-            // script, ONCE.  The notches that come before the script has run again are kept and applied when it has them (a write for each notch hit a call whose text had moved on: the script was corrupted
-            // -- the user's morph cube, 2026-10-28), and a point that had to be selected for it is let go of afterwards: the wheel scales a point, it does not pick it
             if (!m_wheelPendingTimer.isActive())
             {
                 if (!hovered->isSelected() && !m_wheelRestore)
@@ -7145,8 +7381,6 @@ void View::wheelEvent(QWheelEvent *event)
 {
     QOpenGLWidget::wheelEvent(event);
     event->accept();
-    // Ctrl + wheel is the depth pan (the user, 2026-10-28: "With depth pan, I literally just mean the same as right click panning, except into the screen"): the point looked at -- the pivot of the turns --
-    // moves along the line of sight, so that a model can be passed through and is behind you when the view is turned round.  Scroll up goes into the screen.  (Shift + wheel keeps scaling)
     if ((event->modifiers() & Qt::ControlModifier) && !(event->modifiers() & Qt::ShiftModifier))
     {
         const int delta = event->angleDelta().y() != 0 ? event->angleDelta().y() : event->angleDelta().x();
@@ -7160,8 +7394,6 @@ void View::wheelEvent(QWheelEvent *event)
         pick_timer.start();
         return;
     }
-    // The wheel over a point scales it: its size, and with Shift its influence (the user, 2026-10-28), selected or not and without selecting it.  Shift + wheel over nothing scales the selection.  When there is
-    // nothing like that the wheel zooms, as it does
     {
         const bool shift = event->modifiers() & Qt::ShiftModifier;
         if (scaleSelectionByWheel(event->angleDelta().y() != 0 ? event->angleDelta().y() : event->angleDelta().x(), event->pos(), shift, !shift)) return;
@@ -7195,7 +7427,9 @@ void View::checkHoverTarget(QPoint pos)
     // one's colour -- is nothing: every other place that reads the picture says so, and this one read past the list and wrote to what
     // it found there, which corrupted the heap while the mouse moved over a model that was still being made)
     auto target = (picked && int(picked) <= shapes.size()) ? shapes.at(picked - 1) : nullptr;
-    if (target && selectedShapeCount() < 2 && pullableAt(target, pos))
+    QVector3D cut;
+    const bool on_cut = onCutFace(pos, cut);
+    if (target && !on_cut && selectedShapeCount() < 2 && pullableAt(target, pos))
     {
         if (hover_target)
         {
@@ -7211,9 +7445,10 @@ void View::checkHoverTarget(QPoint pos)
         hover_target = nullptr;
     }
 
-    bool changed = (cursor_pos_valid != (bool)target);
-    cursor_pos_valid = target;
-    cursor_pos = toModelPos(pos);
+    const bool under = target || on_cut;
+    bool changed = (cursor_pos_valid != under);
+    cursor_pos_valid = under;
+    cursor_pos = on_cut ? cut : toModelPos(pos);
 
     // Probe a field-coloured model at the surface point
     const bool had_probe = probe_valid;
@@ -7222,7 +7457,7 @@ void View::checkHoverTarget(QPoint pos)
     const bool legend_on = target && (target->hasResult() ||
                                       (show_legends && !hidden_legends.contains(target->colorLabel())));
     // (the supports of a print are one class and carry no number to read: their card says what they are)
-    probe_valid = target && target->hasColorField() && target->colorMap() != "bc" && target->colorMap() != "fit" && target->colorMap() != "support" && legend_on &&
+    probe_valid = target && !on_cut && target->hasColorField() && target->colorMap() != "bc" && target->colorMap() != "fit" && target->colorMap() != "support" && legend_on &&
                   target->probe(cursor_pos, probe_value);
     if (probe_valid)
     {
@@ -7580,7 +7815,6 @@ void View::setFieldView(QString key, FieldViewSettings s)
     update();
 }
 
-// H191 (the user, 2026-11-14: "Legend bound should inherently be editable"): the ends of a field viewer's colours typed in its card's legend, and Auto, which has them found from the field again
 void View::setFieldRange(QString key, float lo, float hi, bool automatic)
 {
     FieldViewer* v = viewer(key);
@@ -7601,8 +7835,6 @@ void View::setFieldRange(QString key, float lo, float hi, bool automatic)
     update();
 }
 
-// H191: the same for the colours of a model coloured by a field, in the Section card's legend.  The model whose colours the plane shows is the first one coloured by a field that is a quantity (the
-// categories -- boundary conditions, fits, supports -- have no ends to type); its ends are kept as the viewport's own legend keeps them
 void View::setSliceColourRange(float lo, float hi, bool automatic)
 {
     Shape* first = nullptr;
@@ -7726,9 +7958,6 @@ FieldSource View::sourceOf(Shape* s) const
 {
     FieldSource src{s->getTree(), s->getVars()};
     src.exactKey = s->exactKey();
-    // (the colours of the boundary conditions, of a fit and of the supports of a print are CATEGORIES -- the number of a region, an amber -- and not a quantity: the viewport's legends leave them out
-    // (drawLegends), and so does the plane.  A section cut that took `bc:1` for its colours showed a rainbow of 0 to 13 and "Inside: bc:1", the user, 2026-11-14: "The section cut displays something
-    // completely odd as its legend with nonsensical numbers and colors not used anywhere")
     const bool categories = s->colorMap() == "bc" || s->colorMap() == "fit" || s->colorMap() == "support";
     if (s->hasColorField() && !categories)
     {   // (the field it is shown coloured by, e.g. an analysis result)
@@ -7809,13 +8038,28 @@ void View::startSliceAt(Plane& plane, bool fine, FieldViewer* viewer)
         fade = 0.15f * R;
     }
     else sliceRegion(lo, hi, fade);
+    const bool detail = &plane == &m_detail;
+    int detailSamples = 0;
+    if (detail)
+    {
+        // (only the part that is on screen, when the samples of the whole plane are too coarse for it)
+        if (!detailWindow(lo, hi, detailSamples)) { dropDetail(); return; }
+        fade = m_sec.slice.fade;
+        m_detailAsked = m_sec.slice.generation;
+    }
     const QVector3D rangeLo = settings.min, rangeHi = settings.max;      // (a field's colours are found over the whole render region)
     // A quick preview first (for dragging), then the full resolution -- less of it when the field is slow to evaluate (the fine pass
     // has sixteen times the samples of the quick one: it should not take much more than a third of a second)
     int fineSamples = 720;
-    const double estimate = plane.quickMs * 16.0;
+    const double estimate = (detail ? m_sec.quickMs : plane.quickMs) * 16.0;
     if (estimate > 350.0) fineSamples = std::max(256, int(720.0 * std::sqrt(350.0 / estimate)));
-    const int samples = fine ? fineSamples : 180;
+    int samples = detail ? std::min(detailSamples, fineSamples) : (fine ? fineSamples : 180);
+    const float levels = detail && !m_sec.slice.hasColor ? float(m_sec.slice.spacing) : 0.0f;
+    if (levels > 0)
+    {
+        const double all = m_sec.quickMs * (double(detailSamples) / 180.0) * (double(detailSamples) / 180.0) * 0.35;
+        samples = all > 4000.0 ? std::max(samples, int(detailSamples * std::sqrt(4000.0 / all))) : detailSamples;
+    }
     plane.clock.start();
     plane.runningFine = fine;
     std::atomic<int>* g = &plane.generation;
@@ -7844,13 +8088,14 @@ void View::startSliceAt(Plane& plane, bool fine, FieldViewer* viewer)
                 if (t.is_valid())
                 {
                     QMutexLocker lock(exactMutex.get());
+                    if (exactTrees->size() >= 256) exactTrees->clear();          // (every run of a script gives its bodies new keys)
                     exactTrees->insert(u.exactKey, t);
                 }
             }
             if (t.is_valid()) u.tree = t;
         }
         if (!rangeKnown && !used.isEmpty()) autoColorRange(used[0], fieldMode ? rangeLo : lo, fieldMode ? rangeHi : hi, fieldMode ? &anchorAt : nullptr);
-        FieldSlice s = sampleField(used, sec, lo, hi, samples, fade, g, gen);
+        FieldSlice s = sampleField(used, sec, lo, hi, samples, fade, g, gen, levels);
         s.fine = fine;
         if (std::getenv("FIELDES_TIMING") && s.valid())
         {
@@ -7863,10 +8108,86 @@ void View::startSliceAt(Plane& plane, bool fine, FieldViewer* viewer)
     }));
 }
 
+bool View::detailWindow(QVector3D& lo, QVector3D& hi, int& samples) const
+{
+    if (!m_sec.slice.valid() || !m_sec.slice.fine || m_sec.slice.axis != section.axis || width() < 2 || height() < 2) return false;
+    for (auto s : shapes)
+    {
+        if (s->hasDeformation()) return false;          // (a deformed plane is drawn as a grid of its own)
+    }
+    const int a = section.axis, ua = FieldSlice::uAxis(a), va = FieldSlice::vAxis(a);
+    const QMatrix4x4 inverse = camera.M().inverted();
+    auto onPlane = [&](float x, float y, QVector3D& p) {
+        const QVector3D from = inverse.map(QVector3D(x, y, -1)), to = inverse.map(QVector3D(x, y, 1));
+        const QVector3D way = to - from;
+        if (!(std::abs(way[a]) > 1e-3f * way.length())) return false;       // (seen edge on)
+        p = from + way * ((section.offset - from[a]) / way[a]);
+        return true;
+    };
+    const float px = float(2.0 / (width() * devicePixelRatioF())), py = float(2.0 / (height() * devicePixelRatioF()));
+    QVector3D middle, right, above;
+    if (!onPlane(0, 0, middle) || !onPlane(px, 0, right) || !onPlane(0, py, above)) return false;
+    const float pixel = std::min((right - middle).length(), (above - middle).length());
+    const float texel = (m_sec.slice.max[ua] - m_sec.slice.min[ua]) / m_sec.slice.w;
+    if (std::getenv("FIELDES_TIMING")) std::cerr << "[slice] one sample of the whole plane is " << texel / pixel << " screen pixels wide (the part on screen is sampled again above 2)" << std::endl;
+    if (!(pixel > 0) || !(texel > 2.0f * pixel)) return false;
+    float u0 = 1e30f, v0 = 1e30f, u1 = -1e30f, v1 = -1e30f;
+    for (const float x : {-1.0f, 0.0f, 1.0f})
+        for (const float y : {-1.0f, 0.0f, 1.0f})
+        {
+            QVector3D p;
+            if (!onPlane(x, y, p)) return false;
+            u0 = std::min(u0, p[ua]); u1 = std::max(u1, p[ua]);
+            v0 = std::min(v0, p[va]); v1 = std::max(v1, p[va]);
+        }
+    const float mu = 0.05f * (u1 - u0), mv = 0.05f * (v1 - v0);
+    u0 = std::max(u0 - mu, m_sec.slice.min[ua]); u1 = std::min(u1 + mu, m_sec.slice.max[ua]);
+    v0 = std::max(v0 - mv, m_sec.slice.min[va]); v1 = std::min(v1 + mv, m_sec.slice.max[va]);
+    if (!(u1 > u0) || !(v1 > v0)) return false;
+    const float longest = std::max(u1 - u0, v1 - v0);
+    samples = std::max(64, int(std::min(720.0f, longest / pixel)));
+    if (longest / samples > 0.7f * texel) return false;          // (it would hardly be finer: nearly the whole plane is on screen)
+    lo[a] = hi[a] = section.offset;
+    lo[ua] = u0; hi[ua] = u1;
+    lo[va] = v0; hi[va] = v1;
+    return true;
+}
+
+void View::dropDetail()
+{
+    m_detail.generation++;
+    if (m_detail.slice.valid())
+    {
+        m_detail.slice = FieldSlice();
+        m_detail.dirty = true;
+        update();
+    }
+}
+
 void View::onSliceFinished(Plane& plane, FieldViewer* viewer)
 {
     const bool fieldMode = viewer != nullptr;
     const FieldSlice s = plane.watcher.result();
+    if (&plane == &m_detail)
+    {
+        // (drawn in the colours and with the line spacing of the whole plane, and only while that is the sampling it was made for)
+        if (s.generation == plane.generation.load() && s.valid() && m_sec.slice.valid() && m_detailAsked == m_sec.slice.generation)
+        {
+            FieldSlice d = s;
+            d.rangeIn = m_sec.slice.rangeIn;
+            d.rangeOut = m_sec.slice.rangeOut;
+            d.spacing = m_sec.slice.spacing;
+            d.fade = m_sec.slice.fade;
+            d.colorLo = m_sec.slice.colorLo;
+            d.colorHi = m_sec.slice.colorHi;
+            plane.slice = d;
+            plane.dirty = true;
+            m_detailOf = m_detailAsked;
+            if (std::getenv("FIELDES_TIMING")) std::cerr << "[slice] detail " << d.w << " x " << d.h << " shown" << std::endl;
+            update();
+        }
+        return;
+    }
     if (s.generation == plane.generation.load() && s.valid())
     {
         if (!s.fine && plane.clock.isValid()) plane.quickMs = double(plane.clock.elapsed());
@@ -7883,6 +8204,7 @@ void View::onSliceFinished(Plane& plane, FieldViewer* viewer)
         }
         else emit(sliceReady(plane.slice));
         update();
+        if (&plane == &m_sec && s.fine) m_detail.timer.start();
         if (!s.fine && !plane.timer.isActive())
         {
             startSliceAt(plane, true, viewer);
@@ -7912,7 +8234,7 @@ void View::setClipUniform(bool on)
     }
 }
 
-void View::drawSlicePlane(const QMatrix4x4& m, Plane& plane, const SectionSettings& at)
+void View::drawSlicePlane(const QMatrix4x4& m, Plane& plane, const SectionSettings& at, const QVector4D& hole)
 {
     if (!plane.slice.valid())
     {
@@ -8075,6 +8397,7 @@ void View::drawSlicePlane(const QMatrix4x4& m, Plane& plane, const SectionSettin
     glUniform1f(Shader::slice->uniformLocation("range_out"), std::max(plane.slice.rangeOut, 1e-9f));
     glUniform1f(Shader::slice->uniformLocation("spacing"), std::max(plane.slice.spacing, 1e-9f));
     glUniform1f(Shader::slice->uniformLocation("fade"), std::max(plane.slice.fade, 1e-9f));
+    glUniform4f(Shader::slice->uniformLocation("hole"), hole.x(), hole.y(), hole.z(), hole.w());
     glActiveTexture(GL_TEXTURE0);
     plane.tex->bind(0);
     glUniform1i(Shader::slice->uniformLocation("field"), 0);
@@ -8225,7 +8548,10 @@ void gizmoAxes(const QVector3D& turn, QVector3D ring[3])
 // The axes of the three rings of a shape: those of its angles, and for the image of a model those taken through the symmetry
 void gizmoRingAxes(const Shape* s, QVector3D ring[3])
 {
-    gizmoAxes(s->gizmoRotate(), ring);
+    QVector3D turn = s->gizmoRotate();
+    if (s->isPoint()) turn.setY(-turn.y());
+    gizmoAxes(turn, ring);
+    if (s->isPoint()) ring[1] = -ring[1];
     if (!s->gizmoMapped()) return;
     const QMatrix4x4 L = s->gizmoMapLinear();
     for (int a = 0; a < 3; ++a) ring[a] = L.mapVector(ring[a]);
@@ -8284,6 +8610,14 @@ QVector3D gizmoEuler(const QMatrix4x4& R)
     }
     const double deg = 180.0 / M_PI;
     return QVector3D(float(ax * deg), float(ay * deg), float(az * deg));
+}
+
+// The three angles of the turn R as numbers of `s`: a point's y goes the other way round (Shape::rotationOf)
+QVector3D eulerFor(const Shape* s, const QMatrix4x4& R)
+{
+    QVector3D angles = gizmoEuler(R);
+    if (s && s->isPoint()) angles.setY(-angles.y());
+    return angles;
 }
 
 }   // anonymous namespace
@@ -8439,7 +8773,6 @@ int View::fieldGizmoHit(const FieldViewer& v, QPoint pos) const
     if (distanceToSegment(p, m, u) < 9) return 1;
     if (distanceToSegment(p, m, w) < 9) return 2;
     if (onArrow(pos, m, n)) return 4;                                          // (the double arrow along the normal)
-    // (the rim of the disc: a drag of it sets the radius -- the user, 2026-11-04, H143, "I caught my self intuitively dragging the side of the field viewer circle to resize it. That should be a feature")
     {
         const int ax = v.axis, ua = FieldSlice::uAxis(ax), va = FieldSlice::vAxis(ax);
         const QVector3D c = fieldPlace(v);
@@ -8703,12 +9036,6 @@ QString View::hoverDescription(QPoint pos) const
         .arg(selectedShapeCount()).arg(hover_target == s ? "is it" : hover_target ? "is another" : "none");
 }
 
-// The parts an operation is made of, which its gizmo moves (the user, 2026-11-03, H93: "the operation and the underlying parts should always stay on top of each other"; "only a one way link is
-// necessary"): an operation -- a union, a difference, a shell, a mirror -- reads the field of its parts, so a part that moves changes the operation already, and an operation that is moved
-// has to move its parts by the same step, or the two are no longer in the same place.  The parts are the shapes with numbers of their own to move (`position=var(...)`) that its field is
-// made of -- the lowest ones: a part that is made of others follows through them.  Nothing of this is written anywhere, in the script or in the tree: it is read from the fields
-// (the program reads the parts an operation carries from the numbers its script gives it -- `_carried`, parsed by the interpreter into Shape::carried(): see made_from._note_carried)
-
 // Whether an operation that carries parts is selected (see Shape::carried): its gizmo is the shared gizmo of its parts, with the arrows, the rings and the knobs of any shape
 template <class Container>
 static bool carrierSelected(const Container& all)
@@ -8720,9 +9047,6 @@ static bool carrierSelected(const Container& all)
     return false;
 }
 
-// Whether `p` is a part that a selected operation carries (see Shape::carried): the gizmo of the operation is the one gizmo of the whole, and its parts show and answer to none of their own (the user,
-// 2026-11-03, H96, with two pictures of a fillet and of a difference that showed the gizmos of their parts stacked on theirs: "linking should not show the gizmo of the linked objects.  There
-// should be just one gizmo visible.")
 template <class Container>
 static bool partOfSelectedCarrier(const Container& all, const Shape* p)
 {
@@ -8741,6 +9065,20 @@ static bool partOfSelectedCarrier(const Container& all, const Shape* p)
     return false;
 }
 
+bool View::drawnMiddle(const std::function<bool(int)>& owns, QVector3D& out) const
+{
+    QVector3D lo, hi;
+    for (Shape* s : shapes)
+    {
+        if (owns(s->sourceLine()) && s->meshBox(lo, hi))
+        {
+            out = s->ownPivot();
+            return true;
+        }
+    }
+    return false;
+}
+
 bool View::groupGizmo(QList<Shape*>& members, QVector3D& center) const
 {
     // The multi-select state: two or more shapes selected.  The ones that can be moved (they have move numbers) share
@@ -8753,14 +9091,7 @@ bool View::groupGizmo(QList<Shape*>& members, QVector3D& center) const
     const QList<const Shape*> outlines = outlinesWithGizmo();           // (the profiles and lines whose gizmo is shown: shapes drawn from the numbers of their points)
     for (Shape* s : shapes)
     {
-        // (the dots of the paths that are drawn with the images of a sweep are pressed and dragged, they are not part of a selection of the row)
-        // (and an image's gizmo is its original's: the numbers it moves are the original's, which are moved by the original -- a shared gizmo that had both of them moved each number twice, the second time
-        // as a mirror image, and the pivot of the group was half way between the original and its image, in the plane of the symmetry: the user, 2026-10-28, "it just doesnt move the points, but like
-        // morphs them around a little bit", "in the symmetry plane, not in the middle of the spline itself")
         if (!s->isSelected() || s->gizmo().dotOnly) continue;
-        // A sweep (path_extrude) is placed by the points of its profile and its path, not by a placement of its own: its gizmo is the shared gizmo of those points, so the part and its spline
-        // are one thing -- moved, turned and scaled together -- and cannot be in two places (the user, 2026-10-29: "I want the field and the path to be linked").  The same for its image in a symmetry:
-        // the numbers its controls are made of are the original's points' (mirrored), so the points that move it are the original's -- the image itself is not a member
         if (s->hasSweep())
         {
             ++selected;
@@ -8799,9 +9130,6 @@ bool View::groupGizmo(QList<Shape*>& members, QVector3D& center) const
             if (!p->hasMoveVars()) continue;
             members << p;
         }
-        // The line a sweep goes along, and its profile, are moved WITH the sweep: the sweep starts at its profile and its path is drawn through the middle of it, so a move of the path alone changes
-        // nothing -- the path is drawn onto the profile again after the move: the user's horn, "once you let go of the dragged spline it snaps back inside of the horns", "when you move the spline you
-        // dont move the mesh".  The points of the sweep's profile and of its path are one group, whichever of them the outline is (the user: "I want the field and the path to be linked")
         const QList<Shape*> now = members;
         for (const Shape* sw : shapes)
         {
@@ -8850,6 +9178,21 @@ bool View::groupGizmo(QList<Shape*>& members, QVector3D& center) const
         first = false;
     }
     center = 0.5f * (lo + hi);
+    // (the shared gizmo of ONE whole thing -- an operation, a profile, a line, a sweep -- stands at the middle of that thing's box, not at the middle of what it is moved by: the bottom face of an extrude,
+    // one half of a symmetric profile.  It follows a drag because the box is the one that is drawn)
+    const Shape* whole = nullptr;
+    int wholes = 0;
+    for (const Shape* s : shapes)
+    {
+        if (!s->isSelected() || s->isPoint() || s->gizmo().dotOnly) continue;
+        whole = s;
+        ++wholes;
+    }
+    QVector3D wlo, whi;
+    if (wholes == 1 && (whole->carriesParts() || whole->hasSweep() || outlines.contains(whole)) && (whole->movedBox(wlo, whi) || whole->meshBox(wlo, whi)))
+    {
+        center = 0.5f * (wlo + whi);
+    }
     return true;
 }
 
@@ -8890,10 +9233,8 @@ QList<const Shape*> View::outlinesWithGizmo() const
     for (const Shape* s : shapes)
     {
         if ((!s->hasControls() && !s->hasMorph()) || s->isPoint() || s->gizmo().dotOnly) continue;
-        // (a linked copy -- Ctrl+D -- of a body of points is drawn from the numbers of the ORIGINAL's points, but its gizmo is the one of its own placement: the shared gizmo of those points would move the
-        // original with it.  H174, the user, 2026-11-12: "all of the gizmo operations are completely independent for clones"; found 2026-11-14 in my window when the copy was drawn natively: a drag of the
-        // copy's gizmo moved the eight points of the original)
         if (s->isLinked()) continue;
+        if (s->morphPlaced()) continue;
         const Shape::Gizmo::Mode mode = s->outlineMode();
         if (mode == Shape::Gizmo::NEVER) continue;
         if (s->isSelected() || (mode == Shape::Gizmo::ALWAYS && !anySelected && !s->isLocked())) out << s;
@@ -8906,12 +9247,9 @@ QList<const Shape*> View::outlinesWithGizmo() const
 bool View::outlineSelected() const
 {
     if (!outlinesWithGizmo().isEmpty()) return true;
-    // An operation that carries parts has the gizmo of any shape (arrows, a ring and a knob on each axis): the rings turn and scale its parts about the middle of them all (H93)
     if (carrierSelected(shapes)) return true;
-    // A selected sweep has the shared gizmo of the points of its profile and its path (see groupGizmo), and the rings of an outline: they turn and scale the whole arrangement about its middle, as they do a profile's
-    // points (the user, 2026-10-29, the sweep of his sheep horn: "They should be linked")
     for (const Shape* s : shapes)
-        if (s->isSelected() && s->hasSweep() && !s->gizmo().dotOnly) return true;          // (an image of a sweep in a symmetry too: the same group, the original's points -- 2026-11-03, "the gizmo is the wrong gizmo and scaling it scales all points at once instead of the shape")
+        if (s->isSelected() && s->hasSweep() && !s->gizmo().dotOnly) return true;
     return false;
 }
 
@@ -8978,7 +9316,7 @@ bool View::overDraggableSurface(QPoint pos) const
 
 bool View::pullableAt(const Shape* s, QPoint pos, QVector3D* edge) const
 {
-    if (!s || s->isEditable() || !s->nativeDragOk()) return false;          // (the outline of a profile is where a point is put, not an edge to pull)
+    if (!s || s->isEditable() || (s->morphPlaced() && !s->meshCorners().empty()) || !s->nativeDragOk()) return false;     // (a placed copy of an edited import: a press on it puts a point, see mousePressEvent)          // (the outline of a profile is where a point is put, not an edge to pull)
     if (!s->isFlat()) return true;
     // A flat face has no surface inside it: what is pulled is its nearest edge, when that is close to the cursor
     // (where the line of sight meets the plane of the shape: not the depth under the cursor, which is the background's where the press is just outside the face)
@@ -9045,7 +9383,6 @@ bool View::eventFilter(QObject* watched, QEvent* event)
     const QEvent::Type type = event->type();
     if (m_legendEdit && watched == m_legendEdit)
     {
-        // (H191: the box a legend's end is typed in: Escape and leaving it give it up)
         if (type == QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape)
         {
             m_legendEdit->hide();
@@ -9068,23 +9405,17 @@ bool View::eventFilter(QObject* watched, QEvent* event)
     return QOpenGLWidget::eventFilter(watched, event);
 }
 
-// The free-rotation arrow of the Shift gizmo (H131): the turn made since the press, as a matrix, and where the cursor was at the last move
 static QMatrix4x4 s_freeTurn;
 static QMatrix4x4 s_freeR0;                // (the rotation of the part at the press: the arrow lies along its +Y)
 static QPoint s_freeLast;
 static QMatrix4x4 s_freeMap;               // (the map of a copy -- a mirror image of a point: the arrow lies along the copy's +Y, the numbers turned are the original's; identity for anything else)
 
-// The orientation of the gizmo of a group of points selected together (a morph body, a profile, a line, a point cloud, random points: the user, 2026-11-04, "the real time rotation for the position
-// gizmo only works for standard objects, not for points and not for point based objects").  The points have no rotation of their own to turn it with: the group's gizmo keeps the turn the free-rotation
-// arrow has given it, and while that arrow is dragged the move arrows and squares follow it live.  A new selection starts upright
 static QMatrix4x4 s_groupFrame;
 static qint64 s_groupKey = 0;
 static bool groupFrameOf(const QList<Shape*>& members, bool dragging, QVector3D F[3])
 {
     for (int a = 0; a < 3; ++a) { F[a] = QVector3D(0, 0, 0); F[a][a] = 1.0f; }
     if (members.isEmpty()) return false;
-    // (the group is told by the lines of the script its members are made on, not by their addresses: when the mouse is let go the script runs again and every shape is made again, at another address --
-    // the frame the user turned the gizmo to was lost at that moment and the gizmo went back to the world's axes: the user, 2026-11-04, H135, "it works in real time, BUT ONLY IN REAL TIME")
     qint64 key = members.size();
     for (const Shape* m : members) key = key * 1000003 + (m->sourceLine() + 2);
     if (key != s_groupKey)
@@ -9126,17 +9457,17 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
                 return GizmoGrip{members[0], 3, 0, true};
             }
             const bool shift = shiftHeld();
-            // (points of one profile have no arrows and no squares: the dot moves them, in the plane of the profile -- unless the profile itself is selected: all of it can move anywhere)
+            // (points of one profile have the arrows of the two axes that lie in the plane of the profile, no arrow across it and no squares: the dot moves them too, in the plane -- unless the profile itself is selected: all of it can move anywhere)
             QVector3D profileNormal;
             const bool inProfile = groupInProfilePlane(members, profileNormal) && !outlineSelected();
             QVector3D GF[3];
             groupFrameOf(members, gizmo_drag && (gizmo_active.kind == 9 || gizmo_active.kind == 1 || gizmo_active.kind == 6) && gizmo_active.group, GF);
-            for (int a = 0; a < 3 && !inProfile; ++a)
+            for (int a = 0; a < 3; ++a)
             {
                 if (shift)
                 {
-                    // (Shift: the squares of the planes instead of the arrows)
-                    if (anyMoveVar(members, (a + 1) % 3) && anyMoveVar(members, (a + 2) % 3) &&
+                    // (Shift: the squares of the planes instead of the arrows; points of one profile have none: their dot moves them freely in the plane)
+                    if (!inProfile && anyMoveVar(members, (a + 1) % 3) && anyMoveVar(members, (a + 2) % 3) &&
                         planeSquareIn(groupCenter, L, GF[(a + 1) % 3], GF[(a + 2) % 3]).containsPoint(at, Qt::OddEvenFill))
                     {
                         return GizmoGrip{members[0], 4, a, true};
@@ -9144,6 +9475,7 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
                     continue;
                 }
                 if (!anyMoveVar(members, a)) continue;
+                if (inProfile && std::fabs(QVector3D::dotProduct(GF[a], profileNormal)) > 0.02f) continue;
                 const double d = distanceToSegment(at, p0, toScreen(groupCenter + GF[a] * L));
                 if (d < bestDist) { bestDist = d; best = GizmoGrip{members[0], 0, a, true}; }
             }
@@ -9197,8 +9529,6 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
                         prev = q;
                     }
                 }
-                // The free-rotation arrow of the Shift gizmo for a body of points selected as a whole (H131, the user, 2026-11-04: "For point based objects like the morph shapes it doesnt display at all"):
-                // along the world's +Y from the middle; dragged, it turns the arrangement of the points freely about it
                 if (shift && outline)
                 {
                     const double d = distanceToSegment(at, p0, toScreen(groupCenter + GF[1] * L));
@@ -9209,7 +9539,7 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
     }
     for (Shape* s : shapes)
     {
-        if (!s->hasGizmo() || (group && (members.contains(s) || (s->hasSweep() && s->isSelected()) || partOfSelectedCarrier(shapes, s)))) continue;          // (a selected sweep has no gizmo of its own: it moves with its points'; nor has a part of a selected operation: H96)
+        if (!s->hasGizmo() || (group && (members.contains(s) || (s->hasSweep() && s->isSelected()) || partOfSelectedCarrier(shapes, s)))) continue;
         const auto& h = s->gizmo();
         const auto& vars = s->getVars();
         const QVector3D P = s->gizmoPivot();
@@ -9225,24 +9555,20 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
             continue;
         }
         const bool shift = shiftHeld();
-        // (a point of a profile has no arrows and no squares: it is moved by its dot, in the plane of the profile -- and has its one ring and its scale knobs)
+        // (a point of a profile has the arrows of the two axes in the plane of the profile, no arrow across it and no squares: it is moved by them or by its dot, in the plane of the profile -- and has its one ring and its scale knobs)
         QVector3D facePlane;
         const bool inPlane = planarRingNormal(s, facePlane);
-        // (H55, the user, 2026-11-02: "points should automatically hide their influence and rotation by default ... only if they become a part of or are created through an object that makes those gizmos
-        // relevant, should they be displayed" -- and at night, of a selected point of a morph body that showed nothing but its arrows: "WHEN IT IS USED THEY HAVE TO BE THERE".  What a point shows follows from
-        // what its owner uses of it, by the kind of the point (pointStyleOf, asked for every ring below): a spline point of a body has the rotation rings and the ring of its scale and influence, a sphere
-        // point the ring that is its radius, a corner only its arrows.  No other condition -- not Shift, not "a number that is not standard" -- hides a knob that the owner uses)
         const bool extras = true;
         // (a point of a curve: the arrows, the squares and the rings are along the way the curve faces there, see gizmoFrame -- and need all three numbers of a kind)
         QVector3D F[3] = {QVector3D(1, 0, 0), QVector3D(0, 1, 0), QVector3D(0, 0, 1)};
         const bool turned = !inPlane && gizmoFrame(s, F);
         auto moves = [&](int k) { return h.move[k] && vars.count(h.move[k]); };
         const bool movesAll = moves(0) && moves(1) && moves(2);
-        for (int a = 0; a < 3 && !inPlane; ++a)
+        for (int a = 0; a < 3; ++a)
         {
             if (shift)
             {
-                // (Shift: the squares of the planes instead of the arrows -- on a square, the grip is the square's, whatever is behind it)
+                if (inPlane) continue;
                 const int b = (a + 1) % 3, c = (a + 2) % 3;
                 if ((turned ? movesAll : (moves(b) && moves(c))) && planeSquareIn(P, L, F[b], F[c]).containsPoint(at, Qt::OddEvenFill))
                 {
@@ -9252,6 +9578,7 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
                 continue;
             }
             if (turned ? !movesAll : !moves(a)) continue;
+            if (inPlane && std::fabs(facePlane[a]) > 0.02f) continue;
             const double d = distanceToSegment(at, p0, toScreen(P + F[a] * L));
             if (d < bestDist) { bestDist = d; best = {s, 0, a}; }
         }
@@ -9263,8 +9590,6 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
             bool any = false;
             for (int a = 0; a < 3; ++a) any = any || (h.scale[a] && vars.count(h.scale[a]));
             any = any || (h.influence && vars.count(h.influence));
-            // (the hard corner of a profile has no ring, as it has no rotation ring: its scale is how strongly a spline leaves a spline point, or the radius of a round corner)
-            // (the corner point of a BODY has this ring too: its influence, how far its edges are crisp -- the user, 2026-11-09, "The region should be adjustable with a gizmo ... User controllable through the gizmo just like it is for the other point types")
             if (any && extras && !(inPlane && pointStyleOf(s) != 2 && pointStyleOf(s) != 3))             // (the radius of a round corner is the factor of this ring)
             {
                 // (the ring: within a few pixels of the circle round the middle)
@@ -9283,8 +9608,6 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
         QVector3D ring[3];
         gizmoRingAxes(s, ring);
         if (inPlane) ring[2] = facePlane;
-        // The free-rotation arrow of the Shift gizmo (H131, the user, 2026-11-04: "an arrow that points in the forward facing direction for the objects and when dragged rotates around the center
-        // point and the body follows rotation. So completely free rotation"): along the part's own +Y, for a shape that has all three rotation numbers
         if (shift && (!s->isPoint() || !pointOfBody(s) || pointStyleOf(s) == 2) && !inPlane && h.rotate[0] && vars.count(h.rotate[0]) && h.rotate[1] && vars.count(h.rotate[1]) && h.rotate[2] && vars.count(h.rotate[2]))
         {
             const double d = distanceToSegment(at, p0, toScreen(P + R.mapVector(unitAxis(1)) * L));
@@ -9298,8 +9621,6 @@ View::GizmoGrip View::gizmoAt(QPoint pos) const
             if (turned && !rotatesAll) continue;
             // (a point of a profile has the one ring in the plane, and only a spline point: the rotation of a corner turns nothing)
             if (inPlane && (a != 2 || pointStyleOf(s) != 2)) continue;
-            // (a point of a body of points: the rings of the gizmo turn the plane a SPLINE point leaves its surface in; a corner and a sphere point have none -- the user, 2026-11-02, "the points still dont have
-            // their gizmo restricted based on their context")
             if (pointOfBody(s) && (pointStyleOf(s) != 2 || !extras)) continue;
             QVector3D u, v;
             planeBasis(ring[a], u, v);
@@ -9427,11 +9748,7 @@ void View::setProvisionalGizmo(bool on, QVector3D pivot, QList<int> lines0)
 bool View::provisionalVisible() const
 {
     if (!m_prov || m_provLines.isEmpty()) return false;
-    // (an operation that carries parts is selected: its gizmo is the shared one of its parts, drawn at the middle of them; the provisional one is drawn at the middle of the BOX of the selected model, which is the pivot of no part -- a second gizmo, the box's pivot, in the picture of the difference of a box and a sphere: the user, 2026-11-03, H96, "There should be just one gizmo visible")
     if (carrierSelected(shapes)) return false;
-    // (the same for a selected sweep -- a path extrusion --, whose gizmo is the shared gizmo of the points of its profile and its path: it has no placement of its own, so the model tree sent the
-    // provisional gizmo, and the shared one stood beside it, a second gizmo at the middle of the box: the user, 2026-11-14, H174, "selecting the path extrude there gives multiple gizmos, which
-    // should have been fixed a long time ago".  Seen in a window on his StillFucked.py: two full gizmos, one of them see-through)
     QList<Shape*> sharedMembers;
     QVector3D sharedCentre;
     if (groupGizmo(sharedMembers, sharedCentre)) return false;
@@ -9576,8 +9893,8 @@ void View::startWaitingGrip()
     }
     for (Shape* s : shapes)
     {
+        if (m_wait.fresh && s->isPoint() && !s->isSelected() && m_wait.lines.contains(s->sourceLine())) s->setSelected(true);
         if (!s->hasGizmo()) continue;
-        // (a point put in by a press on the surface of a body: only the point on the line that the script names -- until it names one nothing is grabbed, and a point that was selected before is never the one: H71)
         if (m_wait.fresh ? !m_wait.lines.contains(s->sourceLine()) : (m_wait.selected ? !(s->isSelected() && (s->isPoint() || s->isFlat())) : !m_wait.lines.contains(s->sourceLine()))) continue;
         const GizmoGrip g{s, m_wait.kind, m_wait.axis};
         if (qEnvironmentVariableIsSet("FIELDES_TIMING")) fprintf(stderr, "[at %lld ms] [wait] the drag begins on the point at source line %d\n", static_cast<long long>(QDateTime::currentMSecsSinceEpoch() % 100000000), s->sourceLine());
@@ -9607,7 +9924,7 @@ void View::drawMarkers(QPainter& painter)
     {
         if (s->markers().empty()) continue;
         // The dot of a gizmo (see drawGizmo), the same colours; lit up while the set is the model tree's selection
-        const bool on = s->isSelected();
+        const bool on = s->isLit();
         painter.setPen(QPen(on ? QColor(Qt::white) : QColor(0xee, 0xe8, 0xd5), 1.0));
         painter.setBrush(on ? QColor(80, 170, 235) : QColor(38, 139, 210));
         const double r = on ? 4.5 : 4.0;
@@ -9622,9 +9939,6 @@ void View::drawMarkers(QPainter& painter)
     painter.restore();
 }
 
-// The origin, drawn over the picture.  The marker that is drawn with the scene (`axes`, in paintGL) is a thing in space: the near and far limits of the view cut it off, and every model hides it, so it is
-// gone in most of the views that are edited in (the user, 2026-10-28: "I also want the origin to be much more visible. Right now it has the same viewing distance as anything else, making it invisible in
-// most view edits I make").  Here it is put on the screen from where the origin is -- three axes of a fixed length in pixels, and a ring -- whatever the depth of the view and whatever stands in front of it
 void View::drawOriginMarker(QPainter& painter)
 {
     const QMatrix4x4 M = camera.M();
@@ -9652,6 +9966,346 @@ void View::drawOriginMarker(QPainter& painter)
     painter.restore();
 }
 
+bool View::showsCorners(const Shape* s) const
+{
+    return !m_appMode && !s->meshCorners().empty() && s->sourceLine() >= 0 && !s->isLocked() && (s->isSelected() || (m_corner.pressed && s->sourceLine() == m_corner.line));
+}
+
+Shape* View::cornerShape(int line0) const
+{
+    for (Shape* s : shapes)
+        if (s->sourceLine() == line0 && !s->meshCorners().empty()) return s;
+    return nullptr;
+}
+
+bool View::cornerLeftAt(const Shape* s, int k, QVector3D& at) const
+{
+    if (m_corner.held && m_corner.dragging && m_corner.line == s->sourceLine())
+    {
+        const int i = m_corner.corners.indexOf(k);
+        if (i >= 0 && i < m_corner.to.size())
+        {
+            at = m_corner.to[i];
+            return true;
+        }
+    }
+    if (m_dotHold.line == s->sourceLine() && m_dotHold.since.isValid() && m_dotHold.since.elapsed() < 10000)
+    {
+        const auto it = m_dotHold.places.constFind(k);
+        if (it != m_dotHold.places.constEnd())
+        {
+            at = it.value();
+            return true;
+        }
+    }
+    return false;
+}
+
+QVector3D View::cornerDotAt(const Shape* s, int k) const
+{
+    QVector3D at;
+    return cornerLeftAt(s, k, at) ? s->meshFrame().map(at) : s->meshCornerAt(k);
+}
+
+Shape* View::meshCornerUnder(QPoint pos, int& corner) const
+{
+    Shape* best = nullptr;
+    double bestD = 8.0 * 8.0;
+    float bestZ = 0;
+    const QMatrix4x4 M = camera.M();
+    for (Shape* s : shapes)
+    {
+        if (!showsCorners(s)) continue;
+        for (int k = 0; k < int(s->meshCorners().size()); ++k)
+        {
+            if (!s->meshCorners()[size_t(k)].shown) continue;
+            const QVector3D p = cornerDotAt(s, k);
+            if (!(M.row(3).x() * p.x() + M.row(3).y() * p.y() + M.row(3).z() * p.z() + M.row(3).w() > 1e-6f)) continue;     // (behind the eye)
+            const QPointF q = toScreen(p);
+            const double dx = q.x() - pos.x(), dy = q.y() - pos.y();
+            const double d = dx * dx + dy * dy;
+            if (d > bestD + (best ? 4.0 : 0.0)) continue;
+            const float z = M.map(p).z();            // (two at about one place on the screen: the one nearer to the eye)
+            if (!best || d < bestD - 4.0 || z < bestZ)
+            {
+                best = s;
+                corner = k;
+                bestD = std::min(bestD, d);
+                bestZ = z;
+            }
+        }
+    }
+    return best;
+}
+
+void View::drawMeshCorners(QPainter& painter)
+{
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    const QMatrix4x4 M = camera.M();
+    for (Shape* s : shapes)
+    {
+        if (!showsCorners(s)) continue;
+        const int count = int(s->meshCorners().size());
+        const double base = count > 600 ? 2.5 : count > 120 ? 3.5 : 5.0;       // (smaller where there are many, so that the model is still seen)
+        const QList<int> chosen = m_cornerPicked.value(s->sourceLine());
+        for (int k = 0; k < count; ++k)
+        {
+            const Shape::MeshCorner& c = s->meshCorners()[size_t(k)];
+            if (!c.shown) continue;
+            const QVector3D p = cornerDotAt(s, k);
+            if (!(M.row(3).x() * p.x() + M.row(3).y() * p.y() + M.row(3).z() * p.z() + M.row(3).w() > 1e-6f)) continue;
+            const QPointF q = toScreen(p);
+            if (q.x() < -8 || q.y() < -8 || q.x() > width() + 8 || q.y() > height() + 8) continue;
+            const bool on = chosen.contains(k) || (m_cornerHoverLine == s->sourceLine() && m_cornerHover == k) ||
+                            (m_corner.pressed && m_corner.line == s->sourceLine() && m_corner.corners.contains(k));
+            painter.setPen(QPen(on ? QColor(Qt::white) : QColor(0xee, 0xe8, 0xd5), base > 3 ? 1.5 : 1.0));
+            painter.setBrush(on ? QColor(80, 170, 235) : QColor(38, 139, 210));
+            const double r = on ? base + 1.0 : base;
+            if (c.style == 2) painter.drawRoundedRect(QRectF(q.x() - r, q.y() - r, 2 * r, 2 * r), 0.55 * r, 0.55 * r);
+            else if (c.style == 3)
+            {
+                painter.drawEllipse(q, r, r);
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(on ? QColor(Qt::white) : QColor(0xee, 0xe8, 0xd5, 170), 1.0));
+                painter.drawEllipse(q, r + 3.0, r + 3.0);
+            }
+            else painter.drawRect(QRectF(q.x() - r, q.y() - r, 2 * r, 2 * r));
+        }
+    }
+    painter.restore();
+}
+
+static bool releaseRunOnItsWay(const QElapsedTimer& released)
+{
+    return released.isValid() && released.elapsed() < 20000;
+}
+
+bool View::beginCornerDrag()
+{
+    Shape* s = cornerShape(m_corner.line);
+    if (!s) return false;
+    bool numbers = true;
+    for (int k : m_corner.corners)
+    {
+        if (k < 0 || k >= int(s->meshCorners().size())) return false;
+        const Shape::MeshCorner& c = s->meshCorners()[size_t(k)];
+        if (!c.var[0] || !c.var[1] || !c.var[2]) numbers = false;
+    }
+    const bool ready = numbers || s->canHoldCorners();
+    const bool smooth = s->hasMorph() && !s->holdsCornersOneToOne();
+    if (!ready && smooth)          // (a smooth body: its corners get their numbers from a run, as before)
+    {
+        if (qEnvironmentVariableIsSet("FIELDES_TIMING") && m_corner.ticks % 10 == 0)
+        {
+            fprintf(stderr, "[corner] drag not begun (tick %d): %s\n", m_corner.ticks, s->cornerHoldWhy().toUtf8().constData());
+            fflush(stderr);
+        }
+        return false;
+    }
+    m_corner.held = !numbers;
+    m_corner.pending = !ready;
+    // (where the dots are: a corner that the hand let go a moment ago and whose numbers are on their way is where it was let go)
+    QList<QVector3D> from;
+    for (int k : m_corner.corners)
+    {
+        QVector3D at;
+        from << (cornerLeftAt(s, k, at) ? at : s->meshCornerFile(k));
+    }
+    {
+        QVector3D at;
+        m_corner.start = cornerLeftAt(s, m_corner.corner, at) ? s->meshFrame().map(at) : s->meshCornerAt(m_corner.corner);
+    }
+    for (int k : m_corner.corners) m_dotHold.places.remove(k);
+    m_corner.from = from;
+    m_corner.to = from;
+    m_corner.normal = (toModelPos(m_corner.press, 0) - toModelPos(m_corner.press, 1)).normalized();
+    m_corner.dragging = true;
+    setCursor(Qt::ClosedHandCursor);
+    if (!m_corner.held) emit(dragStart());          // (a held drag changes no number of the script: the editor has nothing to do until the release)
+    if (m_corner.pending)
+    {
+        if (!s->hasMorph() && !releaseRunOnItsWay(m_cornerReleased))
+        {
+            m_corner.runAsked = true;
+            emit(meshCornerEdit("mesh_corners", m_corner.line, m_corner.corners));
+        }
+        if (qEnvironmentVariableIsSet("FIELDES_TIMING"))
+        {
+            fprintf(stderr, "[corner] drag begun pending: %s\n", s->cornerHoldWhy().toUtf8().constData());
+            fflush(stderr);
+        }
+    }
+    if (m_corner.held)
+    {
+        m_corner.ticks = 0;
+        m_cornerTimer.start();
+    }
+    return true;
+}
+
+void View::dragCorners(QPoint pos)
+{
+    if (!m_corner.dragging)
+    {
+        if (m_corner.waiting || (pos - m_corner.press).manhattanLength() < 4) return;
+        if (!beginCornerDrag())
+        {
+            m_corner.waiting = true;
+            setCursor(Qt::BusyCursor);
+            emit(newPointWait(true));
+            const Shape* settling = cornerShape(m_corner.line);
+            const bool justReleased = releaseRunOnItsWay(m_cornerReleased);
+            const bool smooth = settling && settling->hasMorph() && !settling->holdsCornersOneToOne();
+            if (!justReleased || smooth)
+            {
+                m_corner.runAsked = true;
+                emit(meshCornerEdit("mesh_corners", m_corner.line, m_corner.corners));
+            }
+            m_cornerTimer.start();
+            return;
+        }
+    }
+    moveCorners(pos);
+}
+
+// The corners follow the cursor in the plane through the pressed one that faces the camera
+void View::moveCorners(QPoint pos)
+{
+    Shape* s = cornerShape(m_corner.line);
+    if (!s || m_corner.from.size() != m_corner.corners.size()) return;
+    auto onPlane = [this](QPoint at, QVector3D& hit) {
+        const QVector3D o = toModelPos(at, 0);
+        const QVector3D ray = o - toModelPos(at, 1);
+        const float den = QVector3D::dotProduct(m_corner.normal, ray);
+        if (std::fabs(den) < 1e-9f) return false;
+        hit = o + ray * (QVector3D::dotProduct(m_corner.normal, m_corner.start - o) / den);
+        return true;
+    };
+    QVector3D now, first;
+    if (!onPlane(pos, now) || !onPlane(m_corner.press, first)) return;
+    QVector3D target = m_corner.start + (now - first);
+    if (snapActive())
+    {
+        target = snapPoint(target);
+        setSnapMark(target, false);
+    }
+    const QVector3D delta = s->meshFrame().inverted().mapVector(target - m_corner.start);
+    if (m_corner.held)
+    {
+        std::map<int, QVector3D> moved;
+        for (int i = 0; i < m_corner.corners.size(); ++i)
+        {
+            m_corner.to[i] = m_corner.from[i] + delta;
+            moved[m_corner.corners[i]] = m_corner.to[i];
+        }
+        m_corner.pending = !s->canHoldCorners();
+        if (m_corner.pending)
+        {
+            update();
+            m_overlay->update();
+            return;
+        }
+        s->holdCorners(moved);
+        update();
+        m_overlay->update();
+        return;
+    }
+    std::map<libfive::Tree::Id, float> numbers;
+    for (int i = 0; i < m_corner.corners.size(); ++i)
+    {
+        const int k = m_corner.corners[i];
+        if (k >= int(s->meshCorners().size())) continue;
+        const Shape::MeshCorner& c = s->meshCorners()[size_t(k)];
+        const QVector3D p = m_corner.from[i] + delta;
+        for (int a = 0; a < 3; ++a)
+            if (c.var[a]) numbers[c.var[a]] = p[a];
+    }
+    emit(varsDragged(QMap<libfive::Tree::Id, float>(numbers)));
+    for (Shape* shape : shapes) shape->updateVars(numbers);
+    update();
+    m_overlay->update();
+}
+
+void View::startWaitingCorner()
+{
+    if (m_corner.pressed && m_corner.dragging && m_corner.held && m_leftDown)
+    {
+        ++m_corner.ticks;
+        const Shape* holder = cornerShape(m_corner.line);
+        if (holder)
+        {
+            const bool can = holder->canHoldCorners();
+            if (can != !m_corner.pending || (can && !holder->holdsCornerPlace(m_corner.corner))) moveCorners(m_lastPos);
+            if (m_corner.pending && !m_corner.runAsked && m_corner.ticks > 100 && !releaseRunOnItsWay(m_cornerReleased))
+            {
+                m_corner.runAsked = true;
+                emit(meshCornerEdit("mesh_corners", m_corner.line, m_corner.corners));
+            }
+        }
+        return;
+    }
+    if (!m_corner.pressed || !m_corner.waiting || !m_leftDown || ++m_corner.ticks > 600)
+    {
+        m_cornerTimer.stop();
+        if (m_corner.waiting)
+        {
+            m_corner.waiting = false;
+            m_corner.pressed = false;
+            unsetCursor();
+            emit(newPointWait(false));
+        }
+        return;
+    }
+    if (!beginCornerDrag())
+    {
+        if (!m_corner.runAsked && m_corner.ticks > 100 && !releaseRunOnItsWay(m_cornerReleased))
+        {
+            m_corner.runAsked = true;
+            emit(meshCornerEdit("mesh_corners", m_corner.line, m_corner.corners));
+        }
+        return;
+    }
+    m_corner.waiting = false;
+    if (!m_corner.held) m_cornerTimer.stop();          // (a held drag goes on with the timer: see the top of this function)
+    emit(newPointWait(false));
+    moveCorners(m_lastPos);
+}
+
+void View::releaseCorner()
+{
+    const bool dragged = m_corner.dragging;
+    const bool waiting = m_corner.waiting;
+    const bool held = m_corner.held;
+    const int line = m_corner.line, k = m_corner.corner;
+    const QList<int> letGo = m_corner.corners;
+    const QList<QVector3D> places = m_corner.to;
+    m_cornerTimer.stop();
+    m_corner = CornerDrag();
+    unsetCursor();
+    if (waiting) emit(newPointWait(false));
+    if (dragged)
+    {
+        for (Shape* s : shapes) s->endGizmoPreview();
+        redrawPicker();
+        if (held)
+        {
+            emit(meshCornersSet(line, letGo, places));
+            m_cornerReleased.start();
+            if (m_dotHold.line != line) m_dotHold.places.clear();
+            m_dotHold.line = line;
+            for (int i = 0; i < letGo.size() && i < places.size(); ++i) m_dotHold.places[letGo[i]] = places[i];
+            m_dotHold.since.start();
+            QTimer::singleShot(30000, this, [this, line] {
+                if (Shape* s = cornerShape(line)) { s->releaseHeldCorners(); update(); }
+            });
+        }
+        else emit(dragEnd());
+    }
+    else if (!waiting) m_cornerPicked[line] = QList<int>{k};     // (a click: that corner alone is picked)
+    m_overlay->update();
+}
+
 // A point is a dot: the middle point of a gizmo (the same blue, lit up while it is hovered or selected), drawn whatever the mode of its gizmo
 void View::drawPointDots(QPainter& painter)
 {
@@ -9665,14 +10319,11 @@ void View::drawPointDots(QPainter& painter)
         if (!(M.row(3).x() * p.x() + M.row(3).y() * p.y() + M.row(3).z() * p.z() + M.row(3).w() > 1e-6f)) continue;     // (behind the eye)
         const QPointF q = toScreen(p);
         if (q.x() < -8 || q.y() < -8 || q.x() > width() + 8 || q.y() > height() + 8) continue;
-        const bool on = s->isSelected() || s == m_dotHover;
+        const bool on = s->isLit() || s == m_dotHover;
         painter.setPen(QPen(on ? QColor(Qt::white) : QColor(0xee, 0xe8, 0xd5), 1.5));
         painter.setBrush(on ? QColor(80, 170, 235) : QColor(38, 139, 210));
         const double r = on ? 6.0 : 5.0;
         const int style = pointStyleOf(s);
-        // THE PICTURE OF A KIND OF POINT, THE SAME IN EVERY BODY, PROFILE AND CURVE (the user, 2026-11-11, H173: "right now the sphere is the spline and the rounded square is the sphere point. That makes no intuitive sense. Those should be
-        // switched." and, of the profiles: "I want the profile changed as well for consistency"): a corner is a square -- a hard edge --, a spline point a rounded square -- the curve or the surface goes softly through it --, and a sphere
-        // point or round corner (style 3) a circle with a ring round it: a ball.  What a point IS (style 1 corner, 2 spline point, 3 round corner) is not changed, only how its dot is drawn
         if (style == 1)
         {
             // a corner: a square, a hard edge
@@ -9700,7 +10351,6 @@ void View::drawPointDots(QPainter& painter)
             // the direction a spline point leaves it in, while it is selected (or the mouse is on it): a line through the dot, its rotation turns it
             QVector3D tg;
             int controlIndex = -1;
-            // (the point of an image has the direction of the point it is the image of, taken through the map of the image: H212, "the special gizmos for each point type")
             const Shape* real = s;
             if (s->isSymmetryImage())
                 if (const Shape* original = originalOfImage(s)) real = original;
@@ -9735,10 +10385,9 @@ void View::drawOutlines(QPainter& painter)
     painter.setRenderHint(QPainter::Antialiasing);
     for (Shape* s : shapes)
     {
-        // (a face of points is drawn natively from its points, so it is not "flat" -- it has no field to mesh -- but its outline is drawn like a flat shape's)
-        if (s->outlines().empty() || (!s->isFlat() && !s->isCurve() && !s->isFace())) continue;
+        if (s->offScreen() || s->outlines().empty() || (!s->isFlat() && !s->isCurve() && !s->isFace())) continue;
         const bool hot = s == m_outlineHover || (s->isHovered() && (s->isFlat() || s->isFace()));
-        const bool on = s->isSelected();
+        const bool on = s->isLit();
         QColor c = s->isLost() ? QColor(245, 166, 35) : hot ? QColor(120, 195, 255) : on ? QColor(105, 180, 255) : QColor(52, 140, 245);      // (orange, as a placeholder is: the edge it stands for was not found)
         painter.setPen(QPen(c, hot ? 3.4 : on ? 2.8 : 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         std::vector<OutlinePoint> points;
@@ -9847,7 +10496,8 @@ void View::drawHints(QPainter& painter)
     else if (gizmo_hover.group && gizmo_hover.kind == 6)
         text = outlineSelected() ? T("Drag the ring to turn the whole outline about its middle") : T("Drag the ring to turn each point: they stay where they are");
     else if (gizmo_hover.kind == 2 && !gizmo_hover.group && gizmo_hover.shape && (gizmo_hover.shape->isPoint() || shiftHeld())) text = T("Drag the ring to scale evenly");
-    else if (m_dotHover && pointStyleOf(m_dotHover) != 0) text = T("Double-click: corner, spline point or round corner");
+    else if (m_dotHover && pointStyleOf(m_dotHover) != 0 && !m_dotHover->typeFixed()) text = T("Double-click: corner, spline point or round corner");
+    else if (m_cornerHover >= 0) text = T("Drag to move this corner. Ctrl+click picks several");
     else if (m_outlineHover && m_outlineArcHover) text = T("Drag to change the radius of this corner");
     else if (m_outlineHover) text = m_outlineHover->isCurve() ? T("Drag to pull a point out of the line") : T("Drag to pull a point out of the edge");
     if (text.isEmpty()) return;
@@ -9880,7 +10530,7 @@ bool View::outlineAt(QPoint pos, Shape*& shape, QVector3D& hit, int& piece, bool
     {
         // (the lines that are drawn as outlines whether or not a point can be put on them: the curve of an edge made of a body, the outline of a 2D shape)
         const bool drawnLine = everyLine && (s->isCurve() || s->isFlat() || s->isFace());
-        if (!(s->isEditable() || drawnLine) || s->outlines().empty()) continue;
+        if (s->offScreen() || !(s->isEditable() || drawnLine) || s->outlines().empty()) continue;
         int count = 0;
         for (size_t li = 0; li < s->outlines().size(); ++li)
         {
@@ -9989,7 +10639,7 @@ void View::drawNameLabels(QPainter& painter)
         box.moveLeft(std::max(2.0, std::min(double(width()) - sz.width() - 2, box.left())));
         box.moveTop(std::max(2.0, box.top()));
         if (box.bottom() < 0 || box.top() > height()) continue;
-        painter.setPen(QPen(s->isSelected() ? QColor(Qt::white) : QColor(0x93, 0xa1, 0xa1), 1.5));
+        painter.setPen(QPen(s->isLit() ? QColor(Qt::white) : QColor(0x93, 0xa1, 0xa1), 1.5));
         painter.setBrush(QColor(22, 76, 94, 225));
         painter.drawRoundedRect(box, 4, 4);
         painter.setPen(QColor(0xee, 0xe8, 0xd5));
@@ -10039,14 +10689,15 @@ void View::drawGizmo(QPainter& painter)
             const bool inProfile = groupInProfilePlane(members, profileNormal) && !outlineSelected();      // (points of one profile: the dot only, it moves them in the plane -- but the profile itself, selected, has the arrows)
             QVector3D GF[3];
             groupFrameOf(members, gizmo_drag && (gizmo_active.kind == 9 || gizmo_active.kind == 1 || gizmo_active.kind == 6) && gizmo_active.group, GF);
-            for (int a = 0; a < 3 && !inProfile; ++a)
+            for (int a = 0; a < 3; ++a)
             {
                 if (shift)
                 {
-                    if (anyMoveVar(members, (a + 1) % 3) && anyMoveVar(members, (a + 2) % 3)) squareOf(planeSquareIn(groupCenter, L, GF[(a + 1) % 3], GF[(a + 2) % 3]), a, hotG(4, a));
+                    if (!inProfile && anyMoveVar(members, (a + 1) % 3) && anyMoveVar(members, (a + 2) % 3)) squareOf(planeSquareIn(groupCenter, L, GF[(a + 1) % 3], GF[(a + 2) % 3]), a, hotG(4, a));
                     continue;
                 }
                 if (!anyMoveVar(members, a)) continue;
+                if (inProfile && std::fabs(QVector3D::dotProduct(GF[a], profileNormal)) > 0.02f) continue;
                 const QPointF q = toScreen(groupCenter + GF[a] * L);
                 const bool on = hotG(0, a);
                 QColor c = kGizmoColor[a];
@@ -10153,7 +10804,6 @@ void View::drawGizmo(QPainter& painter)
                     painter.setPen(QColor(0xee, 0xe8, 0xd5));
                     painter.drawText(box, Qt::AlignCenter, text);
                 }
-                // The free-rotation arrow of the Shift gizmo for a body of points selected as a whole (H131): along the world's +Y from the middle, see gizmoAt
                 if (shift && outline)
                 {
                     const bool on = hotG(9, 0);
@@ -10183,7 +10833,6 @@ void View::drawGizmo(QPainter& painter)
     }
     if (qEnvironmentVariableIsSet("FIELDES_AUTOMATION") && carrierSelected(shapes))
     {
-        // (a measuring line, H96: what the view decides for each shape while an operation is selected, printed when it changes -- which gizmos are drawn, and why)
         static QString lastGizmoLine;
         QString line = QString("group %1 members %2").arg(group ? 1 : 0).arg(members.size());
         for (Shape* s : shapes)
@@ -10202,10 +10851,9 @@ void View::drawGizmo(QPainter& painter)
     }
     for (Shape* s : shapes)
     {
-        if (!s->hasGizmo() || (group && (members.contains(s) || (s->hasSweep() && s->isSelected()) || partOfSelectedCarrier(shapes, s)))) continue;          // (a selected sweep has no gizmo of its own: it moves with its points'; nor has a part of a selected operation: H96)
+        if (!s->hasGizmo() || (group && (members.contains(s) || (s->hasSweep() && s->isSelected()) || partOfSelectedCarrier(shapes, s)))) continue;
         if (qEnvironmentVariableIsSet("FIELDES_AUTOMATION") && carrierSelected(shapes))
         {
-            // (a measuring line, H96: a shape that draws a gizmo of its own while an operation is selected, said once for each shape and state)
             static QSet<QString> told;
             const QString key = QString("%1/%2/%3/%4").arg(qulonglong(quintptr(s) % 100000)).arg(group ? 1 : 0).arg(members.contains(s) ? 1 : 0).arg(partOfSelectedCarrier(shapes, s) ? 1 : 0);
             if (!told.contains(key))
@@ -10232,10 +10880,6 @@ void View::drawGizmo(QPainter& painter)
         gizmoRingAxes(s, ring);
         QVector3D facePlane;
         const bool inPlane = planarRingNormal(s, facePlane);
-        // (H55, the user, 2026-11-02: "points should automatically hide their influence and rotation by default ... only if they become a part of or are created through an object that makes those gizmos
-        // relevant, should they be displayed" -- and at night, of a selected point of a morph body that showed nothing but its arrows: "WHEN IT IS USED THEY HAVE TO BE THERE".  What a point shows follows from
-        // what its owner uses of it, by the kind of the point (pointStyleOf, asked for every ring below): a spline point of a body has the rotation rings and the ring of its scale and influence, a sphere
-        // point the ring that is its radius, a corner only its arrows.  No other condition -- not Shift, not "a number that is not standard" -- hides a knob that the owner uses)
         const bool extras = true;        // (a point of a profile: one ring, in the plane of the profile)
         if (inPlane) ring[2] = facePlane;
         // (a point of a curve: the gizmo is along the way the curve faces there, see gizmoFrame)
@@ -10267,15 +10911,17 @@ void View::drawGizmo(QPainter& painter)
             painter.setPen(QPen(c, on ? 3.5 : 2.2));
             painter.drawPolyline(poly);
         }
-        for (int a = 0; a < 3 && !inPlane; ++a)             // (a point of a profile has no arrows and no squares: its dot moves it, in the plane of the profile)
+        for (int a = 0; a < 3; ++a)
         {
             if (shift)
             {
+                if (inPlane) continue;
                 const int b = (a + 1) % 3, c = (a + 2) % 3;
                 if (turned ? movesAll : (h.move[b] && vars.count(h.move[b]) && h.move[c] && vars.count(h.move[c]))) squareOf(planeSquareIn(P, L, F[b], F[c]), a, hot(4, a));
                 continue;
             }
             if (turned ? !movesAll : !(h.move[a] && vars.count(h.move[a]))) continue;
+            if (inPlane && std::fabs(facePlane[a]) > 0.02f) continue;       // (the axis across the plane of the profile: an arrow along it would pull the point out of its outline)
             const QPointF q = toScreen(P + F[a] * L);
             const bool on = hot(0, a);
             QColor c = kGizmoColor[a];
@@ -10353,7 +10999,6 @@ void View::drawGizmo(QPainter& painter)
             painter.setBrush(c);
             painter.drawRect(QRectF(q.x() - r, q.y() - r, 2 * r, 2 * r));
         }
-        // The free-rotation arrow of the Shift gizmo (H131): along the part's own +Y, see gizmoAt
         if (shift && (!s->isPoint() || !pointOfBody(s) || pointStyleOf(s) == 2) && !inPlane && h.rotate[0] && vars.count(h.rotate[0]) && h.rotate[1] && vars.count(h.rotate[1]) && h.rotate[2] && vars.count(h.rotate[2]))
         {
             const bool on = hot(8, 0);
@@ -10401,13 +11046,63 @@ void View::applyGizmoNumber(libfive::Tree::Id id, float value)
     applyGizmoNumbers({{id, value}});
 }
 
-static QElapsedTimer g_dragClock;           // (H165, 2026-11-09: the time since the press of a gizmo, for the [sync] lines of FIELDES_TIMING)
+static QElapsedTimer g_dragClock;
 
-void View::applyGizmoNumbers(const std::map<libfive::Tree::Id, float>& m)
+void View::noteToolHold()
+{
+    m_toolHold.clear();
+    for (const auto& s : shapes)
+    {
+        const auto& h = s->gizmo();
+        if (!h.present || !h.hasCentre || h.mapped) continue;
+        ToolHold t;
+        t.offset = s->gizmoCentreNow() - h.about;
+        if (t.offset.length() < 1e-5f) continue;
+        for (int a = 0; a < 3; ++a)
+        {
+            t.move[a] = h.move[a];
+            t.rotate[a] = h.rotate[a];
+            t.scale[a] = h.scale[a];
+        }
+        t.move0 = s->gizmoMove();
+        t.rotate0 = s->gizmoRotate();
+        t.scale0 = s->gizmoScale();
+        m_toolHold.push_back(t);
+    }
+}
+
+std::map<libfive::Tree::Id, float> View::heldNumbers(const std::map<libfive::Tree::Id, float>& given) const
+{
+    std::map<libfive::Tree::Id, float> out = given;
+    for (const auto& t : m_toolHold)
+    {
+        QVector3D turn = t.rotate0, size = t.scale0;
+        bool changes = false;
+        for (int a = 0; a < 3; ++a)
+        {
+            const auto r = t.rotate[a] ? given.find(t.rotate[a]) : given.end();
+            if (r != given.end()) { turn[a] = r->second; changes = true; }
+            const auto c = t.scale[a] ? given.find(t.scale[a]) : given.end();
+            if (c != given.end()) { size[a] = c->second; changes = true; }
+        }
+        if (!changes) continue;
+        const QVector3D shift = Shape::gizmoRotation(t.rotate0).mapVector(t.scale0 * t.offset) - Shape::gizmoRotation(turn).mapVector(size * t.offset);
+        for (int a = 0; a < 3; ++a)
+        {
+            if (!t.move[a]) continue;
+            const auto moved = given.find(t.move[a]);
+            out[t.move[a]] = (moved != given.end() ? moved->second : t.move0[a]) + shift[a];
+        }
+    }
+    return out;
+}
+
+void View::applyGizmoNumbers(const std::map<libfive::Tree::Id, float>& given)
 {
     static const bool timing = std::getenv("FIELDES_TIMING") != nullptr;
     QElapsedTimer clock;
     if (timing) clock.start();
+    const std::map<libfive::Tree::Id, float> m = gizmo_drag ? heldNumbers(given) : given;
     emit(varsDragged(QMap<libfive::Tree::Id, float>(m)));
     const qint64 written = timing ? clock.nsecsElapsed() : 0;
     bool changed = false, moved = false;
@@ -10433,8 +11128,6 @@ void View::applyGizmoNumbers(const std::map<libfive::Tree::Id, float>& m)
     }
     if (timing && gizmo_drag)
     {
-        // (H165, the user, 2026-11-09: "The running ahead is not fixed. It also happens when rotating ... when using a gizmo element, it lags the object for the first few tenths of a second": for every step of a drag, where the
-        // gizmo stands and where the part is drawn -- the middle of its mesh box moved by the preview -- and how long after the press this step came)
         for (auto& s : shapes)
         {
             if (!s->isSelected() || !s->hasGizmo()) continue;
@@ -10467,9 +11160,6 @@ void View::applyGizmoNumbers(const std::map<libfive::Tree::Id, float>& m)
         }
         if (fieldChanged) requestFieldSlice(viewer);
     }
-    // H165 (the user, 2026-11-09: "The running ahead is not fixed. It also happens when rotating ... when using a gizmo element, it lags the object for the first few tenths of a second"): the part is painted by the 3D pass and the
-    // gizmo by the overlay, and two requests to repaint (`update()`) are two paints that Qt runs when it likes -- the part can show step N and the gizmo step N-1, or the other way round.  While a gizmo is dragged and a part is drawn
-    // moved, both are painted NOW, one after the other, from the numbers of this step
     if (gizmo_drag && moved)
     {
         repaint();
@@ -10482,9 +11172,6 @@ void View::applyGizmoNumbers(const std::map<libfive::Tree::Id, float>& m)
                      moved ? (changed ? "some shapes moved, others meshed" : "shapes moved, nothing meshed") : (changed ? "meshed again" : "nothing changed"));
 }
 
-// A surface that goes on for ever -- a sheet like wave_surface, whose field is negative on one side of it everywhere -- is found everywhere in the box the region search runs over, whatever its numbers are:
-// its extent reaches the edge of that box.  The region does not grow to hold it (it would grow by the whole search box at every move of the drag, and meshing it would never finish: the user, 2026-11-04, "surfaces are
-// still broken ... It just fluxuates wildly when I try to move it and never reall renders correctly"; a move of 6 mm of such a sheet made the region 105 mm wider, measured)
 static bool reachesSearch(const QVector3D& lo, const QVector3D& hi, const QVector3D& slo, const QVector3D& shi)
 {
     for (int k = 0; k < 3; ++k)
@@ -10502,16 +11189,12 @@ void View::growRegionForPreview(const std::map<libfive::Tree::Id, float>* dragge
     if (!settings.autoScale) return;
     double nlo[3], nhi[3];
     bool any = false;
-    // (H95, the user, 2026-11-03: "The drag of an operation in the current form does not update the render region in real time, meaning that you can drag it out of visibilty until it starts to
-    // actually render".  An operation that is dragged is not drawn moved: the numbers that move are its parts', it is made of them and is meshed again from them, in the region it has -- and its box
-    // is its mesh's, where it WAS.  Where it will be is searched for in its field at the numbers that are dragged, as for a surface that is pulled: see growRegionForSurfaceDrag)
     const QVector3D size = settings.max - settings.min;
     const float reach = std::max({size.x(), size.y(), size.z(), 1.0f});
     const QVector3D slo = settings.min - QVector3D(reach, reach, reach), shi = settings.max + QVector3D(reach, reach, reach);
     for (auto& s : shapes)
     {
         QVector3D lo, hi;
-        // (a surface patch -- wave_surface, foam_surface -- goes on for ever: its box is whatever the region it is meshed in is, so the region followed it and grew at every step of a drag; the user, 2026-11-04, H128, "become bigger or larger just when moving them around")
         if (s->isSurfacePatch())
         {
             // (one that has a box of its own -- a finite sheet -- is held by the region as that box says; the box of an infinite one is the region's, and it is left alone)
@@ -10524,7 +11207,6 @@ void View::growRegionForPreview(const std::map<libfive::Tree::Id, float>* dragge
             any = true;
             continue;
         }
-        // (a shape whose mesh fills the region from one side to the other in two axes -- a wave_surface, a sheet that goes on -- is cut by the region: its true extent is not known, and the box of it moved by the drag made the region grow at every step, the mesh then filled the larger region and the next step grew it again; measured in a window of the 18:06 build, H128: [-20..20] became [-20..123] in one move of 30 steps; the user, 2026-11-04, "SURFACES HAVE LIMITS")
         if (s->hasMesh())
         {
             const auto& mb = s->getMeshBounds();
@@ -10597,7 +11279,7 @@ void View::growRegionForSurfaceDrag(const QVector3D& at, const std::map<libfive:
         if (s->hasMesh() && !s->noPaint())
         {
             const auto& b = s->getMeshBounds();
-            hold(QVector3D(b.lower.x(), b.lower.y(), b.lower.z()), QVector3D(b.upper.x(), b.upper.y(), b.upper.z()));
+            if (!(b.upper - b.lower).isZero(0.0)) hold(QVector3D(b.lower.x(), b.lower.y(), b.lower.z()), QVector3D(b.upper.x(), b.upper.y(), b.upper.z()));
         }
         bool uses = false;
         for (const auto& kv : vs) uses = uses || s->usesVar(kv.first);
@@ -10629,9 +11311,6 @@ void View::growRegionToHold(const double nlo[3], const double nhi[3])
 
 QVector<View::PlaneTurn> View::ownPlanes(const QList<Shape*>& members, Shape** shared) const
 {
-    // The symmetry planes that turn and move with a profile or a body of points that is moved, turned or scaled as a whole (the user, 2026-11-02, H62: "that plane should rotate with the body" -- the images across a plane
-    // that stayed would make the body another shape).  Only when everything that is made through the plane is made of this body: a plane that another body is an image through is not moved or turned -- `shared` is set to
-    // it, and the body is given a plane of its own (splitSharedPlane)
     QVector<PlaneTurn> out;
     std::vector<libfive::Tree::Id> moving;
     for (const Shape* s : members)
@@ -10647,9 +11326,6 @@ QVector<View::PlaneTurn> View::ownPlanes(const QList<Shape*>& members, Shape** s
             if (u->dependsOnVar(id)) return true;
         return false;
     };
-    // Whether the plane SPLITS a body that is turned (the user, 2026-11-02, H62: "the rotation should rotate the symmetry with it for SYMMETRIES THAT SPLIT THE BODY IN HALF", and not "the symmetry that
-    // does not split the part in half"): a point that the body is made of is an image through the plane -- the left half made, the right half its images.  A plane that only makes a CLONE of the body
-    // (the images of the whole body, as the second plane of example 38 does) is no such plane: the clone follows the body, and the plane stays where it is
     const QList<const Shape*> turned = outlinesWithGizmo();
     const auto splitsBody = [&](const PlaneTurn& pt) {
         for (Shape* u : shapes)
@@ -10728,9 +11404,9 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
     gizmo_oriented = false;
     gizmo_frame_shape = nullptr;
     gizmo_sign = 1.0f;
+    noteToolHold();
     if (g.kind == 8)
     {
-        // The free-rotation arrow of the Shift gizmo (H131): the three rotation numbers and their values now; the turn so far is none
         const auto& h = g.shape->gizmo();
         const auto& vars = g.shape->getVars();
         for (int a = 0; a < 3; ++a)
@@ -10744,7 +11420,7 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
         gizmo_press = pos;
         gizmo_pivot = g.shape->gizmoPivot();
         s_freeTurn.setToIdentity();
-        s_freeR0 = Shape::gizmoRotation(QVector3D(gizmo_rot0[0], gizmo_rot0[1], gizmo_rot0[2]));
+        s_freeR0 = g.shape->rotationOf(QVector3D(gizmo_rot0[0], gizmo_rot0[1], gizmo_rot0[2]));
         s_freeMap.setToIdentity();
         if (g.shape->gizmoMapped()) s_freeMap = g.shape->gizmoMapLinear();
         s_freeLast = pos;
@@ -10764,14 +11440,11 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
         QVector3D groupCenter;
         if (!groupGizmo(members, groupCenter) || !(groupOfPoints(members) || carrierSelected(shapes))) return;
         gizmo_group.clear();
-        // (a group of points -- the points of a body, a point cloud, random points -- is an arrangement like an outline: its rings turn and scale the whole of it about its middle.  They used to change only each
-        // point's own rotation and scale and leave the points where they were, so nothing seemed to turn: the user, 2026-11-04, H135, "The main gizmo of point based objects dont rotate at all")
         gizmo_group_outline = outlineSelected() || groupOfPoints(members);
         for (const Shape* s : members)
         {
             if (s->carriesParts())
             {
-                // An operation (H93): each of the parts it is made of is a member of the group, at the place its numbers put it
                 const auto& cv = s->getVars();
                 for (const Shape::Gizmo& c : s->carried())
                 {
@@ -10811,9 +11484,6 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
             }
             gizmo_group.append(gp);
         }
-        // A profile or a body of points that is selected as a whole and turned or scaled: the symmetry plane its points are images through turns and moves with it (the user, 2026-11-02, H62: "that plane should
-        // rotate with the body" -- the images across a plane that stayed would make the body another shape).  Only when everything that is made through the plane is made of this body: a plane that another
-        // body is an image through is left where it is, or that body would be broken by it
         gizmo_planes.clear();
         if (gizmo_group_outline && !carrierSelected(shapes))
         {
@@ -10825,6 +11495,39 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
         gizmo_active = g;
         gizmo_press = pos;
         gizmo_pivot = groupCenter;
+        if (g.kind == 2 || g.kind == 5)
+        {
+            for (int round = 0; round < 4; ++round)
+            {
+                for (Shape* sp : shapes)
+                {
+                    if (!sp->isSymmetry()) continue;
+                    bool follows = false;
+                    for (const PlaneTurn& pt : gizmo_planes)
+                        if (pt.pos0 == sp->gizmoPivot()) follows = true;
+                    if (follows) continue;
+                    bool splits = false;
+                    for (Shape* u : shapes)
+                    {
+                        if (!u->isSymmetryImage() || u->symmetrySource() != sp->sourceId()) continue;       // (an image carries the SOURCE id of its symmetry, as drawSymmetry reads it: the first version compared it with id(), which is never equal, so no symmetry ever split a group -- measured in the window h481c)
+                        for (const Shape* w : shapes)
+                            if (w != u && (w->controlOf(u) >= 0 || w->morphUses(u) || (w->hasSweep() && w->sweepControlOf(u) >= 0))) { splits = true; break; }
+                        if (splits) break;
+                    }
+                    Symmetry sym;
+                    if (!splits || !sp->symmetryNow(sym)) continue;
+                    sym.normalise();
+                    if (sym.kind == Symmetry::Turn)
+                        gizmo_pivot = sym.centre + sym.c * QVector3D::dotProduct(gizmo_pivot - sym.centre, sym.c);
+                    else
+                        for (const QVector3D& n : sym.planeNormals())
+                            gizmo_pivot -= n * QVector3D::dotProduct(gizmo_pivot - sym.centre, n);
+                    if (round == 0 && qEnvironmentVariableIsSet("FIELDES_TIMING"))
+                        fprintf(stderr, "[planes] the scale pivot of the group is taken onto the symmetry at source line %d: from (%g %g %g) to (%g %g %g)\n", sp->sourceLine(),
+                                double(groupCenter.x()), double(groupCenter.y()), double(groupCenter.z()), double(gizmo_pivot.x()), double(gizmo_pivot.y()), double(gizmo_pivot.z()));
+                }
+            }
+        }
         if (g.kind == 5)
         {
             gizmo_factor = 1.0f;
@@ -10892,8 +11595,6 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
         {
             if (s->carriesParts())
             {
-                // An operation (H93): the numbers that move each of the parts it is made of, whether they are shown or not -- a number that a part's own gizmo moves too is the same number, noted once
-                // more and set to the same value
                 for (const Shape::Gizmo& c : s->carried())
                 {
                     for (int a = 0; a < 3; ++a)
@@ -10932,8 +11633,6 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
                 gizmo_vars.append(var);
             }
         }
-        // A body of points that is moved as a whole (the user, 2026-11-02, H62: "that plane should rotate with the body"): the symmetry plane its points are made through moves with it, by the same step; a plane that
-        // other bodies are made through too is given to this body as a copy of its own first (see ownPlanes), and the drag does not begin
         if (g.group && outlineSelected() && !carrierSelected(shapes))
         {
             Shape* shared = nullptr;
@@ -11004,9 +11703,6 @@ void View::beginGizmoDrag(const GizmoGrip& g, QPoint pos)
     }
     const auto& h = g.shape->gizmo();
     const auto& vars = g.shape->getVars();
-    // The ring of a point drags its influence -- the `influence=` number of the point: how strongly a spline leaves it -- and, on a spline point, where the ring is its scale (how thick a sweep is
-    // there), Shift and the ring drag the influence; on any other point Shift takes the scale.  A point that has no influence number of its own yet drags its scale, as it always did
-    // (the ring of every point is its influence; the scale is the ring of a point of a path -- a spline point -- and the influence of that one is Shift and the ring: the user, 2026-10-28)
     const bool influenceRing = g.kind == 2 && g.shape->isPoint() && h.influence && vars.count(h.influence) && (!h.splinePoint || shiftHeld());
     gizmo_id = g.kind == 1 ? h.rotate[g.axis] : (influenceRing ? h.influence : h.scale[g.axis]);
     const auto it = vars.find(gizmo_id);
@@ -11143,13 +11839,6 @@ void View::dragGizmo(QPoint pos)
     }
     if (gizmo_active.kind == 8 || gizmo_active.kind == 9)
     {
-        // (kind 9: the same arrow of a body of points selected as a whole -- a morph body, a profile -- which turns the arrangement of its points about the middle of them, see the group below)
-        // The free-rotation arrow of the Shift gizmo (H131): the hand's movement turns the part about the middle of its gizmo, about the camera's up axis for a sideways movement and about its
-        // right axis for an up and down one; the turn so far is added to the angles the part had at the press, as the three angles of the sum (as the rings do)
-        // (the user, 2026-11-04: "A proper implementation should always face the hand ... Face it in 2D I mean, its 2d projection the user sees".  The arrow is turned so that what the user sees of it -- its
-        // projection on the screen -- points from the middle of the gizmo to the cursor, always.  The cursor says a direction on a sphere round the middle, as a trackball does: what it is over in the
-        // screen plane is the sideways part, and the rest -- towards the camera -- is what the sphere gives; beyond the sphere the arrow lies in the screen plane.  The part is turned by the
-        // smallest turn that takes the arrow it had at the press onto that direction)
         if (!gizmo_active.shape) return;
         s_freeLast = pos;
         const float z = camera.M().map(gizmo_pivot).z();
@@ -11179,7 +11868,7 @@ void View::dragGizmo(QPoint pos)
             bool mapOk = true;
             const QMatrix4x4 back = s_freeMap.isIdentity() ? s_freeMap : s_freeMap.inverted(&mapOk);
             const QMatrix4x4 own = mapOk ? back * s_freeTurn * s_freeMap : s_freeTurn;
-            const QVector3D angles = gizmoEuler(own * s_freeR0);
+            const QVector3D angles = eulerFor(gizmo_active.shape, own * s_freeR0);
             std::map<libfive::Tree::Id, float> numbers;
             for (int a = 0; a < 3; ++a) numbers[gizmo_rot_id[a]] = angles[a];
             applyGizmoNumbers(numbers);
@@ -11232,16 +11921,32 @@ void View::dragGizmo(QPoint pos)
             else
             {
                 about.rotate(turnedBy, gizmo_axis.normalized());
-                // (the gizmo of the group is turned with it, live, as it is by the free-rotation arrow: the user, 2026-11-04, H135, "THE GIZMO DOES NOT ROTATE")
                 if (gizmo_active.kind == 1 || gizmo_active.kind == 6) s_freeTurn = about;
             }
-            // (an operation that carries parts, H93: its parts are shapes of their own, not points -- each is also turned and made bigger, about its own middle, by what the whole is turned and scaled by:
-            // its place goes where the turn or the scale takes it, and its own rotation and scale change with it)
             const bool partsGroup = carrierSelected(shapes);
+            bool sweepGroup = false;
+            if (gizmo_active.kind == 2)
+            {
+                QList<Shape*> sweepMembers;
+                QVector3D sweepMiddle;
+                if (groupGizmo(sweepMembers, sweepMiddle))
+                {
+                    for (const Shape* w : shapes)
+                    {
+                        if (!w->hasSweep() || w->isSymmetryImage()) continue;
+                        for (const Shape* m : sweepMembers)
+                        {
+                            if (w->sweepControlOf(m) >= 0) { sweepGroup = true; break; }
+                        }
+                        if (sweepGroup) break;
+                    }
+                }
+            }
+            const bool uniformScale = gizmo_active.kind == 5 || sweepGroup;
             for (const GroupPoint& gp : gizmo_group)
             {
                 QVector3D rel = gp.pos0 - gizmo_pivot;
-                if (gizmo_active.kind == 5) rel *= gizmo_factor;
+                if (uniformScale) rel *= gizmo_factor;
                 else if (gizmo_active.kind == 2) rel += gizmo_axis * (QVector3D::dotProduct(rel, gizmo_axis) * (gizmo_factor - 1.0f));
                 else rel = about.mapVector(rel);
                 const QVector3D now = gizmo_pivot + rel;
@@ -11271,7 +11976,7 @@ void View::dragGizmo(QPoint pos)
             for (const PlaneTurn& pt : gizmo_planes)
             {
                 QVector3D rel = pt.pos0 - gizmo_pivot;
-                if (gizmo_active.kind == 5) rel *= gizmo_factor;
+                if (uniformScale) rel *= gizmo_factor;
                 else if (gizmo_active.kind == 2) rel += gizmo_axis * (QVector3D::dotProduct(rel, gizmo_axis) * (gizmo_factor - 1.0f));
                 else rel = about.mapVector(rel);
                 const QVector3D d = gizmo_pivot + rel - pt.pos0;
@@ -11309,7 +12014,8 @@ void View::dragGizmo(QPoint pos)
                 const float d = QVector3D::dotProduct(axisN, unitAxis(a));
                 if (std::fabs(d) > 0.9999f) { main = a; sign = d > 0 ? 1.0f : -1.0f; }
             }
-            if (main >= 0 && gp.rotId[main])
+            const bool oneNumber = main == 2 || (main == 1 && std::fabs(gp.rot0[2]) < 1e-6f) || (main == 0 && std::fabs(gp.rot0[1]) < 1e-6f && std::fabs(gp.rot0[2]) < 1e-6f);
+            if (oneNumber && gp.rotId[main])
             {
                 numbers[gp.rotId[main]] = gp.rot0[main] + sign * turned;
             }
@@ -11317,7 +12023,8 @@ void View::dragGizmo(QPoint pos)
             {
                 QMatrix4x4 t;
                 t.rotate(turned, axisN);
-                const QVector3D angles = gizmoEuler(t * Shape::gizmoRotation(QVector3D(gp.rot0[0], gp.rot0[1], gp.rot0[2])));
+                QVector3D angles = gizmoEuler(t * Shape::gizmoRotation(QVector3D(gp.rot0[0], -gp.rot0[1], gp.rot0[2])));
+                angles.setY(-angles.y());
                 for (int a = 0; a < 3; ++a) numbers[gp.rotId[a]] = angles[a];
             }
         }
@@ -11426,7 +12133,6 @@ void View::dragGizmo(QPoint pos)
             if (!gizmo_scale_id[a]) continue;
             if (!together && a != gizmo_active.axis) continue;
             float v = std::max(0.01f, gizmo_scale0[a] * factor);
-            // (the number never goes past what the drawing can show: the user, 2026-11-02, "THE VALUES SHOULD BE FUCKING CAPPED, NOT JUST NOT DISPLAY")
             if (gizmo_active.shape && gizmo_active.shape->gizmo().influenceMax > 0.0 && gizmo_scale_id[a] == gizmo_active.shape->gizmo().influence)
                 v = std::min(v, float(gizmo_active.shape->gizmo().influenceMax));
             numbers[gizmo_scale_id[a]] = v;
@@ -11449,7 +12155,8 @@ void View::dragGizmo(QPoint pos)
             // A turn about an axis of the curve's frame, on top of the turn the point had: the three angles of the sum
             QMatrix4x4 turn;
             turn.rotate(snappedTurn(gizmo_sign * gizmo_turn), gizmo_turn_axis);         // (a copy: the turn of the original that the copy's turn is, see gizmo_sign)
-            const QVector3D angles = gizmoEuler(turn * Shape::gizmoRotation(QVector3D(gizmo_rot0[0], gizmo_rot0[1], gizmo_rot0[2])));
+            const QVector3D rot0(gizmo_rot0[0], gizmo_rot0[1], gizmo_rot0[2]);
+            const QVector3D angles = eulerFor(gizmo_active.shape, turn * (gizmo_active.shape ? gizmo_active.shape->rotationOf(rot0) : Shape::gizmoRotation(rot0)));
             std::map<libfive::Tree::Id, float> numbers;
             for (int a = 0; a < 3; ++a) numbers[gizmo_rot_id[a]] = angles[a];
             applyGizmoNumbers(numbers);
@@ -11459,6 +12166,53 @@ void View::dragGizmo(QPoint pos)
             applyGizmoNumber(gizmo_id, gizmo_value0 + snappedTurn(gizmo_sign * gizmo_turn, gizmo_value0, true));
         }
     }
+}
+
+bool View::onCutFace(QPoint pos, QVector3D& cut) const
+{
+    const QVector3D a = toModelPos(pos, 0), b = toModelPos(pos, 0.25);
+    bool found = false;
+    float nearest = 0;                      // (how far along the line of sight: smaller = nearer the viewer)
+    auto meet = [&](int ax, float offset, float& t, QVector3D& x) {
+        if (b[ax] == a[ax] || !std::isfinite(a[ax]) || !std::isfinite(b[ax])) return false;
+        t = (offset - a[ax]) / (b[ax] - a[ax]);
+        x = a + t * (b - a);
+        x[ax] = offset;
+        return !found || t < nearest;
+    };
+    float t = 0;
+    QVector3D x;
+    if (section.enabled && section.field && section.opacity >= 0.5f && m_sec.slice.valid() && m_sec.slice.axis == section.axis &&
+        meet(section.axis, section.offset, t, x))
+    {
+        float d = 0, at = 0;
+        if (m_sec.slice.exact(x[FieldSlice::uAxis(section.axis)], x[FieldSlice::vAxis(section.axis)], d, at) && d < 0)
+        {
+            found = true;
+            nearest = t;
+            cut = x;
+        }
+    }
+    for (const auto& kv : m_viewers)
+    {
+        const FieldViewer* v = kv.second.get();
+        if (!v->open || !v->shown || v->opacity < 0.5f) continue;
+        const QVector3D middle = fieldPlace(*v);
+        if (meet(v->axis, middle[v->axis], t, x) && (x - middle).length() <= fieldRadius(*v))
+        {
+            found = true;
+            nearest = t;
+            cut = x;
+        }
+    }
+    if (!found) return false;
+    float surface_z = 1;                    // (the depth of what is drawn at the pixel; 1 = nothing)
+    if (pick_img.valid(pos))
+    {
+        const int at = pos.x() + pick_img.width() * (pick_img.height() - pos.y() - 1);
+        if (at >= 0 && at < pick_depth.size()) surface_z = 2 * pick_depth.at(at) - 1;
+    }
+    return surface_z > camera.M().map(cut).z() - 1e-5f;
 }
 
 void View::updateSectionReadout(QPoint pos)
@@ -11472,21 +12226,33 @@ void View::updateSectionReadout(QPoint pos)
         x = a + t * (b - a);
         return true;
     };
-    QString sectionText, fieldText;
+    auto hidden = [&](const QVector3D& x) {
+        if (!pick_img.valid(pos)) return false;
+        const int at = pos.x() + pick_img.width() * (pick_img.height() - pos.y() - 1);
+        return at >= 0 && at < pick_depth.size() && 2 * pick_depth.at(at) - 1 <= camera.M().map(x).z() - 1e-5f;
+    };
+    QString sectionText, sectionColour, fieldText;
     float sectionT = 0, fieldT = 0;
+    bool sectionPaints = false;
     if (section.enabled && section.field && m_sec.slice.valid() && m_sec.slice.axis == section.axis)
     {
         const FieldSlice& slice = m_sec.slice;
         const int ax = section.axis;
         QVector3D x;
-        if (meet(ax, section.offset, sectionT, x))
+        if (meet(ax, section.offset, sectionT, x) && !hidden(x))
         {
-            const float d = slice.sample(x[FieldSlice::uAxis(ax)], x[FieldSlice::vAxis(ax)]);
-            if (std::isfinite(d) && d < slice.fade)
+            const int ua = FieldSlice::uAxis(ax), va = FieldSlice::vAxis(ax);
+            float d = 0, at = 0;
+            const bool asked = slice.exact(x[ua], x[va], d, at);
+            if (asked && std::isfinite(d) && d < slice.fade)
             {
-                // (a field that is nowhere negative -- a surface's unsigned distance -- has no inside to name)
-                sectionText = slice.lo < 0 ? QString("d = %1  %2").arg(d, 0, 'g', 4).arg(d < 0 ? "inside" : "outside")
-                                           : QString("d = %1").arg(d, 0, 'g', 4);
+                sectionPaints = !slice.hasColor || d < 0;       // (a cut painted with a colouring paints its face only)
+                const QString dist = Units::lengthText(d) + " " + Units::lengthLabel();
+                sectionText = slice.lo < 0 ? QString("d = %1  %2").arg(dist, d < 0 ? T("inside") : T("outside"))
+                                           : QString("d = %1").arg(dist);
+                if (slice.hasColor && std::isfinite(at))
+                    sectionColour = (slice.colorLabel.isEmpty() ? T("value") : Units::shownLabel(slice.colorLabel)) + ":  " +
+                                    QString::number(Units::shownValue(slice.colorLabel, at), 'g', 5);
             }
         }
     }
@@ -11494,27 +12260,25 @@ void View::updateSectionReadout(QPoint pos)
     {
         const FieldViewer* v = kv.second.get();
         if (!v->open || !v->shown || !v->plane.slice.valid() || v->plane.slice.axis != v->axis) continue;
-        // The field's value under the cursor, on its plane (the sample nearest to it)
         const FieldSlice& slice = v->plane.slice;
         const int ax = v->axis, ua = FieldSlice::uAxis(ax), va = FieldSlice::vAxis(ax);
         QVector3D x;
         float t = 0;
-        if (!meet(ax, fieldPlace(*v)[ax], t, x)) continue;
-        const float d = slice.sample(x[ua], x[va]);
-        const float du = slice.max[ua] - slice.min[ua], dv = slice.max[va] - slice.min[va];
-        const int i = int((x[ua] - slice.min[ua]) / du * slice.w), j = int((x[va] - slice.min[va]) / dv * slice.h);
-        if (std::isfinite(d) && d < 0 && slice.hasColor && slice.color.size() == slice.w * slice.h &&
-            du > 0 && dv > 0 && i >= 0 && j >= 0 && i < slice.w && j < slice.h &&
-            std::isfinite(slice.color[j * slice.w + i]) && (fieldText.isEmpty() || t < fieldT))
+        if (!meet(ax, fieldPlace(*v)[ax], t, x) || hidden(x)) continue;
+        float d = 0, at = 0;
+        if (slice.exact(x[ua], x[va], d, at) && d < 0 && slice.hasColor && std::isfinite(at) && (fieldText.isEmpty() || t < fieldT))
         {
             fieldT = t;
-            fieldText = QString("%1 = %2").arg(fieldLabel(v->key)).arg(slice.color[j * slice.w + i], 0, 'g', 5);
+            fieldText = QString("%1 = %2").arg(Units::shownLabel(fieldLabel(v->key))).arg(Units::shownValue(slice.colorLabel, at), 0, 'g', 5);
         }
     }
     // (the box at the cursor tells about the plane that is nearer the viewer where both are under it)
-    const QString text = fieldText.isEmpty() ? sectionText
+    const QString ofSection = sectionColour.isEmpty() ? sectionText : sectionText + "    " + sectionColour;
+    const bool onePlace = std::fabs(fieldT - sectionT) <= 1e-4f * (1.0f + std::fabs(sectionT));
+    const QString text = fieldText.isEmpty() ? ofSection
                        : sectionText.isEmpty() ? fieldText
-                       : (fieldT < sectionT ? fieldText : sectionText);
+                       : onePlace ? (sectionPaints ? ofSection : fieldText)
+                       : (fieldT < sectionT ? fieldText : ofSection);
     section_readout_pos = pos;
     if (sectionText != m_sectionText)
     {
@@ -11579,7 +12343,10 @@ void View::checkMeshes() const
     {
         if (s->done())
         {
-            meshes.push_back(s->getMesh());
+            if (const libfive::Mesh* m = s->getMesh())
+            {
+                meshes.push_back(m);
+            }
         }
         else
         {

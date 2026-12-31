@@ -3,7 +3,7 @@
 Every public function and class of the FielDes library, generated from its docstrings
 (`python scripts/gen_reference.py`).  `from fieldes import *` brings all of them in.
 
-Contents: [Primitive shapes](#primitive-shapes) | [Combining shapes (CSG)](#combining-shapes-csg) | [Moving, rotating, scaling, deforming](#moving-rotating-scaling-deforming) | [Placement: where an object is, how it is turned, how big and how see-through](#placement-where-an-object-is-how-it-is-turned-how-big-and-how-see-through) | [Text](#text) | [Importing models](#importing-models) | [The region and resolution of imported models](#the-region-and-resolution-of-imported-models) | [Triangle meshes](#triangle-meshes) | [Exporting files](#exporting-files) | [Handles: editing shapes by dragging](#handles-editing-shapes-by-dragging) | [Linked copies](#linked-copies) | [Symmetry](#symmetry) | [Points and surfaces](#points-and-surfaces) | [Lines and curves: 1D shapes made of points](#lines-and-curves-1d-shapes-made-of-points) | [Profiles and extrusions](#profiles-and-extrusions) | [Measuring a body](#measuring-a-body) | [Fields](#fields) | [Regressions and data](#regressions-and-data) | [Surfaces and offsets](#surfaces-and-offsets) | [Lattices](#lattices) | [Lattices that follow a surface](#lattices-that-follow-a-surface) | [Selecting surfaces](#selecting-surfaces) | [Corners and edges of a body](#corners-and-edges-of-a-body) | [Structural analysis and topology optimization](#structural-analysis-and-topology-optimization) | [Seeing the boundary conditions](#seeing-the-boundary-conditions) | [Thermal analysis and thermal topology optimization](#thermal-analysis-and-thermal-topology-optimization) | [Fluid flow analysis](#fluid-flow-analysis) | [Meshing for the solver of another program](#meshing-for-the-solver-of-another-program) | [CAD operations: turning, mirroring, patterns, revolving, holes, measuring](#cad-operations-turning-mirroring-patterns-revolving-holes-measuring) | [Solvers of your own](#solvers-of-your-own) | [Units](#units) | [Parametric optimization](#parametric-optimization) | [Manufacturing: the constraints](#manufacturing-the-constraints) | [Manufacturing: the check](#manufacturing-the-check) | [Manufacturing: the shell that changes the part](#manufacturing-the-shell-that-changes-the-part) | [Excluding regions from an analysis](#excluding-regions-from-an-analysis) | [Telling fields from numbers](#telling-fields-from-numbers) | [The shape class](#the-shape-class) | [Progress of a long step](#progress-of-a-long-step) | [Caching](#caching) | [Keeping rendered meshes (render cache)](#keeping-rendered-meshes-render-cache) | [A resolution of its own for one body](#a-resolution-of-its-own-for-one-body) | [FielDes apps: the inputs of a script](#fieldes-apps-the-inputs-of-a-script)
+Contents: [Primitive shapes](#primitive-shapes) | [Combining shapes (CSG)](#combining-shapes-csg) | [Moving, rotating, scaling, deforming](#moving-rotating-scaling-deforming) | [Placement: where an object is, how it is turned, how big and how see-through](#placement-where-an-object-is-how-it-is-turned-how-big-and-how-see-through) | [Text](#text) | [Importing models](#importing-models) | [Tessellating: the exact surface as a distance field](#tessellating-the-exact-surface-as-a-distance-field) | [The region and resolution of imported models](#the-region-and-resolution-of-imported-models) | [Triangle meshes](#triangle-meshes) | [Exporting files](#exporting-files) | [Handles: editing shapes by dragging](#handles-editing-shapes-by-dragging) | [Linked copies](#linked-copies) | [Symmetry](#symmetry) | [Points and surfaces](#points-and-surfaces) | [Lines and curves: 1D shapes made of points](#lines-and-curves-1d-shapes-made-of-points) | [Profiles and extrusions](#profiles-and-extrusions) | [Measuring a body](#measuring-a-body) | [Fields](#fields) | [Regressions and data](#regressions-and-data) | [Surfaces and offsets](#surfaces-and-offsets) | [Lattices](#lattices) | [Lattices that follow a surface](#lattices-that-follow-a-surface) | [Selecting surfaces](#selecting-surfaces) | [Corners and edges of a body](#corners-and-edges-of-a-body) | [Structural analysis and topology optimization](#structural-analysis-and-topology-optimization) | [Seeing the boundary conditions](#seeing-the-boundary-conditions) | [Thermal analysis and thermal topology optimization](#thermal-analysis-and-thermal-topology-optimization) | [Fluid flow analysis](#fluid-flow-analysis) | [Meshing for the solver of another program](#meshing-for-the-solver-of-another-program) | [CAD operations: turning, mirroring, patterns, revolving, holes, measuring](#cad-operations-turning-mirroring-patterns-revolving-holes-measuring) | [Solvers of your own](#solvers-of-your-own) | [Units](#units) | [Parametric optimization](#parametric-optimization) | [Manufacturing: the constraints](#manufacturing-the-constraints) | [Manufacturing: the check](#manufacturing-the-check) | [Manufacturing: the shell that changes the part](#manufacturing-the-shell-that-changes-the-part) | [Excluding regions from an analysis](#excluding-regions-from-an-analysis) | [Telling fields from numbers](#telling-fields-from-numbers) | [The shape class](#the-shape-class) | [Progress of a long step](#progress-of-a-long-step) | [Caching](#caching) | [Keeping rendered meshes (render cache)](#keeping-rendered-meshes-render-cache) | [A resolution of its own for one body](#a-resolution-of-its-own-for-one-body) | [FielDes apps: the inputs of a script](#fieldes-apps-the-inputs-of-a-script)
 
 ## Primitive shapes
 
@@ -42,7 +42,7 @@ Iterates a part in a 3D array
 
 A box of the given size -- (x, y, z), or one number for a cube.  Its `position` is its middle (a true distance outside it: an offset of it has rounded edges)
 
-### `circle(radius, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `circle(radius, sizing=None, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A 2D circle of the given radius.  Its `position` is its centre.
 
@@ -66,7 +66,7 @@ The solid on one side of a plane, with no end: everything the `normal` points aw
 in the menus: it is what `intersection(body, half_space(...))` and `difference` cut a body by, and a region -- of the `zones` of a mesh, of a support or a load -- that is everything on
 one side of a plane.  To cut a body by a plane from the menus use Operations > Combining > cut_plane
 
-### `polygon(radius, sides, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `polygon(radius, sides, sizing=None, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A regular polygon of `sides` sides with the center-to-vertex distance `radius`.  Its `position` is its centre.  Its handles pull a side each -- a side moves parallel to itself, the
 others stay -- and the gizmo's pivot is where the polygon was made, so a side pulled moves that side only, at any scale
@@ -81,12 +81,12 @@ and the gizmo's pivot is where the prism was made, so a face pulled moves that f
 A pyramid on a rectangular base of the given size -- (width, depth), or one number for a square -- standing on it.  Its `position` is the middle of the base and its tip stands
 `height` above it.  It has five faces -- the base and four slanted ones -- and its handles pull one each, parallel to itself (the slopes stay what they were made with)
 
-### `rectangle(size, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `rectangle(size, sizing=None, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A rectangle of the given size -- (width, height), or one number for a square.  Its `position` is its middle (a true distance outside it: an offset of it is a rounded rectangle).
 Its four numbers are its four sides, so the handles of a rectangle pull one side each
 
-### `ring(outer, inner, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `ring(outer, inner, sizing=None, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A 2D ring: what lies between two circles of the outer and the inner radius round the same centre.  Its `position` is the centre.
 
@@ -96,7 +96,7 @@ A box of the given size -- (x, y, z), or one number for a cube -- with rounded e
 of the box (r = 0.4 on a box 15 mm thick rounds its edges with a radius of 3 mm; 1 makes the shortest side a half circle).  Its handles pull a side each -- a side moves, the others
 and the rounding stay -- and the gizmo's pivot is where the box was made, so a side pulled moves that side only, at any scale
 
-### `rounded_rectangle(size, r, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `rounded_rectangle(size, r, sizing=None, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A rectangle of the given size -- (width, height), or one number for a square -- with rounded corners of radius r (a true distance outside it).  Its `position` is its middle.  The
 corners are tangent to the sides whatever the numbers are: its handles pull a side each (the radius with them)
@@ -112,6 +112,13 @@ A torus lying round the z axis: `major` the distance from the axis to the middle
 ### `triangle(a, b, c, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A 2D triangle between three corners.  Its handles pull a side each: a side moves parallel to itself, and the gizmo's pivot is where the triangle was made, so a side pulled moves that side only, at any scale
+
+### `with_sizing(shape, sizing)`
+
+`shape`, told how a sweep along a path (`path_extrude`) sizes it where the points of the path are thicker or thinner: 'scale' (the default: the whole section is multiplied about
+its middle, so a U stays a U at every size) or 'offset' (its outline is moved in or out, so that a thinner section lies inside a thicker one -- and a notch or a hole narrows as the size
+grows).  The shape alone says it -- a sweep has no argument for it.  The 2D shapes say it as an argument -- `ring(2, 1.2, sizing='offset')`, `profile([...], sizing='offset')` --; this is
+for any other, such as the one that `difference` makes:  tube = with_sizing(difference(circle(2), circle(1.2)), 'offset')
 
 ## Combining shapes (CSG)
 
@@ -473,7 +480,8 @@ Returns the given text, rendered in a custom f-rep font
 
 ## Importing models
 
-Importing a model: import_model(), reconstruct() and tessellate().
+Importing a model: import_model() and reconstruct().  (tessellate(), which also reads a file, is in
+fieldes.stdlib.tessellation: on a model it is an operation, not an import.)
 
     parts = import_model("bracket.step")           # STEP or mesh: each part the way that suits it
     part, bounds = parts[0]
@@ -492,18 +500,16 @@ each part placed where the file has it, in the units you ask for.  What is a fie
                             (an open sheet of faces, which has no inside) is always tessellated
     the choice is made part by part (an assembly can have both); the model tree says which each part is
 
-The other two are the same import, made one way by name when you want that:
+The same import, made one way by name when you want that:
 
     reconstruct(path)       every part rebuilt as CSG from its faces (STEP files only)
-    tessellate(source)      the exact surface as a distance field -- of a STEP file's parts, of a mesh file, of ANY
-                            field (tessellate(shape): the field's surface made a mesh and the exact distance to it,
-                            which makes offsets, shells and lattices uniform), of a list of parts
+    tessellate(path)        every part the exact triangles of its faces (see fieldes.stdlib.tessellation)
 
 This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this file,
 You can obtain one at http://mozilla.org/MPL/2.0/.
 
-### `import_model(path, units='mm', file_units=None, rev=None, cache=True, threshold=0.1, quality=64, thickness=None, auto_exclude=False, exclude_threshold=1.0, exclude_quality=64, fit_tolerance=1.0)`
+### `import_model(path, units='mm', file_units=None, rev=None, cache=True, threshold=0.1, quality=64, thickness=None, auto_exclude=False, exclude_threshold=1.0, exclude_quality=64, fit_tolerance=1.0, points=None, added=None)`
 
 Imports a STEP file (.step, .stp) or a triangle mesh (.stl, .obj, .ply, .3mf, .glb, .gltf, .fbx, .off, .dxf) as a list of
 (shape, (lower corner, upper corner)): one entry per part of a STEP file (an assembly comes out assembled: every
@@ -538,6 +544,11 @@ fit_tolerance
             tessellated instead.  None keeps every reconstruction
 auto_exclude, exclude_threshold, exclude_quality
             for the reconstructed parts: see reconstruct()
+points, added
+            for a closed mesh of at most 5000 corners: the corners the script has edited -- FielDes writes them when a corner of the selected mesh is pulled, so the file's own corners stay in the
+            file.  points={corner number: (x, y, z)} moves a corner ((x, y, z, 'spline') makes it a spline point, (x, y, z, radius) a round corner, or a point() model); added=[(x, y, z, (a, b, c))]
+            is a new corner that splits the face (a, b, c), with 'spline' or a radius as a fifth value for another kind.  The numbers are the places as the file puts them, in the length
+            unit of the script, so they stay right when the part is placed afterwards
 
 ### `reconstruct(path, units='mm', cache=True, rev=None, auto_exclude=False, exclude_threshold=1.0, exclude_quality=64)`
 
@@ -560,6 +571,18 @@ auto_exclude  True excludes every poorly fitted place by itself: where the fit i
             (see exclude(); `exclude_quality` is its quality).  Off by default: the exact surfaces cost
             tessellation time
 
+## Tessellating: the exact surface as a distance field
+
+tessellate(): the exact surface of anything -- a model, a file -- made triangles and the exact distance to them.
+
+It is a module of its own because it is not a way of importing: on a model it is an operation, a way to a true distance
+field.  It reads a file
+too, and then the importer's own helpers say what the file is.
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this file,
+You can obtain one at http://mozilla.org/MPL/2.0/.
+
 ### `tessellate(source, units='mm', file_units=None, rev=None, cache=True, quality=64, thickness=None, bounds=None, resolution=None)`
 
 The exact surface, as a distance field.  `source` is
@@ -580,7 +603,8 @@ a list          of (shape, bounds) -- what import_model() returns -- or of shape
 What it costs: tessellating a part with many free-form faces takes seconds (done once, on all the processor's
 threads, kept in <file>.fieldes-tessellation); the distance field a fraction of a second; meshing it 0.5 to 2.8
 times as long as a reconstructed part.  What it is not: a rebuilt solid -- the planes of the part are triangles
-here, and its faces cannot be dragged.  units, rev, cache: see import_model()
+here.  The faces of a part from a STEP file are dragged all the same (handles(): those of that solid, rebuilt
+from the file when first asked).  units, rev, cache: see import_model()
 
 ## The region and resolution of imported models
 
@@ -589,7 +613,7 @@ Python library of FielDes, built on the libfive CAD kernel
 Hand-written (not code-generated): imports CAD files using FielDes's own
 small, dependency-free STEP reader (see kernel/src/step/).
 
-The entry points are import_model(), reconstruct() and tessellate() (fieldes.stdlib.importing); this
+The entry points are import_model() and reconstruct() (fieldes.stdlib.importing); this
 module is reconstruct()'s: every
 solid is rebuilt as CSG by the reconstruction algorithm (see
 step_reconstruct.hpp): analytic faces (plane / cylinder / cone / sphere /
@@ -695,7 +719,7 @@ dropped, windings made consistent, inside-out shells flipped).  Meshes with
 holes still import: near a hole, inside and outside come from the
 generalised winding number, which closes it with a smooth membrane.
 
-STL, OBJ and PLY files carry no units: pass file_units= to say what their
+STL, OBJ, PLY and OFF files carry no units: pass file_units= to say what their
 numbers mean (e.g. 'm' or 'in'; millimetres otherwise).  3MF files state
 their unit and glTF is always in metres; that is used unless file_units=
 overrides it.  glTF's Y-up axes are turned into FielDes's Z-up.
@@ -906,8 +930,7 @@ Linked copies: `instance(shape)`.
 
 A linked copy IS another shape -- the same field, so the same surfaces, sizes, colours and every other property -- and it follows it: change the original
 (its numbers, its definition, anything it is made of) and the copy changes with it.  What a copy has of its own is where it is, how it is turned and how big it is: its POSITION, its ROTATION and its SCALE
-are its own, not the original's -- moving, turning or scaling the original does not move, turn or scale the copy, and the other way round (the user, 2026-11-12: "all of the gizmo operations are completely
-independent for clones") -- with its gizmo, which drags the `position=`, `rotation=` and `scale=` of the copy's call.  A body of points is placed by its points, so its copy is the body in a frame of its own: the points
+are its own, not the original's -- moving, turning or scaling the original does not move, turn or scale the copy, and the other way round -- with its gizmo, which drags the `position=`, `rotation=` and `scale=` of the copy's call.  A body of points is placed by its points, so its copy is the body in a frame of its own: the points
 moved together move the original and leave the copy where it is.  A copy of a profile or a line is placed through the images of its points, moved and turned; a copy written without `scale=` (a script of an earlier
 version) is scaled as its original is.  Its surfaces CAN be dragged, as the original's can,
 and they are linked: both are pulled by the numbers of the original's `handles(...)`, so dragging a surface of the copy moves the original's and every other copy's, and the
@@ -935,7 +958,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 ### `instance(shape, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A linked copy of `shape`: the very same shape -- its surfaces, sizes, colours and properties are the original's, and change with it -- with a place of its own: its `position=`, `rotation=` and `scale=`, the
-numbers of its gizmo, are the copy's, not the original's (the user, 2026-11-12, H174: "all of the gizmo operations are completely independent for clones"): moving, turning or scaling the original does not
+numbers of its gizmo, are the copy's, not the original's: moving, turning or scaling the original does not
 move, turn or scale the copy, and the other way round.  A copy that says no `scale=` (a script written before) is scaled as its original is, as it was.  The numbers its surfaces are pulled by are the
 original's, so dragging a surface of the copy or of the original moves both.  FielDes writes it with Ctrl+D, holding the original as a reference (`# shadow: original`: the original keeps its own row in the model tree,
 locked or not).  A copy that has a shape of its own is a copy of the statements instead (Shift+D)
@@ -1103,12 +1126,6 @@ An open surface from any field: where the field is 0.  (A body's field as a surf
 A wavy sheet z = height + amplitude sin(2 pi s / period) along an axis (s = x or y), a rectangle `width` mm along x by `length` mm along y (a square when there is no length) round the middle:
 a surface with limits, as thin as any surface.  Its handles are on its outside: each pair of edges changes the width or the length
 
-### `weld_shift_of(shape)`
-
-The shift a point or a curve is DRAWN with: its own (path_extrude sets it on the path of a sweep and on its points), or -- for the image of such a point in a symmetry -- the
-original's, taken through the turn or mirror the image is made by.  The image of a path is drawn where the image of its sweep is, as the path is where its sweep is.
-None when it is drawn where it is
-
 ## Lines and curves: 1D shapes made of points
 
 1D shapes: a line or a spline through points.
@@ -1174,8 +1191,7 @@ The controls of a curve (`rounds` False: a point that says it is round is a corn
 ### `expand_points(points)`
 
 The points of a curve, a profile or a body as a list: the mirrored points of a point (`p_images = symmetry_images(p, symmetry)`, the set that FielDes writes when a point is mirrored) stand in it for
-the images they are -- each one a point that follows its original -- so that a mirrored point is a point like any other (H162, the user's report, 2026-11-08: "Mirrored Points cannot be used
-to create a spline ... the spline just ignored the selected mirrored point"; "For mirrored points to be able to be used for any operation just like any regular point")
+the images they are -- each one a point that follows its original -- so that a mirrored point can be used by any operation, like any other point
 
 ### `fillets(ctrls, default, closed, normal=None)`
 
@@ -1260,7 +1276,7 @@ The number a coordinate has now: a number, or a field that is the same everywher
 ### `values_of(items)`
 
 `value_of` for a list: the fields among them are read together -- every node that they share is worked out once (libfive_tree_eval_many) -- and not with an evaluator for each,
-which cost 4 ms and more a time for the control points of a body of points and ten seconds for a body of twenty (H68c, the user, 2026-11-02: dragging a point out of a face lags)
+which cost 4 ms and more a time for the control points of a body of points and ten seconds for a body of twenty: dragging a point out of a face lagged
 
 ### `vec(v)`
 
@@ -1324,22 +1340,27 @@ A 2D shape pulled into a solid: the part of space between the distances `a` and 
 z = 0 for the shapes that lie there -- a circle, a rectangle -- so that is zmin and zmax; the plane of a profile is the plane of its points,
 and the normal is the direction u x v of that plane).  `extrude(circle(5), 0, 10)` is a cylinder 10 tall
 
-### `path_extrude(profile, path, twist=0, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `path_extrude(profile, path, twist=0, ends=None, across=False, sizes=None, cheap=False, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 A 2D shape swept along a curve: the `profile` -- its own axes across the curve (x and y for a shape in the plane z = 0, the two axes of the plane of a profile) -- carried
 along `path`, turning with it, without twisting about it unless the points of the curve say so.
-THE 2D SHAPE IS WHERE THE SWEEP STARTS: the curve says how it travels, not where from -- the whole sweep is moved so that the first point of the curve is the middle of
-the shape (the middle of the box of its outline), and its first ring is the shape itself, in its own plane at whatever angle the curve leaves it (the sweep is slanted
-when it is oblique; a shape whose plane holds the direction of the curve is turned across it), so that the shape you edit is the base of what it is swept into (the slant runs on from it as a prism and turns into the sections across the curve gradually, over about three times the lean, so that the root has no bevel).  A circle
-or a rectangle is such a shape as a profile is.  The path is DRAWN where the sweep goes -- through the middle of its cross-section, from the middle of the shape, its
-points with it -- whatever its own numbers say; only its shape matters, and the first point of it is the middle of the shape:
-the ROTATION of a point (its gizmo's rotate numbers) twists the profile about the curve there, and the twist runs between the points as a
-smooth change.  `twist` (degrees) turns the whole profile about the curve besides.  The ends are cut square -- unless the end point of the curve is a spline point: then the end is rounded off, in a dome as deep as half the thinner side of the
+THE PROFILE IS CARRIED ALONG THE PATH: the path is where it is drawn and is neither moved nor turned, the middle of the box of the shape's outline runs along it, and its
+first ring is the shape itself TURNED ACROSS the curve: the least turn that puts its plane across the way the curve leaves it (so every section is the whole shape across the curve and none is its
+slanted shadow along it; a shape whose plane holds the direction of the curve is turned across it another way).  A profile made of points is linked to that: the window moves its points so that the
+middle of the box is on the first point of the curve, turns them by the same turn and writes their numbers again (once a run is done), so the shape you edit IS the first section.  A circle
+or a rectangle is such a shape as a profile is; it stays where you drew it and is swept along the curve.
+The ROTATION of a point (its gizmo's rotate numbers) aims the curve there and, at every point after the first, twists the profile about the curve, and the twist runs between
+the points as a smooth change (the first section is the profile as it is).  `twist` (degrees) turns the whole profile about the curve besides.  The ends are cut square -- unless the end point of the curve is a spline point: then the end is rounded off, in a dome as deep as half the thinner side of the
  profile (times the size and the influence of that point; a corner or a round corner at the end stays the flat cutoff).  A curve with corners is swept
 with mitered joints.  `path_extrude(circle(2), spline([a, b, c]))` is a bent tube; `extrude` is the straight case.  `path` may be a list of points:
-the spline through them
+the spline through them.
+ends     (round at the start, round at the end): an end that is True is a DOME instead of the flat face of the profile -- past the end of the path the profile shrinks along a quarter of a circle, so that the end is the profile's own shape closing.  A section whose box middle lies OUTSIDE it (a U, an L, a C) cannot shrink about that middle, so its end is ERODED: the outline moved in along a quarter of a circle until the widest circle the section holds is gone.
+sizing   (not an argument: the SECTION says it, `profile(..., sizing=)`, `ring(..., sizing=)`, `with_sizing`; 'scale' where it says nothing) what the thickness of a point does to the section: 'scale' multiplies the whole section about the middle of its box; 'offset' moves its outline in or out by (size - 1) times the radius of the widest circle the section holds, so a thinner section of any shape stays inside a thicker one, and the round ends close along the same offset.  Where an offset folds (a notch narrower than the push, an arm thinner than the pull) the field fills it in or lets it vanish, and the viewport holds the outline on the middle line of it.
+sizes    how big the section is at each point of the path: one number (or var()) for each point, 1 the section as it is, 2 twice as thick.  Without `sizes` the scale of each point of the path is its size.  Along a spline path the thickness runs along a smooth curve in the length of the path; on a polyline, straight from corner to corner.
+across   accepted, and changes nothing: the first section of a path extrude is always the profile turned across the path.
+cheap    True: the field is made of far fewer terms (the profile is evaluated once for a run of pieces), so that the sweep can be meshed in a moment and blended with other sweeps.
 
-### `profile(source, smooth=False, radius=0, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
+### `profile(source, smooth=False, radius=0, sizing=None, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
 The 2D shape the points of `source` enclose -- a list of points, or a curve -- as a closed outline through them in the order given, in the plane
 through the first three of them (the others are projected onto it).  `smooth` is what a point is that does not say (point(..., smooth=True) or
@@ -1475,8 +1496,8 @@ field that only roughly measures distance is about right, not exact.  `level` ma
 Chamfers edges of a body: `chamfer(edge, size)` -- the edge you selected (`edge_at(body, (x, y, z))`: a line, or a closed curve for a circular edge; it knows its body), with a flat cut that goes `size`
 along each of the two faces from the edge (a convex edge is cut off, a concave one is filled), exactly that edge and no other: `chamfer(edge_1, edge_2, edge_3, size)` cuts all of them.  The body may be named
 as well, in any place: `chamfer(body, edge, size)`.
-Each piece of the edge has the cut through the two faces as they are there, so the cut of a circular edge is a cone.  The cut is made from the numbers of the edge as it was when the script last ran: a handle
-of the body that is dragged moves the cut with it when the script runs again, at the end of the drag
+At every point of the edge the cut runs through the two faces as they are there, and from point to point it is joined, so the cut is one continuous surface: of a circular edge a cone.  The cut is made
+from the numbers of the edge as it was when the script last ran: a handle of the body that is dragged moves the cut with it when the script runs again, at the end of the drag
 
 ### `chamfer_union(a, b, size, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
 
@@ -1551,13 +1572,12 @@ only its size is used (the step of the gradient).
 
 ### `exact_of(v, resolution=None)`
 
-THE FIELD OF A BODY (H190, the user, 2026-11-12, capitals: "ALL BODIES ARE ALWAYS TRUE DISTANCE FIELDS. THAT IS THE DEFINITION OF THE TYPE ... HAVE IT ENFORCED EVERYWHERE AS A REQUIREMENT as a part
-of the type itself"; 2026-11-13: "MAKE A BODYS FIELD ALWAYS A TRUE SIGNED DISTANCE FIELD"): the signed distance (mm, negative inside) from every point to the surface of the body -- its value, not a
+THE FIELD OF A BODY -- every body has a true signed distance field, as a part of its type: the signed distance (mm, negative inside) from every point to the surface of the body -- its value, not a
 bound of it.  This is `Body.field` (fieldes.shape.Body), and what every reading of a body is.  The tree a body is made as is not always it: the min and max of a boolean are bounds (inside a
 union, outside an intersection or a difference), the weighted sum of a smoothing, the field of a cylinder outside its rim, a scale that is not the same in all directions, a blend are not -- and
 that tree is what is meshed (the surface of the two is the same) and what the next body is built from.
-In order: the distance the body carries (`_distance_of`: an optimized part, an imported one, a part whose faces are pulled, a combination of those), the body itself when it says it is exact
-(`_exact`), and else the distance to the body's own surface -- the surface of the body meshed finely (200 samples across it, a cell of a half percent of its size: the edges and corners
+In order: the distance the body carries (`_distance_of`: an optimized part, an imported one, a part whose faces are pulled -- not a combination of those, whose min and max of distances are only bounds),
+the body itself when it says it is exact (`_exact`), and else the distance to the body's own surface -- the surface of the body meshed finely (200 samples across it, a cell of a half percent of its size: the edges and corners
 are kept) and the exact distance to those triangles, which the kernel makes (a closest-point search, nothing sampled onto a grid), made once for the body and kept.  A field that is not a body
 (a ramp, a noise) is itself.  `resolution` samples per mm for that surface, when it is to be finer
 
@@ -1592,9 +1612,10 @@ samples.  points: [(x, y, z), ...] with values [v, ...], or
 
 Rounds edges of a body: `fillet(edge, radius)` -- the edge you selected (`edge_at(body, (x, y, z))`: a line for a straight edge, a closed curve for a circular one, a cylinder's rim; it knows its body), with a
 fillet of the given radius (a number, a `var()` its handle drags, or a field), exactly that edge and no other: `fillet(edge_1, edge_2, edge_3, radius)` rounds all of them.  A convex edge is rounded off and a
-concave one is filled, as the ball of that radius rolls along it (see round_edges and distance_field.py: exact for two flat faces at any angle): made from the body's own field and limited to the room that
-edge's own rounding needs -- a tube round it as wide as the ball touches the two faces from it, which is the radius for a right angle, more for a sharper edge, less for a blunter one --, so it follows the
-body when a handle of the body is dragged and leaves the other edges near it as they are (the tube was four radii wide, and rounded every edge in it).
+concave one is filled, as the ball of that radius rolls along it.  Where the two faces are flat across the round -- a box edge, a rim, the mouth of a hole, a stadium, a slot -- the rounded corner is exact:
+turned about the axis of a circular edge, run along straight runs and arcs, swept along any other line.  Where a face curves across the round it is made from the body's own field, in a tube round the edge
+as wide as the ball touches the faces from it (see round_edges and distance_field.py).  Like a chamfer, the rounding is made from the numbers of the edge as the script last ran: a dragged handle of the
+body moves it when the script runs again, at the end of the drag.
 The body may be named as well, in any place: `fillet(body, edge, radius)`.
 `fillet(body, radius)` -- with no edge -- fills every concave edge of the body
 
@@ -1835,26 +1856,22 @@ itself, named for readability
 
 ### `smooth(shape, radius, steps=1)`
 
-Smooths the surface of a body without taking material off it (H178, the user, 2026-11-12: "the smooth operaitons took off material that made smoothing the topology optimization ... become a
-disconnected mesh, instead of getting cleanly smoother"): bumps, dents, ridges and stair-steps smaller than about `radius` mm are smoothed away, edges and corners are eased, and a flat or
+Smooths the surface of a body without taking material off it: bumps, dents, ridges and stair-steps smaller than about `radius` mm are smoothed away, edges and corners are eased, and a flat or
 gently curved face stays where it is (unlike offset() or thicken(), which move or grow the surface).  The field of the body is averaged over the points a `radius` away on all six sides --
 the smoothing of a mesh's Laplacian, done on the field -- and `steps` of those are one smoothing: more steps smooth further (the reach grows as the square root of the number of steps).
 What took the material off the optimized part was the field the average was taken of -- a density, which rises 0 to 11 times as fast as a distance and saturates a few millimetres from
 the surface -- and not the average: of the DISTANCE of the part (fields._dist: the primitives and what is made of them are one; a part imported from STEP or an optimized part is replaced by
-its exact distance, as offset() does) the average keeps the volume (measured on his bowl: +0.1 %, one piece, where the average of the density took 4.5 %).  What is thinner than about the radius
+its exact distance, as offset() does) the average keeps the volume (measured on a test bowl: +0.1 %, one piece, where the average of the density took 4.5 %).  What is thinner than about the radius
 is smoothed away.  The radius is a number or a field (smoothed more where the field is large, not at all where it is 0).
 
-The result is a field like any other, the average of SIX copies of the body's distance moved by the radius (H188, the user: "nothing over a marginal performance loss (below 10%) ... it would be better
-if it ran even faster": the average of two steps took 19 copies, a shrink-free version of it 25 and 12, and a smoothing inside a smoothing multiplies the copies: his bowl nests one in another, 19 times 6
+The result is a field like any other, the average of SIX copies of the body's distance moved by the radius (the average of two steps took 19 copies, a shrink-free version of it 25 and 12, and a smoothing inside a smoothing multiplies the copies: the test bowl nests one in another, 19 times 6
 copies and then 12 times 12; more steps are one smoothing at a larger radius, which smooths as far -- the reach of n steps of a radius is that of one step of the radius times the square root of n --,
 so six copies whatever the steps), so nothing is measured or meshed here: the surface is found when it is drawn, and the cost is that of the field times the copies.
 
-The optimized part of a topology optimization is a SURFACE already, and it is smoothed as one (H178, the user, 2026-11-14: "The smoothing still separated different parts at even small radii like
-3 mm"): an average of copies of its distance eats what is thinner than the radius (on his bowl at 2 mm smooth(3, 2) kept half of the volume, in four pieces) and only copies the bumps round.  Its
+The optimized part of a topology optimization is a SURFACE already, and it is smoothed as one: an average of copies of its distance eats what is thinner than the radius (on the test bowl at 2 mm smooth(3, 2) kept half of the volume, in four pieces) and only copies the bumps round.  Its
 surface is smoothed by a balanced pair of steps -- a step towards the average of the neighbours and a step back by the same weight, which does not grow it and shrinks it only slowly --, the vertices on
 a border are held, and the result is the exact distance of the smoothed surface, moved out by the volume the smoothing took: no copies, so it costs what the part itself costs.  The number of
-pairs follows the radius as the FOURTH power of (radius over the length of an edge of the surface), because that is how such a pair takes a bump away (H178, the user, 2026-11-14: "I input an extreme radius of 10
-mm here and I see barely ANY difference to 1 mm": the number of pairs went as the square, and radius 10 got 42 of them on his bowl): on his bowl the angle between neighbouring triangles falls from 6.8 degrees
+pairs follows the radius as the FOURTH power of (radius over the length of an edge of the surface), because that is how such a pair takes a bump away (a number of pairs that goes as the square gives radius 10 only 42 of them on the test bowl): on that bowl the angle between neighbouring triangles falls from 6.8 degrees
 (mean) to 6.1 at radius 1, 5.1 at 3 and 3.9 at 10, in one piece, with 0.4 %, 1 % and 6 % less volume (the surface cannot grow past what the design may fill).
 
 ### `smooth_difference(a, b, radius, *, position=None, rotation=None, scale=None, alpha=None, origin=None)`
@@ -1913,7 +1930,7 @@ thickness may be a field
 
 ### `tight_extent(shape)`
 
-The box round a shape that a MESH is fitted to (H202, the user, 2026-11-13: the element size is adjusted to fit the body, which a lattice or a grid can only do against the true faces of the
+The box round a shape that a MESH is fitted to (the element size is adjusted to fit the body, which a lattice or a grid can only do against the true faces of the
 body).  find_extent's box comes out up to a tenth of a millimetre larger than the body on each side (interval arithmetic stops at a tolerance); here every face of the box that is a flat face
 of the body, square to an axis -- a box, a plate, a prism, the end of a bar -- is put on the face itself: along a grid of 15 x 15 lines across the face the place where the body begins
 is found within the margin, and the face is taken only when the lines that find it agree to a hundredth of the margin and no point of the grid just outside it is inside the body.  A face
@@ -2977,8 +2994,7 @@ edge itself at several places round it, so it is the circle that the edge is, no
 
 ### `connected_edges(values, near, scale, size, limit=400, seconds=20.0)`
 
-H97 (the user, 2026-11-03: "A line along connected edges operation.  It is the same thing as the current line along the edge ... except that it doesnt stop at any node that splits into multiple
-edges and creates edges in all possible directions, meaning every edge connected to the edge that would be created is also created"): every straight edge that is joined to the edge nearest
+A line along connected edges, which does not stop at a corner where the edges split: every straight edge that is joined to the edge nearest
 `near`, through its corners and the corners of those, in every direction: [(p0, p1), ...], the picked edge first.  `values(points)` is the field at many points, `scale` the neighbourhood that is
 looked in (as for `find_feature`), `size` the size of the body.  An empty list when there is no straight edge near `near`.  It stops after `limit` edges or `seconds` -- what was found by then
 is returned: a body with very many edges does not make the call run for ever.  An edge that is not a straight line (a circle, a curve along a surface) is not followed
@@ -3005,7 +3021,7 @@ The edge of `shape` nearest `near`: for a straight edge a polyline of two points
 hole, the base of a cone) a closed curve that says its circle; for any other edge a curve through places that are followed along the surface where the two faces meet (the way the frame of a
 lattice follows the creases of a body), closed when it comes round to where it began and open when it ends at a corner.  The line follows its body and the two faces of the edge, as the corner
 of `corner_at` follows its three: a face that is pulled by its handle takes it along.
-In the window a lost edge does not stay: about a second after the edit that lost it is done (never while a mouse button is down) the model tree removes the edge from the script, with the routine that deletes a model -- what was made of it has `...` where it was, so the script has no error --, and a message says so (it has "Don't show this again", and Settings > Tell me when an edge is removed turns it on again); Undo brings the edge back.  An edge that something else of the script still uses is not removed.  What follows is what the library itself does, for a script that is run without the window. An edge counts as lost by an edit when the same statement found its edge earlier in this session, at about the place the call writes now.  The statement is its function and the name it gives its result (`edge_1` of `edge_1 = edge_at(...)`), not the line it stands on, because the first selection of a shape writes a `handles(...)` line above it; and the place is where the edge was last found, because the program rewrites it while the edge follows a drag (the user, 2026-11-04: the edge was lost by dragging the handles and stayed in the script).
+In the window a lost edge does not stay: about a second after the edit that lost it is done (never while a mouse button is down) the model tree removes the edge from the script, with the routine that deletes a model -- what was made of it has `...` where it was, so the script has no error --, and a message says so (it has "Don't show this again", and Settings > Edge removal notice turns it on again); Undo brings the edge back.  An edge that something else of the script still uses is not removed.  What follows is what the library itself does, for a script that is run without the window. An edge counts as lost by an edit when the same statement found its edge earlier in this session, at about the place the call writes now.  The statement is its function and the name it gives its result (`edge_1` of `edge_1 = edge_at(...)`), not the line it stands on, because the first selection of a shape writes a `handles(...)` line above it; and the place is where the edge was last found, because the program rewrites it while the edge follows a drag.
 An edge that is not found -- the body was changed or dragged so that no edge is there any more, or the search met a state it could not work in -- never stops the script: the line is a short
 one at the place, and a note in the output says why (the statements after it still run: a new model is made, with its handles).  Only a `scale` that is given says "error", for an edge that is
 not there: ValueError.  See `_edge_at` for the details and the module and `corner_at`
@@ -3226,7 +3242,7 @@ a list, one per analysis, when there are several
 ### `colored(shape, field, range=None, label=None, colormap='turbo')`
 
 `shape`, displayed in FielDes coloured by `field` (another Shape,
-e.g. an FEA result) with a colour map; hovering the model shows the
+e.g. an FEA result; a body gives its true signed distance) with a colour map; hovering the model shows the
 value.  range=(lo, hi) fixes the colour scale (default: the field's
 range on the part).  Anywhere else it is simply `shape`.
 
@@ -4111,7 +4127,7 @@ symmetry        'auto' (default), None, or the axes to look at ('x', 'y', 'z', '
 
 ### `thin_size(shape, lo, hi, h, budget, tets_per_cube=12.0, hard=4000000, across=None, walls=None, unit='tetrahedra')`
 
-The element size that holds the thin walls of a body (H193, the user, 2026-11-13: "make it recoginze features properly"; found 2026-11-14: a shell box of walls 1.2 mm was refused at its default size, a 1.5 mm
+The element size that holds the thin walls of a body (measured: a shell box of walls 1.2 mm was refused at its default size, a 1.5 mm
 plate kept 48 % of its volume, a tube with a wall of 1 mm 1 %).  The tetrahedra are cut from a lattice of spacing h, and a wall that is not about as thick as the spacing is lost or half filled: measured, a plate
 of 1.5 mm held 41 % of its volume at spacings of 2.5 and 1.9 mm and all of it from 1.5, the curved wall of a tube 58 % at one spacing across and all of it from 1.25.  The kernel gives a sample of the lattice
 vertices that lie near the surface (probeSurface); the thickness of the material is measured there, along the normal into the body, and when THIN_AREA of them or more lie in walls thinner than THIN_AT_RISK
@@ -4418,7 +4434,7 @@ A script and the solvers have ONE set of units and Settings > Units does not cha
 megapascals, masses in kilograms, temperatures in degrees Celsius (so that a script means the same on every machine).  The choice made there is about the
 other side of the numbers:
 
-    shown      the ruler, the key numbers of a result and its colour bars, the value under the cursor, the work plane and the radius of a surface selection
+    shown      the ruler, the key numbers of a result and its colour bars, the value under the cursor, the work plane, the section view and the field viewers, and the radius of a surface selection
     written    export_mesh() and Mesh.export() write their coordinates in the length unit (`scale=` of Mesh.export and `unit=` of export_mesh override it);
                the formats that state their unit (3MF, DXF, FBX) say it
     read       a mesh file that does not say what its numbers mean (STL, OBJ, PLY, OFF) is read in the length unit, unless import_model(..., file_units=...)
@@ -4983,8 +4999,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 
 A BODY: a 3D shape.  What makes it a different type from a field is its FIELD -- a field is any value at every point of space (a ramp, a stress, noise); the field of a body is always
 the TRUE SIGNED DISTANCE to its surface (negative inside, 0 on the surface, the distance to the surface outside), whatever made the body: a box, a union, a difference with a blend, a smoothing,
-an offset, a scale that is not the same in every direction, an optimized part, an import (the user, 2026-11-12 and 2026-11-13: "A Field can be anything arbitrary, a body is always TRUE
-SIGNED DISTANCE").  The type keeps it, and no operation can give a body that is not a distance: everything the library returns that is a body is a Body, made so by one funnel at the
+an offset, a scale that is not the same in every direction, an optimized part, an import.  A field can be anything arbitrary; a body is always a true signed distance.  The type keeps it, and no operation can give a body that is not a distance: everything the library returns that is a body is a Body, made so by one funnel at the
 library's door (fieldes.stdlib.body_law), not by each operation.
 
 `body.field` is that distance, and it is what every reading of a body is: `body(x, y, z)`, `evaluate`, `sample_grid`, `field_range`, the field viewers, and a function that makes a field from
@@ -5046,7 +5061,7 @@ This is convenient to chain transforms without deep call trees.
 #### `Shape.distance(self, resolution=None)`
 
 The signed distance from every point to the surface of this body (negative inside): its exact distance, whatever made the body -- a union, a smoothing, a blend and the rest have fields
-that are bounds or sums, and this is the value (H190: "ALL BODIES ARE ALWAYS TRUE DISTANCE FIELDS ... as a part of the type itself").  See fieldes.stdlib.fields.exact_of.  What
+that are bounds or sums, and this is the value: every body has a true distance field as a part of its type.  See fieldes.stdlib.fields.exact_of.  What
 is drawn is the body's own field, whose surface is the same
 
 #### `Shape.exp(self)`
@@ -5139,7 +5154,12 @@ Ensures that the input argument is a Shape, converting constants
 ### `become_body(out)`
 
 `out`, a shape that something has just made, is a BODY when it is one -- of the kind 'solid' or 'lattice' (a 2D shape is drawn flat and a field, a point, a curve, a surface are what they are):
-it is made one in place, the same object. See Body
+it is made one in place, the same object.  Every kind of Shape: a coloured shape, a level, a terrain, whatever a subclass of Shape is made for, keeps its own class as well (body_class).
+See Body
+
+### `body_class(cls)`
+
+The class of a body that is a `cls`: Body for a plain Shape; for a subclass of Shape a class that is both that subclass and a Body, made once
 
 ### `field_shape(ptr)`
 
@@ -5252,7 +5272,7 @@ copy_result: hand out a copy of a mutable result (a dict) each time
 
 ### `frozen_vars`
 
-While one key is made, the numbers of the script's var()s are read once, not once for each shape in it: a statement that names 642 points read the 1926 numbers 642 times, 5.4 s (H72).
+While one key is made, the numbers of the script's var()s are read once, not once for each shape in it: a statement that names 642 points read the 1926 numbers 642 times, 5.4 s.
 Nothing changes them while one key is made
 
 ### `is_local(key)`
@@ -5307,7 +5327,7 @@ numbers, var()s, imported meshes and parts, lattices, fields.  A shape that is s
 an analysis (a result coloured by stress) is not -- the analysis has caches of its own.
 
 The kept meshes are deleted least recently used first when they fill more than 2 GB (the environment variable
-FIELDES_RENDER_CACHE_MB sets that); a mesh is tied to the build that made it, a new build deletes those of the one before, and the program removes the meshes that no recently opened file holds; Settings > Clear the caches deletes them all (and the files of the field cache).
+FIELDES_RENDER_CACHE_MB sets that); a mesh is tied to the build that made it, a new build deletes those of the one before, and the program removes the meshes that no recently opened file holds; Settings > Clear caches deletes them all (and the files of the field cache).
 
 Every field a script builds with `name = <expression>` is kept the same way -- by the statement's text, the exact
 content of what it reads, the var() numbers and the code that builds it -- so a lattice laid out on a part is not laid
@@ -5363,7 +5383,7 @@ changes how the body is DRAWN, not what it is: an analysis, a boolean or an expo
 The finest a body can be drawn is 2000 samples along its longest side (a longer one would be hundreds of millions of cells): a resolution
 above that is not an error, the body is drawn at the finest there is.
 
-In FielDes, right-click a body and choose "Custom resolution": the line is written under its definition, and its number is a row under
+In FielDes, right-click a body and choose Operations > Resolution > "Custom resolution": the line is written under its definition, and its number is a row under
 the body in the model tree like any other argument -- click it and the number is selected in the code, ready to be typed over (the bin
 takes the line away).
 

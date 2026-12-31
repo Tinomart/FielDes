@@ -10,7 +10,7 @@
 | **`FileNotFoundError` for a relative path** | Relative paths are relative to the script's folder. Save the script first (an unsaved script has no folder), or use an absolute path. |
 | **A STEP part is red or grey on the model** | That is the B-spline fit deviation, not an error: see [Free-form faces](step-import.md#free-form-b-spline-faces). Use `exclude()` or `auto_exclude=True` where the exact surface matters. |
 | **"this part could not be imported"** | The reconstruction could not resolve that solid; its `FailedPart` says why when used. The other parts of the file are fine. Its row in the model tree is marked. |
-| **A part is 1000× too small or large** | Units: the STEP file's declared units are converted to `units='mm'`. For STL/OBJ/PLY pass `file_units='m'` (or `'in'`). See [Units](step-import.md#units). |
+| **A part is 1000× too small or large** | Units: the STEP file's declared units are converted to `units='mm'`. For STL/OBJ/PLY/OFF pass `file_units='m'` (or `'in'`). See [Units](step-import.md#units). |
 | **The import looks stale after editing the STEP file** | Imported files are watched and re-read when saved by another program. If it does not happen, press **⟳ Reimport** on the import, or the **bin** to reset it (deletes the cache). |
 | **A strange result that goes away when the cache is deleted** | Delete `<file>.fieldes-cache.py` and `.fieldes-cache.trees/` next to the STEP file, or `clear_caches()` for the in-memory ones, and report it. |
 | **`handles()` raises "…numbers that place its surfaces…"** | The part changed in the STEP file since the `handles()` call was written. Press **⟳ Reimport** on the part (it deletes its placement and `handles()` calls). |

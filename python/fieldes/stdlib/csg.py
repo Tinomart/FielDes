@@ -57,8 +57,8 @@ def offset(a, o):
     """ Expand or contract a given shape by an offset
         Positive offsets expand the shape; negative offsets shrink it
     """
-    from fieldes.stdlib.fields import _dist      # (an imported part: its exact distance)
-    args = [_dist(a), Shape.wrap(o)]
+    from fieldes.stdlib.fields import _op_dist      # (an imported part: its exact distance)
+    args = [_op_dist(a), Shape.wrap(o)]
     return Shape(stdlib.offset(
         args[0].ptr,
         args[1].ptr))
@@ -204,14 +204,38 @@ def _union_box(shapes, pad=0.0):
     return (tuple(min(float(b[0][k]) for b in boxes) - pad for k in range(3)), tuple(max(float(b[1][k]) for b in boxes) + pad for k in range(3)))
 
 
+def _hold(out, shapes, inputs, joined, pad=0.0):
+    """ a shape made of others that got no box (see _boxed) is still held by what holds them, where that is known
+        -- the box a shape carries, or the `_held_box` of a turned, scaled or mirrored one: the box round all of them (a
+        union needs every one), else what the known ones have in common.  It only says where the shape can be, for the
+        search of its extent (fields.find_extent) """
+    if getattr(out, '_bounds', None) or any(out is s for s in inputs):
+        return out
+    boxes = [getattr(s, '_bounds', None) or getattr(s, '_held_box', None) for s in shapes]
+    if joined and not all(boxes):
+        return out
+    boxes = [b for b in boxes if b]
+    if not boxes:
+        return out
+    low, high = (min, max) if joined else (max, min)
+    lo = tuple(low(float(b[0][k]) for b in boxes) - (pad if joined else 0.0) for k in range(3))
+    hi = tuple(high(float(b[1][k]) for b in boxes) + (pad if joined else 0.0) for k in range(3))
+    if all(lo[k] <= hi[k] for k in range(3)):
+        out._held_box = (lo, hi)
+    return out
+
+
 def _distance_follows(out, combine, shapes):
     """ What a shape that was made of others carries of THEIR exact distances (an optimized part, an imported part, a part with its faces dragged: see fields._dist): the same combination of them,
         made when a blend, a smoothing or an offset asks for the distance.  Nothing is made here """
     held = [s for s in shapes if isinstance(s, Shape)]
-    if out is not None and any(getattr(s, '_distance_of', None) is not None for s in held):
+    if out is not None and not any(out is s for s in held) and any(getattr(s, '_distance_of', None) is not None for s in held):
         from fieldes.stdlib.transforms import _lazy_once
         from fieldes.stdlib.fields import _dist
         out._distance_of = _lazy_once(lambda: combine(*[_dist(s) for s in shapes]))
+        out._combined_distance = True
+        if any(getattr(s, '_loose_distance', False) for s in held):
+            out._loose_distance = True
     return out
 
 
@@ -230,8 +254,12 @@ def union(a, *args, radius=0):
         for b in args:
             out = _round_union(out, _dist(Shape.wrap(b)), radius)
         pad = abs(float(radius)) if isinstance(radius, (int, float)) else None
-        return _boxed(out, _union_box((a,) + args, pad) if pad is not None else None, (a,) + args)
+        if pad is None:
+            return out
+        out = _boxed(out, _union_box((a,) + args, pad), (a,) + args)
+        return _hold(out, (a,) + args, (a,) + args, True, pad)
     out = _boxed(functools.reduce(_prev_union, args, a), _union_box((a,) + args), (a,) + args)
+    out = _hold(out, (a,) + args, (a,) + args, True)
     return _distance_follows(out, lambda first, *rest: functools.reduce(_prev_union, rest, first), tuple(Shape.wrap(s) for s in shapes))
 
 _prev_intersection = intersection
@@ -244,15 +272,23 @@ def intersection(a, *args):
         hi = tuple(min(float(b[1][k]) for b in boxes) for k in range(3))
         if all(lo[k] <= hi[k] for k in range(3)):
             _boxed(out, (lo, hi), (a,) + args)
+    _hold(out, (a,) + args, (a,) + args, False)
     return _distance_follows(out, lambda first, *others: functools.reduce(_prev_intersection, others, first), tuple(Shape.wrap(s) for s in (a,) + args))
 intersection.__doc__ = _prev_intersection.__doc__
+
+def _hair(shapes):
+    """ How far past the faces of what is cut away a difference goes: a few times the rounding of a number the size of the shapes, never less than 0.0001 mm -- far below any feature, never seen """
+    reach = [abs(float(v)) for s in shapes for corner in (getattr(s, '_bounds', None) or ()) for v in corner if abs(float(v)) < 1e12]
+    return max(1e-4, 5e-7 * max(reach, default=0.0))
+
 
 def difference(a, b, *rest):
     """ Subtracts any number of shapes from the first argument
     """
-    out = intersection(a, inverse(union(b, *rest)))
+    hair = _hair([s for s in (a, b) + rest if isinstance(s, Shape)])
+    out = intersection(a, inverse(union(b, *rest)) + hair)
     wrapped = tuple(Shape.wrap(s) for s in (a, b) + rest)
-    return _distance_follows(out, lambda first, *others: _prev_intersection(first, inverse(functools.reduce(_prev_union, others[1:], others[0]))), wrapped)
+    return _distance_follows(out, lambda first, *others: _prev_intersection(first, inverse(functools.reduce(_prev_union, others[1:], others[0])) + hair), wrapped)
 
 
 # What goes into each input of these, for the menus that write the call from the models selected (see fieldes.kinds.slot): the body is the first model selected, whatever it is, and a field selected

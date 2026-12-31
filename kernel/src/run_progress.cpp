@@ -146,6 +146,13 @@ void endScript()
     std::lock_guard<std::mutex> lock(g_mutex);
     g_live.reset();
     g_state = State();
+    g_state.ran = true;
+}
+
+void requestScript()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_state = State();
 }
 
 Task::Task(const std::string& n)

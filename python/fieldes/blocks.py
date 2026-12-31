@@ -18,7 +18,7 @@ function is.  A block is written with the whole library at hand (no imports need
 before it.  Its docstring's first line is what the call tip and the menus say about it.  Save the file and the scripts that use it
 run again; the editor completes it, shows its call tip and goes to its definition (Ctrl+click).
 
-The folder is the one FIELDES_BLOCKS names; by default `blocks` next to FielDes (and the python folder), which Settings > Show the blocks folder opens.  A block
+The folder is the one FIELDES_BLOCKS names; by default `blocks` next to FielDes (and the python folder), which Settings > Blocks folder opens.  A block
 that has no required argument but the first is offered in the right-click menus: in "Operations" under Custom blocks
 when its first argument is the model to work on, in "Parametric shapes > New custom block" when it needs none.
 
@@ -26,6 +26,7 @@ This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this file,
 You can obtain one at http://mozilla.org/MPL/2.0/.
 '''
+import functools
 import inspect
 import os
 import sys
@@ -96,8 +97,23 @@ def _load(path):
             line = inspect.getsourcelines(value)[1]
         except (OSError, TypeError):
             line = 1
-        found[name] = {'fn': value, 'file': path, 'line': line, 'user': _is_user_file(path)}
+        found[name] = {'fn': _in_block(value), 'file': path, 'line': line, 'user': _is_user_file(path)}
     return found
+
+
+def _in_block(fn):
+    ''' `fn` that says, while it runs, that it is a block: the points it makes are inside it, no models of the script, so a path extrude of them is not placed by the shared gizmo of its points (it could not
+        be: they cannot be dragged) but like any other model -- moved, turned and scaled by its own gizmo.  See profile._IN_BLOCK '''
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        import importlib
+        _profile = importlib.import_module('fieldes.stdlib.profile')       # (not `from fieldes.stdlib import profile`: that name is the function profile())
+        _profile._IN_BLOCK[0] += 1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _profile._IN_BLOCK[0] -= 1
+    return run
 
 
 def refresh():

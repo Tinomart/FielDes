@@ -1,5 +1,3 @@
-# A MESH CONVERGENCE STUDY OF THE STATIC SOLVER, on a problem with a SINGULARITY and on the quantities that do and do not converge with it (H217).
-#
 # The method is the usual one for a grid convergence study (Roache; ASME V&V 20; NASA's grid convergence tutorial for CFD): the same problem on a series of meshes of one refinement ratio r, a quantity f read on each,
 # the observed order of convergence p from the last three, the Richardson extrapolated value, and the grid convergence index GCI (the uncertainty band that the discretisation puts on the finest value, with the
 # factor of safety 1.25 for three grids).  For a quantity that does NOT converge there is no such order: the value grows with every refinement, and the study says so.
@@ -19,7 +17,6 @@
 # results is a row of the model tree (`result_1` the coarsest ... `result_5` the finest): its eye shows it.
 # Measured on linear tetrahedra: see docs/validation.md, "Mesh convergence study".
 # THIS IS A CHECK OF THE PROGRAM, NOT A VALIDATION OF YOUR DESIGN: see the note at the end of docs/analysis.md.
-#
 import math
 
 from fieldes import *

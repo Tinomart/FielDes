@@ -74,6 +74,22 @@ try {
     } finally { $zip.Dispose() }
     Write-Host ("payload: {0} files, {1:N0} MB" -f $count, ((Get-Item $payload).Length / 1MB))
 
+    # 2b. the same folder as the portable download, next to Setup: a zip that unpacks into a folder of the program's name
+    $name = Split-Path -Leaf $root
+    $portable = Join-Path (Split-Path -Parent $Out) "$name-$version-windows-x64.zip"
+    New-Item -ItemType Directory -Force (Split-Path -Parent $portable) | Out-Null
+    if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Force }
+    $zip = [IO.Compression.ZipFile]::Open($portable, 'Create')
+    try {
+        Get-ChildItem $root -Recurse -File -Force | Where-Object {
+            $_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pyc' -and $_.Name -notlike "$name-*-setup.exe"
+        } | ForEach-Object {
+            $rel = $name + '/' + $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $zip.Dispose() }
+    Write-Host ("Portable zip: {0}  ({1:N0} MB)" -f $portable, ((Get-Item $portable).Length / 1MB))
+
     # 3. Setup: the program with the payload, the uninstaller and the version inside
     New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
     & $csc @common "/out:$Out" "/resource:$payload,payload.zip" "/resource:$uninstall,uninstall.exe" "/resource:$work\version.txt,version.txt" $src

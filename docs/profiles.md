@@ -53,7 +53,7 @@ exact, and the points land on the plane, written as ordinary numbers. When not d
 
 ## A profile from a surface
 
-Pick a surface on a part (right-click it, **Select Surface**: a `select_surface(...)` line), select it in the model tree and make **Primitives → New 2D shape → profile** -- from the right-click menu of the surface in the viewport, of
+Pick a surface on a part (right-click it, **Select surface**: a `select_surface(...)` line), select it in the model tree and make **Primitives → New 2D shape → profile** -- from the right-click menu of the surface in the viewport, of
 its row in the tree or of its line in the script, all the same menu: the line written is `profile(top)`, and what you get is a
 **2D shape of that surface's outline**.
 
@@ -67,7 +67,7 @@ its row in the tree or of its line in the script, all the same menu: the line wr
 
 ## Editing them
 
-- **A point is dragged by its dot, selected or not.** Press the dot and drag: a point of a profile moves in the plane of the profile and nowhere else (it has no arrows: there is nothing to pull out of the plane), a point of a line in the plane that faces the camera. A click that does not move selects it. A point of a
+- **A point is dragged by its dot, selected or not.** Press the dot and drag: a point of a profile moves in the plane of the profile and nowhere else (its arrows are the two of the axes in that plane, none across it: there is nothing to pull out of the plane), a point of a line in the plane that faces the camera. A click that does not move selects it. A point of a
   profile has three handles: the **dot** (move), **one rotation ring** (in the plane) and the **scale squares** (all three scale it). A new profile is horizontal (in the plane of its points at the place you clicked).
   The picture follows the mouse as it moves: it is drawn from the numbers the points have, not from a run of the script. (A point of a line in space has the arrows and the three rings of any point.)
 - **Drag the face of a profile** and **all its points move together, in the plane of the profile**. A click on the face only selects it.
@@ -158,11 +158,12 @@ every other shape: look at smaller and smaller pieces of space and drop what is 
 - A **line** is the unsigned distance to it: the least of the distances to its straight pieces.
 - `path_extrude` carries the profile along the line in pieces (the line is cut into short straight pieces, 14 to a curved segment) with mitered joints, turning the profile with the line without twisting about it;
   the ends are cut square -- unless the end point of the line is a spline point: then the end is **rounded off**, in a dome as deep as half the thinner side of the profile (times the size and the influence of that point; a corner or a round corner at the end keeps the flat cutoff). The profile's own origin travels along the path -- the origin for a circle or a rectangle, **the middle of the box of its outline for a profile** (the path runs through the middle of what is swept, whichever of its points is first; the thickness of a point scales the profile about that middle).
-  **A profile is where the sweep starts**: the line says how the sweep travels, not where from. The whole sweep is moved so that the first point of the line is the middle of the profile, and **the first ring is the profile itself, in its
-  own plane, at whatever angle the line leaves it** (the sweep is then slanted, like an extrusion pushed sideways, and the end is the same profile carried to the end of the line; a profile whose plane lies along the line has nothing to sweep and is
-  turned across it), so editing the profile is editing the base of what it is swept into. A line that already starts at the middle of the profile is not moved. (A circle or a rectangle has no place of its own, so it is carried along the line where the line is.)
-  **The path is drawn where the sweep goes, at all times**: from the middle of the profile, through the middle of the cross-section, its points with it -- whatever numbers its own points have in the script (only the shape of the path matters,
-  not where it was drawn: the first point of it is the middle of the profile). A point of the path is dragged where you see it, and the first point stays at the middle of the profile. A path that is used by no sweep of a profile is drawn where its numbers are.
+  **The profile is extruded along the line, not the other way round**: the line stays where it is drawn and is never moved or turned by a sweep, and **the first ring is the profile turned across the line** (the least turn that puts its
+  plane across the way the line leaves its first point, so every section of the sweep is the WHOLE profile across the line and none is its slanted shadow along it; a profile whose plane lies along the line has nothing to sweep and is
+  turned across it another way). **A profile made of points goes to the start of the line**: the window moves its points so that the middle of the profile is on the first point of the line, turns them across it by that same least turn
+  and writes the new numbers of the points into the script (once a run is done and no mouse button is held, one try for each text), so what you edit as the profile IS the first section, whatever way the line is drawn afterwards.
+  A size of the first point goes into the profile's points (the point is left at size one); its rotation is left as it is, for it aims the line.
+  (A circle or a rectangle has no points to move: it stays where it was drawn and is swept along the line, turned across it by the sweep itself.)
   The result is a field like any other shape: offset it, shell it, put a lattice in it, analyse it.
 
 What you see while you drag a point is not the field: the viewport draws the outline and the face of a profile, and the line, straight from the numbers of the points, so it follows the mouse at once. **A straight

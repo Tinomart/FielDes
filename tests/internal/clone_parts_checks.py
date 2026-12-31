@@ -1,4 +1,4 @@
-''' H174 (the user, 2026-11-14, his file StillFucked.py): the copy of a model that is made of other models -- a path extrusion of a profile and a line -- carries its parts: the line is drawn through the
+''' The copy of a model that is made of other models -- a path extrusion of a profile and a line -- carries its parts: the line is drawn through the
 images of its points, and a dot for each of them, wherever the copy is.  The copy FielDes writes is `copy = instance(original, ...)` and then `copy = place(copy, ...)`: both forms are looked at.
 
 Run it with the library only (no window):   python tests/internal/clone_parts_checks.py
@@ -62,7 +62,6 @@ path = polyline([p1, p2, p3], closed=False)
 leg = path_extrude(profile, path, twist=0)
 '''
 
-# 1. his form: instance with no place of its own, then place
 ns = run(HEAD + '''
 clone = instance(leg, position=(var(0), var(0), var(0)), rotation=(var(0), var(0), var(0)), scale=(var(1), var(1), var(1)))
 clone = place(clone, position=(var(-4.4), var(-6.7), var(0.0)), rotation=(var(0), var(0), var(0)), scale=(var(1), var(1), var(1)))
@@ -110,7 +109,6 @@ if clone_line:
     check('the height of every point above the middle is the original\'s', all(abs(ra[k][2] - rb[k][2]) < 0.05 for k in range(3)),
           '%s %s' % ([round(r[2], 2) for r in ra], [round(r[2], 2) for r in rb]))
 
-# 3b. a body of points: the copy shows a dot for each of its points, where the copy is (his words: "this goes for every point based object")
 POINTS = '''
 q1 = point(position=(var(-10), var(-10), var(-10)), rotation=(var(0), var(0), var(0)), scale=(var(1), var(1), var(1)))
 q2 = point(position=(var(10), var(-10), var(-10)), rotation=(var(0), var(0), var(0)), scale=(var(1), var(1), var(1)))
@@ -133,8 +131,6 @@ if len(dots) == 8:
     xs = sorted(float(value_of(d.xyz[0])) for d in dots)
     check('the dots stand where the copy is (x from %.1f to %.1f, the copy is at 40 +- 10)' % (xs[0], xs[-1]), abs(xs[0] - 30) < 0.01 and abs(xs[-1] - 50) < 0.01)
 
-# 3c. H174, his picture of 2026-11-14 ("the points of the object appeared in narnia instead of on the object"): a body that is NOT centred on the origin.  The copy of a body of points is the body in its own frame
-# (its field moved by minus the middle of the points); its points have to be drawn in that frame too.  Every point of the copy is compared with where it must be: position + R S (point - middle)
 CX, CY, CZ = 3.0, -4.0, 7.5
 OFF = '\n'.join('o%d = point(position=(var(%g), var(%g), var(%g)), rotation=(var(0), var(0), var(0)), scale=(var(1), var(1), var(1)))' % (
     k + 1, CX + (5 if k & 1 else -5), CY + (5 if k & 2 else -5), CZ + (5 if k & 4 else -5)) for k in range(8)) + '\nblob = morph_body([o1, o2, o3, o4, o5, o6, o7, o8])\n'
@@ -166,8 +162,6 @@ for label, call, position, angle, factor in (
     got, want = copy_points(ns['twin']), expected_points(ns, position, angle, factor)
     worst = max((abs(got[k][i] - want[k][i]) for k in range(len(got)) for i in range(3)), default=1e9) if len(got) == 8 else 1e9
     check('an off-centre body, %s: its eight points are where they must be (worst %.4f mm)' % (label, worst), len(got) == 8 and worst < 1e-4)
-    # (his words, 2026-11-14: "The duplicate also doesnt sweep in real time, like the mirrors do and meshes differently ... Objects that dont mesh directly from the field should obviously clone the sweep": what the copy of
-    # a body of points shows first is the body drawn NATIVELY -- the original's control points through the map of the copy -- as the image of it in a symmetry is, not a mesh of the field)
     items = ns['twin']._display()
     first = items[0] if isinstance(items, (list, tuple)) and items else None
     native = first is not None and hasattr(first, '_morph_vstart')

@@ -138,21 +138,36 @@ std::vector<Fillet> fillets(const std::vector<Control>& c, bool smoothDefault, b
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<Eigen::Vector3d> tangents(const std::vector<Control>& c, bool smoothDefault, bool closed)
+std::vector<Eigen::Vector3d> tangents(const std::vector<Control>& c, bool smoothDefault, bool closed, std::vector<Eigen::Vector3d>* arriving)
 {
     const int n = int(c.size());
     std::vector<Eigen::Vector3d> tangent(size_t(n), Eigen::Vector3d::Zero());
+    if (arriving) arriving->assign(size_t(n), Eigen::Vector3d::Zero());
     for (int i = 0; i < n; ++i)
     {
         const bool smooth = c[size_t(i)].smooth < 0 ? smoothDefault : c[size_t(i)].smooth != 0;
         if (!smooth) continue;
-        Eigen::Vector3d t;
-        if (n < 2) t = Eigen::Vector3d::Zero();
-        else if (closed) t = 0.5 * (c[size_t((i + 1) % n)].pos - c[size_t((i - 1 + n) % n)].pos);
-        else if (i == 0) t = c[1].pos - c[0].pos;
-        else if (i == n - 1) t = c[size_t(n - 1)].pos - c[size_t(n - 2)].pos;
-        else t = 0.5 * (c[size_t(i + 1)].pos - c[size_t(i - 1)].pos);
+        Eigen::Vector3d t, back;
+        if (n < 2) t = back = Eigen::Vector3d::Zero();
+        else if (closed) t = back = 0.5 * (c[size_t((i + 1) % n)].pos - c[size_t((i - 1 + n) % n)].pos);
+        else if (i == 0) t = back = c[1].pos - c[0].pos;
+        else if (i == n - 1) t = back = c[size_t(n - 1)].pos - c[size_t(n - 2)].pos;
+        else
+        {
+            // (an open line is spaced by the square roots of its stretches -- "centripetal": where a long stretch meets a short one, even spacing took the short one along the long one's direction far past its end and
+            // back, an S tighter than a sweep is thick.  Even stretches give the same curve as before; a closed outline is spaced evenly as before)
+            const Eigen::Vector3d u = c[size_t(i)].pos - c[size_t(i - 1)].pos, v = c[size_t(i + 1)].pos - c[size_t(i)].pos;
+            const double s = std::sqrt(u.norm()), q = std::sqrt(v.norm());
+            if (s > 1e-6 && q > 1e-6)
+            {
+                const Eigen::Vector3d m = u / s - (u + v) / (s + q) + v / q;
+                t = m * q;
+                back = m * s;
+            }
+            else t = back = 0.5 * (u + v);
+        }
         tangent[size_t(i)] = turnedBy(c[size_t(i)], t) * c[size_t(i)].influence;
+        if (arriving) (*arriving)[size_t(i)] = turnedBy(c[size_t(i)], back) * c[size_t(i)].influence;
     }
     return tangent;
 }
@@ -179,7 +194,8 @@ std::vector<Curve> curves(const std::vector<Control>& c, bool smoothDefault, boo
     if (n < 2) return out;
     auto smooth = [&](int i) { return c[size_t(i)].smooth < 0 ? smoothDefault : c[size_t(i)].smooth != 0; };
     const std::vector<Eigen::Vector3d> P = positionsOf(c);
-    const std::vector<Eigen::Vector3d> tangent = tangents(c, smoothDefault, closed);
+    std::vector<Eigen::Vector3d> arriving;
+    const std::vector<Eigen::Vector3d> tangent = tangents(c, smoothDefault, closed, &arriving);
     const std::vector<Fillet> arcs = fillets(c, smoothDefault, closed);
     std::vector<const Fillet*> round(size_t(n), nullptr);
     for (const auto& f : arcs) round[size_t(f.control)] = &f;
@@ -191,7 +207,7 @@ std::vector<Curve> curves(const std::vector<Control>& c, bool smoothDefault, boo
         Curve k;
         k.control = i;
         cubicBetween(round[size_t(i)] ? round[size_t(i)]->b : P[size_t(i)], round[size_t(j)] ? round[size_t(j)]->a : P[size_t(j)],
-                     smooth(i) ? &tangent[size_t(i)] : nullptr, smooth(j) ? &tangent[size_t(j)] : nullptr, k.p);
+                     smooth(i) ? &tangent[size_t(i)] : nullptr, smooth(j) ? &arriving[size_t(j)] : nullptr, k.p);
         out.push_back(k);
     }
     return out;
@@ -207,7 +223,8 @@ std::vector<Eigen::Vector3d> polyline(const std::vector<Control>& c, bool smooth
     if (pieces < 1) pieces = 1;
     auto smooth = [&](int i) { return c[size_t(i)].smooth < 0 ? smoothDefault : c[size_t(i)].smooth != 0; };
     const std::vector<Eigen::Vector3d> P = positionsOf(c);
-    const std::vector<Eigen::Vector3d> tangent = tangents(c, smoothDefault, closed);
+    std::vector<Eigen::Vector3d> arriving;
+    const std::vector<Eigen::Vector3d> tangent = tangents(c, smoothDefault, closed, &arriving);
     const std::vector<Fillet> arcs = fillets(c, smoothDefault, closed);
     std::vector<const Fillet*> round(size_t(n), nullptr);
     for (const auto& f : arcs) round[size_t(f.control)] = &f;
@@ -253,7 +270,7 @@ std::vector<Eigen::Vector3d> polyline(const std::vector<Control>& c, bool smooth
         const Eigen::Vector3d a = round[size_t(i)] ? round[size_t(i)]->b : P[size_t(i)];
         const Eigen::Vector3d b = round[size_t(j)] ? round[size_t(j)]->a : P[size_t(j)];
         Eigen::Vector3d h[4];
-        cubicBetween(a, b, smooth(i) ? &tangent[size_t(i)] : nullptr, smooth(j) ? &tangent[size_t(j)] : nullptr, h);
+        cubicBetween(a, b, smooth(i) ? &tangent[size_t(i)] : nullptr, smooth(j) ? &arriving[size_t(j)] : nullptr, h);
         for (int k = 1; k < pieces; ++k)
         {
             const double t = double(k) / double(pieces), m = 1 - t;

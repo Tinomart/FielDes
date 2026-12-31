@@ -41,6 +41,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 import array
 import ctypes
 import gc
+import itertools
 import math
 import os
 import sys
@@ -58,21 +59,9 @@ __all__ = ['morph_polyhedron', 'morph_body']
 _QUADS = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
 CUBE_FACES = _QUADS
 
-# The field that operations use (a union, an offset, a rounding, an export, the selection of an edge or of a face) is the exact signed distance to the TRIANGLES of the surface, made by the native structure that a mesh
-# import and a tessellated STEP part have (boxes round the triangles: an evaluation looks at a few of them, not at all of them).  The user, 2026-11-02: "UNDERLYING SHOULD ALWAYS BE A FUNCTIONING FIELD THAT CAN BE INTERACTED WITH
-# PROPERLY" -- it used to be an expression summed over every triangle, a lower bound of the distance near a corner of a triangle, that cost an evaluation of every triangle at every place: rounding the edges of a
-# body of points did not finish, and the search for the edge or the face a click is on ran out of time.  How many pieces each edge of the cage is cut in for it (what is drawn: see _drawn_segments): a cube of 12
-# pieces is 1728 triangles; a cage of more faces gets fewer pieces to an edge, so that it stays a few thousand triangles
 def _field_segments(cage):
     faces = len(cage)
     return 12 if faces <= 12 else 10 if faces <= 24 else 8 if faces <= 64 else 4
-# The least a patch goes across an edge between two spline points, as a part of the vector across it (see row_core in _morph): the faces on the two sides of an edge cannot fold over each other
-# The most a patch goes across an edge between two spline points, as a part of the vector across it.  The raw value is 0.8 to 2.2 on every edge of a cube of eight spline points with two points dragged out; with the limit at 1 it was cut
-# down on every one of them and the patch turned in a narrow band beside the edge (the worst 1 per cent of the pieces away from the points turned 14.7 degrees against a median of 1.2: the line along the face that is seen); at 3
-# the worst 1 per cent turn 9.9 degrees (measured 2026-11-10 on private copies of this file)
-# How far the radius of a sphere point can go, as a part of the shortest edge of the cage at the point: the radius that is used is r itself, up to this much of the shortest edge and no further however far the
-# scale is turned up -- half an edge is where the roundings at the two ends of an edge meet, and a cube whose eight points have it is a sphere (the user, 2026-11-02: "the Radius still does not make the
-# shape end in a proper sphere")
 _SPHERE_LIMIT = 0.5
 # How far in along the normal a sphere of radius r cuts the corner of a box: r * (sqrt(3) - 1)
 _SPHERE_DEPTH = math.sqrt(3.0) - 1.0
@@ -82,15 +71,13 @@ _SPHERE_FACES_RIDGE = 0.01
 # The least influence a sphere point gets from the smallness of its radius against its edges (see _morph)
 _SPHERE_K_MIN = 0.4
 
-# H164 step 1b (the user, 2026-11-09: "ON SMALLER FILES IT SHOULD LEGIT TAKE NO TIME AT ALL"): the code that makes the patches can run on plain numbers (morph_num.Num) instead of building a graph of expression nodes;
-# _NUMERIC is set only by morph_numbers(), the reference the native port is compared against -- the viewport still uses the graph
 _NUMERIC = [False]
 
 
 _INFO = {}           # (what the run on numbers leaves for the one that finishes the body: its controls, its faces, whether it is a flat polyhedron)
-_FIELD_RUN = [False]  # (H164: the run on numbers that makes the FIELD's tessellation, not the drawn one)
+_FIELD_RUN = [False]
 _NO_TAPE = [False]
-_TRACE = [None]      # (H164 step 2) the list of the inputs of a run that is TRACED into a tape: (expression, number of the input); None otherwise
+_TRACE = [None]
 
 
 def _wrap(v):
@@ -163,25 +150,58 @@ def _native_field(controls, vertices, triangles):
     return _native_field_numbers(numbers, vertices, triangles)
 
 
+class _Rows:
+    ''' The vertices of a mesh as lists of (control point, weight).  When the kernel made them the numbers are kept packed in three arrays (where each vertex begins, the control points, the weights): what is done to every vertex is then one call, not a loop in
+    Python.  The lists of pairs are made only when one is asked for '''
+
+    def __init__(self, start, column, weight):
+        self.packed = (start, column, weight)
+        self._rows = None
+
+    def _made(self):
+        if self._rows is None:
+            start, column, weight = self.packed
+            s, col, wt = start.tolist(), column.tolist(), weight.tolist()
+            self._rows = [list(zip(col[s[i]:s[i + 1]], wt[s[i]:s[i + 1]])) for i in range(len(s) - 1)]
+        return self._rows
+
+    def __len__(self):
+        return len(self.packed[0]) - 1
+
+    def __getitem__(self, i):
+        return self._made()[i]
+
+    def __iter__(self):
+        return iter(self._made())
+
+
 def _native_field_numbers(numbers, vertices, triangles):
-    ''' The same field from the control points as three numbers each (H164: a body made on numbers has no expressions to read them from) '''
+    ''' The same field from the control points as three numbers each '''
     numbers = [tuple(float(v) for v in p) for p in numbers]
-    xyz = array.array('f')
-    for terms in vertices:
-        x = y = z = 0.0
-        for c, weight in terms:
-            p = numbers[c]
-            x += weight * p[0]
-            y += weight * p[1]
-            z += weight * p[2]
-        xyz.extend((x, y, z))
-    tri = array.array('I')
-    for t in triangles:
-        tri.extend(t)
-    info = ffi.libfive_mesh_import_info_t()
-    ptr = lib.libfive_mesh_from_arrays((ctypes.c_float * len(xyz)).from_buffer(xyz), len(xyz) // 3, (ctypes.c_uint32 * len(tri)).from_buffer(tri), len(tri) // 3, 1.0, ctypes.byref(info))
+    packed = getattr(vertices, 'packed', None)
+    if packed is not None:
+        start, column, weight = packed
+        controls = array.array('d', itertools.chain.from_iterable(numbers))
+        xyz = array.array('f', bytes(12 * len(vertices)))
+        if not lib.libfive_weighted_points(controls.buffer_info()[0], len(numbers), len(vertices), start.buffer_info()[0], column.buffer_info()[0], weight.buffer_info()[0], xyz.buffer_info()[0]):
+            packed = None
+    if packed is None:
+        xyz = array.array('f')
+        for terms in vertices:
+            x = y = z = 0.0
+            for c, w in terms:
+                p = numbers[c]
+                x += w * p[0]
+                y += w * p[1]
+                z += w * p[2]
+            xyz.extend((x, y, z))
+    tri = array.array('I', itertools.chain.from_iterable(triangles))
+    ptr = lib.libfive_mesh_from_arrays_later((ctypes.c_float * len(xyz)).from_buffer(xyz), len(xyz) // 3, (ctypes.c_uint32 * len(tri)).from_buffer(tri), len(tri) // 3)
     if not ptr:
-        raise ValueError('a body of points: its surface has no triangles to make a field of (%s)' % lib.libfive_import_mesh_last_message().decode('utf-8', 'replace'))
+        message = lib.libfive_import_mesh_last_message().decode('utf-8', 'replace')
+        if message.endswith('cancelled'):
+            raise RuntimeError('cancelled')             # (a rerun or terminate, not a fault of the body)
+        raise ValueError('a body of points: its surface has no triangles to make a field of (%s)' % message)
     return Shape(ptr)
 
 
@@ -313,20 +333,12 @@ def _drawn_segments(cage, rounded=False, turn=0.0):
         step does not depend on it: the surface is evaluated at the control points of its patches (see _tessellate), and every vertex is a sum of those '''
     faces = len(cage)
     base = 20 if faces <= 12 else 16 if faces <= 24 else 10 if faces <= 64 else 6
-    # H161 (the user's report, 2026-11-08, "Morph shapes with sphere points get wrinkly"): measured on his script -- 20 pieces to an edge turned neighbouring triangles by up to 20.2 degrees where a sphere
-    # point rounds its corner, the creases of his picture, and the surface itself is smooth (40 pieces: 12.8 degrees at most, 60: 9.4).  A body with a rounded corner is drawn in twice as many pieces
-    # (only a small body: a body of many faces is drawn in as few pieces as it was -- a run of its statement costs more with more pieces, and a drag runs it again at every step, H154)
     if rounded and faces <= 12:
         base = 80
-    # H164 (the user, 2026-11-10, of a horn made by pulling out a corner of the basic body: "garbage unorganic faces in all their glory"; measured on the drawn surface: with 48 pieces to an edge the angle between neighbouring triangles is at
-    # most 12 degrees except within 3 mm of the tip, with 20 -- what a body of six faces was drawn in -- up to 45 and the ridge of the horn showed as a line): a face that turns a great deal is drawn in more pieces: one for every
-    # 2.5 degrees of the turn across the faces, so that neighbouring triangles turn a few degrees and the flat shading does not show them.  A body of many faces is held to a number of triangles that a drag can bear (about 60,000)
     if turn:
-        wanted = int(math.ceil(turn / 2.5))
-        cap = max(6, int(math.sqrt(60000.0 / (2.0 * faces))))
+        wanted = int(math.ceil(turn / 1.25))
+        cap = max(6, int(math.sqrt(90000.0 / (2.0 * faces))))
         base = max(base, min(wanted, cap))
-    # The number follows the resolution of the view, as everything that is drawn does (the user, 2026-11-02: "It does not appear to respond to the resolution when you set it"): the pieces above are
-    # the ones at the resolution 10, and a resolution of 5 draws half as many, one of 20 twice as many -- at least 4 to an edge, at most 40, an even number
     try:
         from fieldes import view
         res = view._scene_resolution()
@@ -522,11 +534,6 @@ def _alpha_faces(pos, with_dents=False, repair=True):
     return (faces, dents) if with_dents else faces
 
 
-# THE FACES OF A BODY ARE A FUNCTION OF ITS POINTS AND NOTHING ELSE (H171, the user, 2026-11-11: "The face is deterministic always and is exactly what it would be when you run the code fresh. Otherwise the user works on something closes and opens their file and it
-# is completely different").  Until then the faces of the run before were kept and given to the next run whose points were the same but for four ("what you pull is not what you get", 2026-11-10: pressed out and released, 16 of 49 faces of sheep_horn differed): a point that was
-# deleted and a new point put on the other side of the body was, to that test, a point that had moved, and was joined to the neighbours of the point that was there, through the body; and a window that had pressed and deleted showed a body that the same file shows
-# otherwise in a window that has just opened it.  There are no faces of the runs before any more: what is pulled is what the points make, at every frame and after the release.
-# What is kept is only a memory of what THESE places make -- found again for the same places instead of made again, which is the same as making them again -- and never of what other places made.
 _FACES_MADE = {}           # (the kind of body, the places) -> the faces those places make
 _FACES_MADE_MOST = 16      # (how many sets of places the memory holds: the newest)
 
@@ -593,8 +600,7 @@ def _fill_holes(faces, gone, pos):
     ''' The faces without the points `gone` -- those that name one of them are taken away -- and the holes that leaves closed again: the edges of the faces that went, those that lie between points that stay, run
         round each hole in the direction they had, and each loop is closed by faces of the points that are there, at the places `pos` (all the points, the ones that go too): a loop of three is one triangle, a loop of four
         that is a convex quadrilateral one square (the four triangles round a point that was pressed out of a square make the square again), any other loop the triangles of the cheapest triangulation of it -- the least total
-        area -- none of whose new edges is an edge of the body already (H171, the user, 2026-11-11: "I deleted a point and the randomly a point on the opposite side of the body got chosen to be connected, so then the mesh goes
-        through itself": the loop was closed by a fan from its first point, whichever that was, and on random bodies 11 per cent of the deletions of one point left faces that cut through each other, 61 per cent of five in a row).
+        area -- none of whose new edges is an edge of the body already.
         None when a hole is not a closed loop, a loop cannot be closed so, or the faces that are left cut through each other or are not a closed surface -- the faces are then those that the points make.
         Where the places are not known (`pos` is None: the script has not run) only a loop of three, one triangle, and a loop of four, one square, are closed; any other hole is None '''
     kept = [tuple(f) for f in faces if not any(v in gone for v in f)]
@@ -702,11 +708,6 @@ def _healed(name, cage, n, positions):
     return tuple(filled)
 
 
-# A BODY OF CORNERS WITH FLAT FACES (H69, the user, 2026-11-02: "Meshes with under 2000-5000 vertices often still need manual adjustment ... BUT 300 AS A CUTOFF???"; and H68, the drag lag): when every point is a corner
-# and every face is flat -- a triangle, or four points in one plane --, the surface IS the polyhedron of its faces, so it needs no patches: every face is cut at the middles of its edges and its middle (a face of
-# four in four cells, a face of three in three cells, six triangles or eight to a face, the same cutting the general path makes with two pieces to an edge), and every vertex is a weighted sum of the POINTS --
-# no expression is made for it at all.  What cost 26 milliseconds a face (about two thousand nodes of expression for each) costs a few microseconds.  _FLAT_PATH = False makes every body go the general way (the
-# check compares the two)
 _FLAT_PATH = True
 
 
@@ -784,17 +785,16 @@ def _finish(name, items, smooth, radius, ctrls, cage, field, drawn_controls, dra
     def remake(new_points, improper=False):
         ''' The same body made again through other points -- what the image of a body of points is made with (see symmetries._outline_image: the same body through the images of its points, so that it follows the
             original, is drawn from numbers like it, and is a real field like it).  A mirror image turns every face round, so that the faces still face outward '''
-        faces_now = tuple(tuple(reversed(f)) for f in cage) if improper else cage
+        faces_now = _turned(cage) if improper else cage
         return _morph(name, list(new_points), smooth, radius, faces_now)
     out._remake = remake
 
     def remake_mapped(new_points, mapper, field_now, improper=False):
-        """ The image of this body in a mirror image or a turn, made WITHOUT making the surface again (H70, the user, 2026-11-02: "Dragging new points is a little faster now, though IT STILL LAGS THE PROGRAM"; the clone of a body
-            through symmetry_images made the whole body again, as long as the body took): the surface of the image is the surface of the body taken through the map -- every control point of the patches through `mapper` (three
+        """ The image of this body in a mirror image or a turn, made WITHOUT making the surface again: the surface of the image is the surface of the body taken through the map -- every control point of the patches through `mapper` (three
             expressions to three), the weights of the vertices and the triangles the same, the triangles turned round for a mirror image so that they still face outward.  `new_points` are the images of the points, for the
             points of the image (what is pressed and dragged on it); `field_now` is its field: the field of this body asked at the places the way back of the image takes it from (see symmetries._image_field) -- the mirror image of the
             field of the body exactly, not a mesh of the drawn triangles, which are as fine as the view asks and no finer than that"""
-        faces_now = tuple(tuple(reversed(f)) for f in cage) if improper else cage
+        faces_now = _turned(cage) if improper else cage
         items_now = list(new_points)
         ctrls_now = C.controls(items_now, rounds=True, radius_default=0 if smooth else radius, smooth_default=False)
         C.mark(ctrls_now, smooth, 'morph')
@@ -813,12 +813,16 @@ def _finish(name, items, smooth, radius, ctrls, cage, field, drawn_controls, dra
         out._morph_inputs = [Shape.wrap(e) for e in drawn_controls.inputs]
     else:
         out._morph_controls = [tuple(Shape.wrap(c) for c in p) for p in drawn_controls]
-    out._morph_vstart, out._morph_vctrl, out._morph_vweight = [0], [], []
-    for terms in drawn_vertices:
-        for c, weight in terms:
-            out._morph_vctrl.append(c)
-            out._morph_vweight.append(float(weight))
-        out._morph_vstart.append(len(out._morph_vctrl))
+    packed = getattr(drawn_vertices, 'packed', None)           # (the mesh as the kernel packed it, see _Rows)
+    if packed is not None:
+        out._morph_vstart, out._morph_vctrl, out._morph_vweight = (a.tolist() for a in packed)
+    else:
+        out._morph_vstart, out._morph_vctrl, out._morph_vweight = [0], [], []
+        for terms in drawn_vertices:
+            for c, weight in terms:
+                out._morph_vctrl.append(c)
+                out._morph_vweight.append(float(weight))
+            out._morph_vstart.append(len(out._morph_vctrl))
     out._morph_tris = drawn_tris
     out._editable = True                                        # (a press on its surface is where a point is put, not a surface to pull by the numbers of the points)
     out._no_gizmo = True                                         # (the points have the numbers: the gizmo of each moves it, and the shared one moves them all)
@@ -832,7 +836,7 @@ def _finish(name, items, smooth, radius, ctrls, cage, field, drawn_controls, dra
 
 @_without_collection
 def _triangulated(cage):
-    ''' The faces of a polyhedron as triangles only (the user, 2026-11-02, F37a: "A SEPARATE THING THAT CAN ONLY BE TRIANGLES"): a square is two triangles, cut along the diagonal from its first point '''
+    ''' The faces of a polyhedron as triangles only: a square is two triangles, cut along the diagonal from its first point '''
     out = []
     for f in cage:
         if len(f) == 3:
@@ -848,8 +852,7 @@ _FOLLOW_LIMIT = 64          # (the most points a body can have for its faces to 
 
 def _cage_crosses(cage, pos):
     ''' Whether the faces of a cage, as triangles, pass through each other.  A body whose points were dragged through its own surface -- two corners of a cube pulled down below its bottom -- has the faces it was made with, and those cross: the surface folds
-        over itself wherever it is smoothed (the user, 2026-11-04, H129, after dragging two points: "It should not be so easy for the user to completely break the shape"; measured on his file: 184 pairs of crossing triangles in the surface, 48 edges folded over 150
-        degrees, and in 36 random drags of two points of a cube every case that went wrong was a case whose faces cross) '''
+        over itself wherever it is smoothed '''
     tris = []
     for f in cage:
         tris.append((f[0], f[1], f[2]))
@@ -892,11 +895,29 @@ def _cage_crosses(cage, pos):
     return False
 
 
+class MeshFaces(tuple):
+    ''' The faces of a body (the numbers of their points), with `level`: the pairs of point numbers (the smaller first) that are no edges of the body wherever the points are -- the diagonals the program cuts a square face by, the lines a
+        flat side of an imported file is cut in triangles by, and the lines an added corner splits a triangle by.  Next to a spline point such a line is no crease: as a crease it was a straight line across the side '''
+    level = frozenset()
+
+
+class KeptFaces(MeshFaces):
+    ''' The faces of an imported mesh whose corners the script edits: the file's own, kept however few the points are.  Faces made again from the points are not the surface of the file -- a side of a box is cut along
+        the other diagonal, a hollow part is closed over '''
+
+
+def _turned(cage):
+    ''' Every face the other way round (a mirror image), with all that the faces carry '''
+    out = type(cage)(tuple(reversed(f)) for f in cage)
+    if isinstance(cage, MeshFaces):
+        out.level = cage.level
+    return out
+
+
 def _faces_between_closest_points(cage, positions, name='body'):
-    ''' THE FACES ARE MADE FROM THE POINTS (H104, the user, 2026-11-03: "faces are created between the closest points ... the feature stays the same"; H164, the user, 2026-11-09: no face logic of its own, no list of
-        faces that locks a point): whatever list of faces a body was given, a body of up to _FOLLOW_LIMIT points has the faces its points make by themselves -- see `_default_faces` -- and nothing else, the same in every window
-        and after every close and open of the file (H171, 2026-11-11; see `_faces_of_the_places`), and a body of more points (an import) keeps the faces it was given: nothing is made of them that costs the time of the points '''
-    if len(positions) > _FOLLOW_LIMIT:
+    ''' THE FACES ARE MADE FROM THE POINTS: whatever list of faces a body was given, a body of up to _FOLLOW_LIMIT points has the faces its points make by themselves -- see `_default_faces` -- and nothing else, the same in every window
+        and after every close and open of the file, and a body of more points (an import) keeps the faces it was given: nothing is made of them that costs the time of the points '''
+    if isinstance(cage, KeptFaces) or len(positions) > _FOLLOW_LIMIT:
         return cage
     return _faces_of_the_places(name, positions, 'body')
 
@@ -935,7 +956,7 @@ def _crease_neighbours(n, creases):
     return out
 
 
-def _cc_step(verts, faces, kind, creases, par=None):
+def _cc_step(verts, faces, kind, creases, par=None, faded=frozenset()):
     ''' One step of Catmull-Clark on a closed mesh of polygons, with creases: the points of the edges first (the two points of the edge and the points of the two faces on it, each a quarter; a crease edge: the middle of it), the points of the faces (their mean), the new places of the points
         ((F + 2 R + (n - 3) v) / n, F the mean of the points of its faces, R the mean of the middles of its edges, n its valence; a corner stays; a point with two crease edges moves along the crease: (e1 + 6 v + e2) / 8); every face of m sides makes m quadrilaterals and
         every crease edge two.  None where the mesh is not closed '''
@@ -954,7 +975,7 @@ def _cc_step(verts, faces, kind, creases, par=None):
     for key, fl in edge_faces.items():
         a, b = key
         edge_index[key] = nv + len(ev)
-        if key in creases:
+        if key in creases and key not in faded:             # (a crease that fades out: its point is that of a smooth edge, see _subdiv_topology)
             ev.append(_lin([(verts[a], 0.5), (verts[b], 0.5)]))
         else:
             ev.append(_lin([(verts[a], 0.25), (verts[b], 0.25), (fpts[fl[0]], 0.25), (fpts[fl[1]], 0.25)]))
@@ -1030,10 +1051,31 @@ def _first_harmonic(n):
     return w, (1.0 + w.conjugate()) / (16.0 * (lam - 0.25))
 
 
-def _subdiv_topology(cage, sharp):
-    ''' What depends on the cage and on which points are corners only: the first step of the subdivision (the net), and the weights B (control point C_i = sum_j B_ij of the points) that make the LIMIT position of every point the point itself as far as the control points can -- the limit of a point of valence n is
-        (n^2 v + 4 sum of the edge points of its ring + sum of the face points of its ring) / (n (n + 5)) of the net, a corner point stays; solved by inverting the matrix L of the limit weights.  The edges that have a corner at an end are crease edges along the half of the edge next to the corner: the crease ends at the middle of the edge, where
-        the surface is smooth.  None where the cage is not a closed surface (every edge in two faces, every point in at least three edges) '''
+_FLAT_COS = math.cos(math.radians(1.0))
+
+def _flat_edges(cage, places):
+    ''' The edges (pairs of point numbers, the smaller first) whose two faces lie in one plane where the points are now.  Such an edge is no edge of the body -- the diagonal a flat side is cut in two by, of the program or of a file -- and
+        is no crease: as a crease it left a straight line across the flat side next to a spline point.  A face with no area says nothing, and its edges stay as they are '''
+    sides = {}
+    for f in cage:
+        nx = ny = nz = 0.0
+        for k in range(len(f)):
+            p, q = places[f[k]], places[f[(k + 1) % len(f)]]
+            nx += (p[1] - q[1]) * (p[2] + q[2])
+            ny += (p[2] - q[2]) * (p[0] + q[0])
+            nz += (p[0] - q[0]) * (p[1] + q[1])
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        normal = (nx / length, ny / length, nz / length) if length > 1e-12 else None
+        for k in range(len(f)):
+            a, b = f[k], f[(k + 1) % len(f)]
+            sides.setdefault((min(a, b), max(a, b)), []).append(normal)
+    return frozenset(edge for edge, two in sides.items()
+                     if len(two) == 2 and None not in two and sum(two[0][i] * two[1][i] for i in range(3)) > _FLAT_COS)
+
+def _subdiv_topology(cage, sharp, soft=frozenset()):
+    ''' What depends on the cage, on which points are corners and on which edges lie flat (soft: they are no creases) only:the first step of the subdivision (the net), and the weights B (control point C_i = sum_j B_ij of the points) that make the LIMIT position of every point the point itself as far as the control points can -- the limit of a point of valence n is
+        (n^2 v + 4 sum of the edge points of its ring + sum of the face points of its ring) / (n (n + 5)) of the net, a corner point stays; solved by inverting the matrix L of the limit weights.  The edges that have a corner at an end are crease edges: between two corners all along, from a corner to a smooth point sharp at the corner and rounded out
+        smoothly before the smooth point (_subdiv_level).  None where the cage is not a closed surface (every edge in two faces, every point in at least three edges) '''
     nv0 = 1 + max(max(f) for f in cage)
     faces = [tuple(f) for f in cage]
     # (a point where two sheets of the surface touch -- the faces round it make more than one fan, joined by no edge -- is split into one copy for each fan, at the place of the point: each sheet is a smooth surface of its own through it, and the cage is a closed
@@ -1077,16 +1119,21 @@ def _subdiv_topology(cage, sharp):
         for k in range(len(f)):
             a, b = f[k], f[(k + 1) % len(f)]
             edge_set.add((min(a, b), max(a, b)))
-    creases0 = {key for key in edge_set if key[0] in sharp or key[1] in sharp}
+    creases0 = {key for key in edge_set if (key[0] in sharp or key[1] in sharp) and (min(orig[key[0]], orig[key[1]]), max(orig[key[0]], orig[key[1]])) not in soft}
     kind0 = [_K_CORNER if v in sharp else _K_SMOOTH for v in range(nv)]
     verts0 = [{i: 1.0} for i in range(nv)]
-    step = _cc_step(verts0, cage_faces, kind0, creases0)
+    # (AN EDGE FROM A CORNER TO A POINT THAT IS NOT ONE rounds out before it reaches that point, below.  The point half way is placed as the point of a smooth edge is: placed as the middle of a crease it took half of
+    # how far the control point of the smooth end stands out, so the crease ran out beyond the surface on both its sides and ended in a small tooth)
+    faded = frozenset(key for key in creases0 if (key[0] in sharp) != (key[1] in sharp))
+    step = _cc_step(verts0, cage_faces, kind0, creases0, faded=faded)
     if step is None:
         return None
     verts1, faces1, kind1, creases1 = step
-    # (THE CREASE OF A CORNER RUNS ALONG THE HALF OF EACH OF ITS EDGES that is next to it -- both halves of an edge between two corners --, and ends at the middle of the edge, where the surface is smooth: a corner shows its sharp edges in its own range and does not run a
-    # crease the whole way to the next point, which on a body of scattered points ran valleys and craters across the surface)
-    creases1 = {(x, e) for (x, e) in creases1 if x in sharp}
+    # (THE CREASE OF A CORNER: an edge between two corners is sharp all along; an edge from a corner to a point that is not one is sharp at the corner and rounds out smoothly before it reaches that point -- the surface with such edges sharp all along
+    # (creases1) blended into the one with them smooth (plain1) by how much of a corner there is (share1), libfive_cc_levels_faded.  A crease that stopped half way along the edge left a ragged spot at its end with bends inward; one sharp the whole way
+    # to a point that is not a corner ran valleys and craters across the surface of a body of scattered points)
+    mixed = {e for (x, e) in creases1 if x not in sharp}               # (the points half way along the edges from a corner to a spline point)
+    plain1 = {(x, e) for (x, e) in creases1 if e not in mixed}
     # (the order of the neighbours round every point, counterclockwise seen from outside, the face between two neighbours that follow each other, and where the points of the edges and of the faces are in the net: what the first harmonic of a ring -- the
     # tangent plane of the limit surface at the point -- is made of, for the influence and the rotation of a point)
     faces_at = [[] for _ in range(nv)]
@@ -1132,11 +1179,6 @@ def _subdiv_topology(cage, sharp):
         n = len(ring_e[v])
         denom = n * (n + 5.0)
         L.append(_lin([(verts1[v], n * n / denom)] + [(verts1[e], 4.0 / denom) for e in ring_e[v]] + [(verts1[f], 1.0 / denom) for f in ring_f[v]]))
-    # (the limit matrix L can be singular -- the corners of a cube: the alternating mode has the limit weight 0, a point of valence 3 has no weight on itself in its first step -- so the control points are the minimal solution of L C = P:  C = L^T (L L^T + mu I)^-1 P, which is the exact solution wherever one exists)
-    # (THE REACH, the user, 2026-11-10: "shifting one point on one side of the geometry can COMPLETELY CHANGE THE OTHER SIDE"): the weight of a point on the control point of another falls away with the number of edges between them -- the matrix L is the
-    # smoothing of the surface and its inverse is the opposite, which dies out the way a smoothing does.  A point further than _REACH edges away has no weight on the control point at all, and what is left is made one: the weights of a control point add up to 1, so that a body
-    # that moves moves its surface with it.  The rows of the weights B (control point C_i = sum_j B_ij P_j) are the solution of (L L^T + mu I) y = L e_i for the points within the reach: the kernel makes them -- for the points of a body of up to 400 on one dense matrix, as this
-    # function did, for more points on patches of the body, in time proportional to its size: libfive_cc_controls, the user, 2026-11-10: "I dont see why there would a reason to restrict the user")
     near = [set() for _ in range(nv)]
     for f in cage_faces:
         for k in range(len(f)):
@@ -1168,14 +1210,21 @@ def _subdiv_topology(cage, sharp):
         lib.libfive_cc_free(handle)
     s, col, wt = start.tolist(), column.tolist(), weight.tolist()
     B = [list(zip(col[s[i]:s[i + 1]], wt[s[i]:s[i + 1]])) for i in range(nv)]
-    return {'orig': orig, 'v1': verts1, 'f1': faces1, 'kind1': kind1, 'creases1': creases1, 'sharp': sharp, 'levels': {}, 'B': B,
+    share1 = None
+    if mixed:
+        # (how much of a corner is at every point of the net: 1 at a corner of the cage, 0 at its other points, half way along an edge and in the middle of a face their means -- what the creases fade out by)
+        share1 = [1.0 if v in sharp else 0.0 for v in range(nv)] + [0.0] * (len(verts1) - nv)
+        for (a, b), k in edge_net.items():
+            share1[k] = 0.5 * (share1[a] + share1[b])
+        for fi, k in face_net.items():
+            share1[k] = sum(share1[v] for v in cage_faces[fi]) / float(len(cage_faces[fi]))
+    return {'orig': orig, 'v1': verts1, 'f1': faces1, 'kind1': kind1, 'creases1': creases1, 'plain1': plain1, 'share1': share1, 'sharp': sharp, 'levels': {}, 'B': B,
             'ring': ring, 'ringf': ringf, 'edge_net': edge_net, 'face_net': face_net}
 
 
 def _subdiv_level(topo, level):
     ''' The mesh after `level` steps (1 or more) from the net (the mesh after the first step) as (the weights of the points of the net of every point -- at its LIMIT position --, the triangles).  The steps of the rule and the limit are made by the kernel
-        (libfive_cc_levels: the same rule as _cc_step, and the limit position of a vertex (n^2 v + 4 sum of its edge neighbours + sum of its diagonal neighbours) / (n (n + 5)) -- a corner is itself, a point with two crease edges is (e1 + 4 v + e2) / 6 along the
-        crease --; the drawn surface is the limit, not the mesh of the last step: a vertex that is a point of the cage is the point, the user, 2026-11-10: "the body does not go through the spline points always").  The Python of it took 0.4 s of a body
+       .  The Python of it took 0.4 s of a body
         of 36 points, at every run that put a point in; None where the mesh is not a closed surface '''
     got = topo['levels'].get(level)
     if got is not None:
@@ -1187,7 +1236,16 @@ def _subdiv_level(topo, level):
     pairs = array.array('i')
     for a, b in topo['creases1']:
         pairs.extend((a, b))
-    handle = lib.libfive_cc_levels(len(topo['v1']), len(topo['f1']), quads.buffer_info()[0], kind.buffer_info()[0], len(pairs) // 2, pairs.buffer_info()[0] if pairs else None, level)
+    if topo['share1'] is None:
+        handle = lib.libfive_cc_levels(len(topo['v1']), len(topo['f1']), quads.buffer_info()[0], kind.buffer_info()[0], len(pairs) // 2, pairs.buffer_info()[0] if pairs else None, level)
+    else:
+        # (the creases from a corner to a point that is not one fade out, see _subdiv_topology)
+        plain = array.array('i')
+        for a, b in topo['plain1']:
+            plain.extend((a, b))
+        share = array.array('d', topo['share1'])
+        handle = lib.libfive_cc_levels_faded(len(topo['v1']), len(topo['f1']), quads.buffer_info()[0], kind.buffer_info()[0], len(pairs) // 2, pairs.buffer_info()[0],
+                                             len(plain) // 2, plain.buffer_info()[0] if plain else None, len(topo['orig']), share.buffer_info()[0], level)
     if not handle:
         return None
     try:
@@ -1203,14 +1261,12 @@ def _subdiv_level(topo, level):
         lib.libfive_cc_copy(handle, start.buffer_info()[0], column.buffer_info()[0], weight.buffer_info()[0], fquads.buffer_info()[0], parent.buffer_info()[0], corner.buffer_info()[0])
     finally:
         lib.libfive_cc_free(handle)
-    s, col, wt = start.tolist(), column.tolist(), weight.tolist()
-    vl = [list(zip(col[s[i]:s[i + 1]], wt[s[i]:s[i + 1]])) for i in range(nv)]
+    vl = _Rows(start, column, weight)
     q = fquads.tolist()
-    tr = []
-    for i in range(0, len(q), 4):
-        a, b, c, d = q[i], q[i + 1], q[i + 2], q[i + 3]
-        tr.append((a, b, c))
-        tr.append((a, c, d))
+    a, b, c, d = q[0::4], q[1::4], q[2::4], q[3::4]
+    tr = [None] * (len(q) // 2)
+    tr[0::2] = zip(a, b, c)
+    tr[1::2] = zip(a, c, d)
     topo.setdefault('cc_raw', {})[level] = (fquads, parent, corner)
     topo['levels'][level] = (vl, tr)
     return topo['levels'][level]
@@ -1229,7 +1285,7 @@ def _faces_par(topo, level):
 
 
 def _sample_pieces(topo, level, vl, pieces):
-    ''' THE MESH AT ANY NUMBER OF PIECES (the user, 2026-11-10: the mesher has an argument that says how fine it meshes): a cage edge is drawn in `pieces` pieces (even: half of them on each of the two quadrilaterals of the net that have it as a side), every
+    ''' THE MESH AT ANY NUMBER OF PIECES: a cage edge is drawn in `pieces` pieces (even: half of them on each of the two quadrilaterals of the net that have it as a side), every
         quadrilateral of the net as a square (s, t) of pieces / 2 to a side.  The mesh of the surface at `level` (2 ** (level - 1) cells to a side of a quadrilateral of the net, vertices at their limit places, `vl`) is as fine as that or finer; each vertex of the mesh
         that is drawn is the bilinear mean of the four vertices of the cell that it is in -- on a side of a quadrilateral only the two on that side, so that two quadrilaterals that meet there agree on it and the mesh is one piece -- and a vertex that is one of the
         fine mesh is that vertex (the points of the cage are).  Returns (vertices, triangles) '''
@@ -1277,7 +1333,7 @@ def _sample_pieces(topo, level, vl, pieces):
 
 def _drawn_pieces(n, top):
     ''' How many pieces a cage edge is drawn in -- any even number: the argument of the mesher (see _sample_pieces).  The resolution scales it, as it does what every other body is drawn in: half the resolution half the pieces, twice the resolution twice --
-        from what the body is drawn in at the resolution 10, held to 32 pieces so that a script run and a drag stay as quick as they were; at most 2 ** top, what a drag can bear '''
+        from what the body is drawn in at the resolution 10, held to 64 pieces; at most 2 ** top, what a drag can bear '''
     res = None
     try:
         from fieldes import view
@@ -1285,15 +1341,19 @@ def _drawn_pieces(n, top):
     except Exception:
         pass
     scale = (float(res) / 10.0) if res else 1.0
-    base = min(float(n) / scale, 32.0)
+    base = min(float(n) / scale, 64.0)
     pieces = max(4, min(int(round(base * scale)), 2 ** top))
+    # (above 32 the whole next mesh of the subdivision is drawn, 64: sampling another number out of it is a loop in Python, which
+    # took seconds on a body that was drawn in 62)
+    if pieces > 32:
+        pieces = min(64, 2 ** top)
     return pieces + (pieces & 1)
 
 
 def _drawn_top(cage):
-    ''' The finest mesh a body is drawn in, as a level (2 ** level pieces to an edge): the one whose triangles stay within what a drag can bear -- about 60,000: a quadrilateral of the cage is 2 n^2 triangles at n pieces to an edge, a face of three 1.5 n^2 -- between 3 and 6 '''
+    ''' The finest mesh a body is drawn in, as a level (2 ** level pieces to an edge): the one whose triangles stay within what a drag can bear -- about 90,000: a quadrilateral of the cage is 2 n^2 triangles at n pieces to an edge, a face of three 1.5 n^2 -- between 3 and 6 '''
     triangles_per_n2 = sum(2.0 if len(f) == 4 else 1.5 for f in cage)
-    most = math.sqrt(60000.0 / triangles_per_n2)
+    most = math.sqrt(90000.0 / triangles_per_n2)
     return max(3, min(6, int(math.floor(math.log(most) / math.log(2.0)))))
 
 
@@ -1317,7 +1377,6 @@ def _morph(name, points, smooth, radius, faces):
     # is for the points that are corners)
     ctrls = C.controls(items, rounds=True, radius_default=0 if smooth else radius, smooth_default=False)
     C.mark(ctrls, smooth, 'morph')
-    # (what kind of point each is, for its gizmo: a corner point only moves, a sphere point moves and scales, a spline point has the whole gizmo -- the user, 2026-11-04, H130)
     for c in ctrls:
         try:
             c.item._point_kind = 'sphere' if c.rounded else ('spline' if c.smooth(smooth) else 'corner')
@@ -1327,17 +1386,21 @@ def _morph(name, points, smooth, radius, faces):
         cage = _faces_of_the_places(name, [tuple(float(v) for v in c.pos) for c in ctrls])
     else:
         cage = tuple(tuple(int(v) for v in f) for f in faces)
-        # (a face that names a point that is not there -- the point was deleted -- is not an error: the faces are healed, see _healed; the user, 2026-11-02, on deleting a point of a morph shape)
+        if isinstance(faces, KeptFaces):
+            cage = KeptFaces(cage)
         cage = _healed(name, cage, len(items), [tuple(float(v) for v in c.pos) for c in ctrls])
         for f in cage:
             if len(f) not in (3, 4) or any(not 0 <= v < len(items) for v in f) or len(set(f)) != len(f):
                 raise ValueError('%s: a face is the numbers of three or four different points (0 to %d): %r' % (name, len(items) - 1, f))
         cage = _faces_between_closest_points(cage, [tuple(float(v) for v in c.pos) for c in ctrls], name)
-    # (the normal at a point is made of the faces as they were given -- a square is one face of its own area at each of its four corners --, not of the triangles that a square is cut in: along one
-    # diagonal the corners it touches twice weigh it twice, and eight identical sphere points of a cube were not the same at the eight corners, the user, 2026-11-02, H47)
     normal_cage = cage
+    # (what the faces carry -- see MeshFaces -- goes with them: into the second pass of the native way, into mirror images; the diagonals that the squares are cut by here are no edges)
+    level = set(getattr(faces, 'level', ()))
     if name == 'morph_polyhedron':
+        level.update((min(f[0], f[2]), max(f[0], f[2])) for f in cage if len(f) == 4)
         cage = _triangulated(cage)
+    cage = KeptFaces(cage) if isinstance(faces, KeptFaces) else MeshFaces(cage)
+    cage.level = frozenset(level)
     if _TRACE[0] is not None:
         P = [tuple(_input(e) for e in c.expr) for c in ctrls]
     else:
@@ -1357,8 +1420,6 @@ def _morph(name, points, smooth, radius, faces):
             except AttributeError:
                 pass
             if c.rounded and c.radius_expr is not None:
-                # (the largest influence the point can show: the radius that is used stops at _SPHERE_LIMIT of the shortest edge, so a number beyond that is one the drawing ignores -- the wheel and the ring of the
-                # viewport keep the influence below it, the user, 2026-11-02: "THE VALUES SHOULD BE FUCKING CAPPED, NOT JUST NOT DISPLAY")
                 try:
                     inf_now = C.value_of(c.influence_expr) if c.influence_expr is not None else 1.0
                     rad_now = C.value_of(c.radius_expr)
@@ -1375,11 +1436,6 @@ def _morph(name, points, smooth, radius, faces):
         field = _native_field(P, verts, tris)
         return _finish(name, items, smooth, radius, ctrls, cage, field, P, verts, tris)
     N = _normals(P, normal_cage)
-    # THE NORMAL AT A POINT PULLED OUT INTO A SPIKE (the user, 2026-11-09, "the beak like spike when dragging a point down and out"; 2026-11-10: a line along the horn).  The normal is the sum of the normals of the faces that meet at the
-    # point -- until the neighbours of the point are all on one side of it: at a point pulled far out the sum is tilted about 40 degrees off the axis the spike runs along, the neighbours all fall in one sector of the tangent plane, and the
-    # faces that meet there fold over each other (measured on the drawn surface of a cube with one corner pulled out: the angle between neighbouring triangles along the spike, 2 to 6 mm from the tip, went 92, 71, 141, 149 degrees as
-    # the surface was refined: a fold, not a curve, and the line seen along the horn).  The normal then is the axis the neighbours leave along, turned round, blended with the face normal by how one-sided the neighbours are -- the length
-    # of the mean of the unit vectors to them: 0 for a ring of them in a plane, 1 for all of them in one direction --, so that a point in a flat or round place is as it was
     for i in range(len(P)):
         if len(neighbours[i]) < 2:
             continue
@@ -1399,20 +1455,12 @@ def _morph(name, points, smooth, radius, faces):
     sphere =[bool(c.rounded) for c in ctrls]
     for i, c in enumerate(ctrls):
         if c.rounded:
-            # a sphere point: a rounded corner (the user, 2026-11-02: "I want it to straight up make a strong radius, just like it does in a profile", after a build whose cut was a fraction of the radius and
-            # went with the square of it).  The radius used is the radius itself -- the scale and the influence of the point are in it -- until it is a good part of the shortest edge at the point; the
-            # point is cut in along its normal by the depth a sphere of that radius cuts the corner of a box, and the edges that leave it leave it in the plane across the normal for the length of the radius
-            # (see `edge`), so that the corner is rounded where it is and the rest of the edge is the edge
             shortest = None
             for j in neighbours[i]:
                 d = ((P[i][0] - P[j][0]).square() + (P[i][1] - P[j][1]).square() + (P[i][2] - P[j][2]).square()).sqrt()
                 shortest = d if shortest is None else shortest.min(d)
             r = _val(c.radius_expr)
             used = r if shortest is None else _wrap(r).min(shortest * _SPHERE_LIMIT)
-            # (the ball that rounds the corner touches every face that meets there: its centre is r u behind the corner, u being the vector for which the outward unit normal m of each face has m . u = 1 -- solved
-            # over the faces as they are given: for the corner of a box that is u = (1, 1, 1) in the axes of its faces, whichever way a square is cut in triangles.  The normal of the point is the way of u, and the
-            # cut is r (|u| - 1) deep: r (sqrt(3) - 1) at the corner of a box, as it was, and more for a corner that has been pulled out into a wedge, which the constant of the box left a beak -- the user,
-            # 2026-11-04, of a morph_body with one point pulled out: "it is actually broken"; measured: the apex stopped 0.73 r short of the corner whatever the wedge)
             faces_here = [_unit(_face_normal(P, face)) for face in cage if i in face]
             if faces_here:
                 eps = _SPHERE_FACES_RIDGE
@@ -1428,7 +1476,6 @@ def _morph(name, points, smooth, radius, faces):
                 u2 = ((s01 * s12 - s02 * s11) * q0 + (s01 * s02 - s00 * s12) * q1 + (s00 * s11 - s01 * s01) * q2) / det
                 u_len = (u0 * u0 + u1 * u1 + u2 * u2).sqrt()
                 N[i] = (u0 / u_len, u1 / u_len, u2 / u_len)
-                # (the normal of a sphere point is the way its edges leave it, turned round: the mean of the unit vectors to its neighbours -- not the one the ball-touch condition gives, which for a point pulled far out of its body leaves the three edges in a sector of 76 degrees around it and one face with a corner of 284 degrees, and the patch of that face folds over the faces on both sides of its ridges.  Measured on his file: 63 pairs of crossing triangles along the horn with that normal, none with this one, and the tip exactly at the cut-in place.  For the corner of a box, whose three edges are its axes, the two are the same.  The user, 2026-11-04, H127, of a picture of the horn: "Your own image litearlly shows how trash it is, it even is intersecting in your image")
                 _mean = None
                 for j in neighbours[i]:
                     _e = _unit(_sub(P[j], P[i]))
@@ -1440,11 +1487,6 @@ def _morph(name, points, smooth, radius, faces):
             depth = used * depth_factor
             V.append(tuple(P[i][a] - N[i][a] * depth for a in range(3)))
             S.append(1.0)
-            # (A SPHERE POINT IS ROUND ABOUT ITS AXIS, NOT AN EXACT BALL -- the user, 2026-11-10: "it should be round and have infinite symmetry axis at the point, so sphere like. But the curvature does not need to be that of a perfect sphere"; an exact ball set on the surface
-            # stood out of it as a pimple with a dimple round its foot, at every radius, since a cap tighter than the surface it sits on cannot pass back into it without a concave neck.  The surface is the spline through the tip, rounder or tighter by its influence:
-            # HOW STRONGLY THE SURFACE LEAVES A SPHERE POINT: the corner of a box rounded by a ball much smaller than the edges that meet at it is a tight corner, and the faces round it stay flat only if the surface leaves the point less strongly -- sqrt(2 r / edge), 1 where the
-            # radius is half the edge, as for the eight sphere points of a cube, and never below _SPHERE_K_MIN -- measured: on a box of 40 x 30 x 20 with a sphere point of radius 5 the middles of the faces dipped 1.1, 2.0 and 3.0 toward it without it, within 0.6 with it.  Only for a
-            # blunt corner: a corner pulled out into a spike has the surface leave it as it does, or the spike is a thin cone: the strength comes in as the cut-in depth goes from 0.8 to 1.6 radii)
             if shortest is None:
                 K.append(1.0)
             else:
@@ -1461,9 +1503,10 @@ def _morph(name, points, smooth, radius, faces):
     def subdiv_tessellate(level, pieces=None):
         # (THE SURFACE AS THE LIMIT OF A CATMULL-CLARK SUBDIVISION THROUGH THE POINTS: the control points are fixed linear combinations of the points, the surface of them: (controls, vertices, triangles) as ribbon_tessellate gives them; None where it does not apply)
         sharp = frozenset(i for i in range(len(V)) if not S[i])
-        key = (tuple(tuple(f) for f in cage), sharp)
+        soft = _flat_edges(cage, [tuple(float(v) for v in c.pos) for c in ctrls]) | getattr(cage, 'level', frozenset())      # (flat where the points are, or never an edge: see MeshFaces)
+        key = (tuple(tuple(f) for f in cage), sharp, soft)
         if key not in _SUBDIV_CACHE:
-            _SUBDIV_CACHE[key] = _subdiv_topology(cage, sharp)
+            _SUBDIV_CACHE[key] = _subdiv_topology(cage, sharp, soft)
         topo = _SUBDIV_CACHE[key]
         if topo is None:
             raise ValueError('%s: the faces of this body do not make a closed surface (every edge of a face must belong to exactly two faces, every point to at least two edges): %r' % (name, cage))
@@ -1487,16 +1530,10 @@ def _morph(name, points, smooth, radius, faces):
             cr = _cross(ax, t)
             k_ = _dot(ax, t) / (cs + 1.0 + 1e-9)
             return tuple(t[a] * cs + cr[a] + ax[a] * k_ for a in range(3))
-        # 2. THE INFLUENCE AND THE ROTATION OF A SPLINE POINT, ADDED TO IT (the user, 2026-11-10: "the point control with influence and rotation"): the limit surface has a tangent plane at the point, which is the first harmonic of the edge points and the face points of its
-        # ring (see _first_harmonic); the rotation turns that plane (the normal is turned the way the gizmo turns a shape, the plane by the rotation that takes the normal to the turned one) and the influence multiplies its tangent vectors, how strongly the surface
-        # leaves the point.  The change goes into the edge points of the ring as a first harmonic whose response -- the limit tangent, the face points staying as they are -- is exactly the change asked for.  A point that says neither has nothing added: its first mesh is the one of the control points
         shifts = {}
         for i in range(nv_):
             c_ = ctrlsx[i]
             if not Sx[i]:
-                # THE INFLUENCE OF A CORNER (the user, 2026-11-10: "the last thing that you have to add is the influence for the corner points"; 2026-11-09: how far its edges are crisp): the sharp run of each edge that leaves a corner for a point that is not a corner ends at the point of
-                # the first mesh on that edge, which lies half way along it; the influence moves that point along the edge, K times as far from the corner -- a longer sharp run for more, a shorter one for less, 1 as it was.  The point at the other end of the edge has it
-                # among its ring, and is made exact after it, so it stays on the surface.  An edge between two corners is straight and sharp all along and has nothing to move
                 if isinstance(Kx[i], float) and Kx[i] == 1.0:
                     continue
                 for j in ring[i]:
@@ -1566,16 +1603,20 @@ def _morph(name, points, smooth, radius, faces):
 
     _t0 = time.perf_counter()
     _INFO['ctrls'], _INFO['cage'], _INFO['items'] = ctrls, cage, items
-    if _NUMERIC[0] and _FIELD_RUN[0]:
-        return subdiv_tessellate(_subdiv_levels_for(_field_segments(cage)))
     n_drawn = _drawn_segments(cage, any(sphere), _cage_turn([tuple(float(v) for v in c.pos) for c in ctrls], cage))
     top_level = _drawn_top(cage)
     pieces = _drawn_pieces(n_drawn, top_level)
-    drawn_controls, drawn_vertices, drawn_tris = subdiv_tessellate(min(top_level, 1 + int(math.ceil(math.log(max(pieces // 2, 1)) / math.log(2.0) - 1e-9))), pieces)
+    drawn_level = min(top_level, 1 + int(math.ceil(math.log(max(pieces // 2, 1)) / math.log(2.0) - 1e-9)))
+    # THE FIELD IS NEVER COARSER THAN THE DRAWING: it is what a boolean, a section and an export are made from, and it was cut into 4 to 16 pieces an edge while the drawing had up to 64 -- the facets of the field showed in every
+    # mesh of it.  The whole mesh of the subdivision at the level of the drawing has at least the pieces that are drawn
+    field_level = max(_subdiv_levels_for(_field_segments(cage)), drawn_level)
+    if _NUMERIC[0] and _FIELD_RUN[0]:
+        return subdiv_tessellate(field_level)
+    drawn_controls, drawn_vertices, drawn_tris = subdiv_tessellate(drawn_level, pieces)
     _t1 = time.perf_counter()
     if _NUMERIC[0]:
         return drawn_controls, drawn_vertices, drawn_tris
-    field_controls, field_vertices, field_tris = subdiv_tessellate(_subdiv_levels_for(_field_segments(cage)))
+    field_controls, field_vertices, field_tris = subdiv_tessellate(field_level)
     _t2 = time.perf_counter()
     field = _native_field(field_controls, field_vertices, field_tris)
     if os.environ.get('FIELDES_TIMING'):
@@ -1586,7 +1627,7 @@ def _morph(name, points, smooth, radius, faces):
 
 
 def morph_numbers(points, smooth=True, radius=0.0, faces=None, name='morph_body'):
-    ''' The drawn control points, the vertices and the triangles of a body of points, worked out on plain numbers (H164 step 1b): (controls, vertices, triangles) with every control point three floats --
+    ''' The drawn control points, the vertices and the triangles of a body of points, worked out on plain numbers: (controls, vertices, triangles) with every control point three floats --
     what the graph of expressions gives when it is evaluated at the numbers of the points.  The reference the native port is compared against '''
     _NUMERIC[0] = True
     try:
@@ -1641,7 +1682,7 @@ class TapeOut(object):
 
 
 def _morph_native(name, points, smooth, radius, faces):
-    """ H164 step 2 (the user, 2026-11-09: "ON SMALLER FILES IT SHOULD LEGIT TAKE NO TIME AT ALL"): the body made WITHOUT a graph of expression nodes.  The drawn patches are TRACED into a tape of plain operations
+    """ Step 2: the body made WITHOUT a graph of expression nodes.  The drawn patches are TRACED into a tape of plain operations
         (the viewport runs it at every step of a drag, see Shape::morphDirect) and the field's patches are worked out on numbers.  None when the body is a flat polyhedron, which the old way makes """
     from fieldes.stdlib import morph_num
     _INFO.clear()
@@ -1672,7 +1713,7 @@ def _morph_native(name, points, smooth, radius, faces):
 
 
 def morph_traced(points, smooth=True, radius=0.0, faces=None, name='morph_body'):
-    ''' H164 step 2: the same run as morph_numbers, but every operation is RECORDED into a tape (morph_num.Tape) whose leaves are the expressions of the points: (tape, inputs, controls, vertices, tris) with
+    ''' Step 2: the same run as morph_numbers, but every operation is RECORDED into a tape (morph_num.Tape) whose leaves are the expressions of the points: (tape, inputs, controls, vertices, tris) with
         `inputs` the expressions (one per input number) and `controls` the tape numbers of the three coordinates of each control point '''
     from fieldes.stdlib import morph_num
     tape = morph_num.Tape()
@@ -1690,8 +1731,7 @@ def morph_traced(points, smooth=True, radius=0.0, faces=None, name='morph_body')
 
 
 def _faces_of_the_script():
-    ''' The faces of the body that the call now running makes, from the script: the list `body_faces` above the line `body = morph_polyhedron(...)` (the user, 2026-11-02, "THIS SHOULD BE AN INTERNAL FUCKING
-        VARIABLE, BUT I DONT SEE ANY ADVANTAGE TO EXPOSING THIS AS A CALL": the faces are no argument of the call).  The name the result is stored under is read from the instruction after the call in the
+    ''' The faces of the body that the call now running makes, from the script: the list `body_faces` above the line `body = morph_polyhedron(...)`.  The name the result is stored under is read from the instruction after the call in the
         script's own code; None when the call is not stored under a name, or there is no such list -- the faces are then made of the points '''
     try:
         import dis
@@ -1722,7 +1762,7 @@ def _faces_of_the_script():
         return None
 
 
-def morph_polyhedron(points, smooth=False, radius=0, *, position=None, _faces=None):
+def morph_polyhedron(points, smooth=False, radius=0, *, position=None, low_poly=False, _faces=None):
     ''' A body made of points -- the 3D equivalent of `profile`: four points or more (not all in one plane), joined by flat faces, with a sharp corner at each point.  The faces are those of the convex
         hull of the points (the eight points of a cube, in the order x changes fastest, then y, then z, have its six squares) unless the script has a list of faces named after the body --
         `body_faces = [(0, 2, 3, 1), ...]` above `body = morph_polyhedron(...)`, three or four point numbers each, counterclockwise seen from outside --, which the program writes when the faces are not
@@ -1730,16 +1770,22 @@ def morph_polyhedron(points, smooth=False, radius=0, *, position=None, _faces=No
         not say (point(..., smooth=True) is a spline point: the surface goes through it and is smooth there; smooth=False, a corner: the default); `radius` is what a corner is that does not say, 0 (a sharp
         corner) by default; point(..., radius=r) is a sphere point: a corner rounded by about a sphere of radius r.  See the module.  With the points at the corners of a box it is that box; made of corners
         only it is exactly the polyhedron of its faces.  `position` (x, y, z) is where the body is: the middle of the box of its points.  The body is made of its points, so the number adds no move of
-        its own: FielDes keeps the two in step -- a number typed in the code moves every point by the difference, a point or the whole body dragged writes the number again '''
-    return _morph('morph_polyhedron', points, smooth, radius, _faces if _faces is not None else _faces_of_the_script())
+        its own: FielDes keeps the two in step -- a number typed in the code moves every point by the difference, a point or the whole body dragged writes the number again.  `low_poly=True`
+        makes every point an edge point and keeps it one: `smooth` and `radius` are not read, and the double click on a point does not change its type '''
+    faces = _faces if _faces is not None else _faces_of_the_script()
+    with C.low_poly_points(low_poly):
+        return _morph('morph_polyhedron', points, False if low_poly else smooth, 0 if low_poly else radius, faces)
 
 
-def morph_body(points, smooth=True, radius=0, *, position=None, _faces=None):
+def morph_body(points, smooth=True, radius=0, *, position=None, low_poly=False, _faces=None):
     ''' The same body as `morph_polyhedron` (four points or more, the faces made of the points unless the script has the list `body_faces` above the call), with a spline point at each point (a rounded body whose surface
         goes through its points, as the line of a spline goes through its points); `smooth=False` makes every point a corner that does not say otherwise, point(..., smooth=False) makes that one a corner, and
         point(..., radius=r) a sphere point.  Press its surface and drag to put a point there.  `position` (x, y, z) is where the body is: the middle of the box of its points; a number typed in the code
-        moves every point by the difference, and a point or the whole body dragged writes the number again.  See the module '''
-    return _morph('morph_body', points, smooth, radius, _faces if _faces is not None else _faces_of_the_script())
+        moves every point by the difference, and a point or the whole body dragged writes the number again.  `low_poly=True` makes every point an edge point and keeps it one -- the body
+        is then the same as `morph_polyhedron(...)`: `smooth` and `radius` are not read, and the double click on a point does not change its type.  See the module '''
+    faces = _faces if _faces is not None else _faces_of_the_script()
+    with C.low_poly_points(low_poly):
+        return _morph('morph_body', points, False if low_poly else smooth, 0 if low_poly else radius, faces)
 
 
 for _fn in (morph_polyhedron, morph_body):
@@ -1750,8 +1796,6 @@ for _fn in (morph_polyhedron, morph_body):
     _fn._makes = 'solid'
     _fn._makes_no_gizmo = True
 
-# ---- a measurement for the lag after a point is added to a morph body (H68c): with FIELDES_TIMING set (a test window's launcher sets it, the program as the user starts it does not) each stage that takes more
-# than 20 ms writes a line of the window's log with the clock the automation lines use
 import os as _os
 if _os.environ.get('FIELDES_TIMING'):
     import functools as _ft

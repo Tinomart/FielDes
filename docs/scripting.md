@@ -321,17 +321,17 @@ twisted
 ## Your own functions: custom blocks
 
 A function of your own that is there in every script — without importing it — is a **block**: put it in a `.py` file of the blocks
-folder (Settings → Show the blocks folder). See [Custom blocks](blocks.md). (A function you need in one script only is an ordinary
+folder (Settings → Blocks folder). See [Custom blocks](blocks.md). (A function you need in one script only is an ordinary
 function of that script, or a module next to it: `from bracket import make_bracket`.)
 
 ## Units
 
 Everything is millimetres, except where the function says otherwise. A STEP file's own units are
-converted on import (`units='mm'` by default); STL/OBJ/PLY files that do not say what their numbers mean are read in the length unit of **Settings → Units**
+converted on import (`units='mm'` by default); STL/OBJ/PLY/OFF files that do not say what their numbers mean are read in the length unit of **Settings → Units**
 (millimetres by default; `file_units=` says another); analyses use N, mm and MPa, and thermal analyses W, mm and °C.
 
 **Settings → Units** chooses the units numbers are *shown* in -- length (mm, cm, m, in, ft, µm), force (N, kN, lbf, kgf), stress and pressure (MPa, GPa, kPa, Pa, bar, psi, ksi), mass (kg, g, t, lb)
-and temperature (°C, K, °F) -- on the ruler, the cards and colour bars of results, the value under the cursor and the work plane, and the length unit **mesh files are written in** (`export_mesh(..., unit='in')`
+and temperature (°C, K, °F) -- on the ruler, the cards and colour bars of results, the value under the cursor, the work plane and the section view, and the length unit **mesh files are written in** (`export_mesh(..., unit='in')`
 overrides it). The script itself, and the solvers, always work in mm, N, MPa, kg and °C, so a script means the same on every machine; `fieldes.units` converts between them
 (`units.convert(25.4, 'mm')` is `(1.0, 'in')` while inches are chosen).
 

@@ -45,6 +45,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QOpenGLWidget>
 #include <QSaveFile>
 #include <QStandardPaths>
 
@@ -85,6 +86,7 @@ static libfive::Tree optimizedTimed(const libfive::Tree& t)
 Shape::Shape(const libfive::Tree& t,
              std::map<libfive::Tree::Id, float> vars)
     : tree(t), built_tree(t), vars(vars),
+      m_given(t),
       vert_vbo(QOpenGLBuffer::VertexBuffer),
       tri_vbo(QOpenGLBuffer::IndexBuffer)
 {
@@ -103,11 +105,6 @@ Shape::Shape(const libfive::Tree& t,
             this, &Shape::onFutureFinished);
 }
 
-// A field that is not negative anywhere (the field of a surface: zero on the sheet, the distance to it elsewhere) has no inside to find the sheet by.  It is drawn by its zero set all the same:
-// the thin shell that is within a cell of the sheet is meshed, as any body is, and every vertex of it is carried onto the sheet along the field's own gradient.  What comes of it is the sheet
-// A part that is placed turned is meshed in its own frame, so that its mesh does not depend on how it stands (the user, 2026-11-04: "the meshing does not follow the direction of the body either, so they body is
-// meshes differently when it is rotated. That should not be the case ever."): the field the mesher sees is the placed field taken through the part's own placement, which gives the part as it was made, upright and
-// at its own size, and the finished mesh is carried into the world by the same placement.  Where the part is not turned, nothing changes
 static libfive::Tree inFrame(const libfive::Tree& t, const QMatrix4x4& M)
 {
     auto row = [&](int r) {
@@ -137,21 +134,14 @@ static libfive::Region<3> localRegion(const libfive::Region<3>& region, const QM
     return out;
 }
 
-// The region a turned part is meshed over, made so that its cells are the cells the same part has upright (the user, 2026-11-04, H146, "When you rotate an object ... its resolution changes"): the mesher
-// cuts a region into halves until a cell is no bigger than the feature size, so its cell is the side of the region over a power of two -- and the region of a turned part in its own frame is the
-// world's region turned, a bigger box, whose cell comes out on another power of two (the same cylinder had 47738 points of its surface upright and 29468 turned).  The cell of the world's region is
-// taken (`refSide` over the power of two that gets it below `minFeature`), and the region is a cube round the box, of that cell times a power of two, so the mesher ends on the same cell
 static libfive::Region<3> sameCellRegion(const libfive::Region<3>& local, double refSide, double minFeature)
 {
-    // (the cell is `minFeature` itself, whatever the scene's region is -- the user, 2026-11-04, H146, after the first try went the other way when the region grew with the turn: "It should just be
-    // dependent on the [part], so it measures the same value for the geometries, no matter the rotation".  The side of the cube is `minFeature` times a power of two, so the mesher ends on a cell of
-    // exactly `minFeature`; `refSide` is no longer used)
     (void)refSide;
     if (!(minFeature > 0)) return local;
-    const double need = double((local.upper - local.lower).maxCoeff());
+    const double need = double((local.upper - local.lower).maxCoeff()) + minFeature;          // (a cell to spare: the cube is set off the box's centre below)
     const int k = std::max(0, int(std::ceil(std::log2(std::max(need, minFeature) / minFeature) - 1e-9)));
     const double side = minFeature * std::ldexp(1.0, k);
-    const Eigen::Vector3d c = 0.5 * (local.lower + local.upper);
+    const Eigen::Vector3d c = (0.5 * (local.lower + local.upper)).matrix() + minFeature * Eigen::Vector3d(0.0005176, 0.0006340, 0.0007320);          // (the region's corners are arrays)
     libfive::Region<3> out = local;
     out.lower = c - Eigen::Vector3d::Constant(0.5 * side);
     out.upper = c + Eigen::Vector3d::Constant(0.5 * side);
@@ -166,6 +156,23 @@ static void intoWorld(std::unique_ptr<libfive::Mesh>& m, const QMatrix4x4& M)
         const QVector3D w = M.map(QVector3D(v.x(), v.y(), v.z()));
         v = Eigen::Vector3f(w.x(), w.y(), w.z());
     }
+}
+
+using Painted = decltype(libfive::BRepSettings::painted);
+static Painted paintedInFrame(const Painted& world, const QMatrix4x4& M)
+{
+    if (!world) return world;
+    return [world, M](unsigned worker, const float* xyz, size_t n, float* out) {
+        std::vector<float> at(3 * n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            const QVector3D p = M.map(QVector3D(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]));
+            at[3 * i] = p.x();
+            at[3 * i + 1] = p.y();
+            at[3 * i + 2] = p.z();
+        }
+        world(worker, at.data(), n, out);
+    };
 }
 
 bool Shape::ownFrame(QMatrix4x4& M) const
@@ -194,7 +201,10 @@ std::unique_ptr<libfive::Mesh> Shape::renderInOwnFrame(const libfive::Region<3>&
     ev.reserve(8);
     for (unsigned i = 0; i < 8; ++i) ev.emplace_back(local, vars);
     const double refLocal = double((region.upper - region.lower).maxCoeff()) / std::cbrt(std::fabs(double(M.determinant())));
+    const Painted painted = mesh_settings.painted;
+    mesh_settings.painted = paintedInFrame(painted, M);
     auto m = libfive::Mesh::render(ev.data(), sameCellRegion(localRegion(region, Mi), refLocal, double(mesh_settings.min_feature)), mesh_settings);
+    mesh_settings.painted = painted;
     mesh_settings.min_feature = savedFeature;
     intoWorld(m, M);
     return m;
@@ -211,7 +221,10 @@ std::unique_ptr<libfive::Mesh> Shape::unsignedMesh(const libfive::Region<3>& reg
     const libfive::Tree T = inFrame(tree, M);
     const libfive::Tree F = m_facing.is_valid() ? inFrame(m_facing, M) : m_facing;
     const double refLocal = double((region.upper - region.lower).maxCoeff()) / std::cbrt(std::fabs(double(M.determinant())));
+    const Painted painted = mesh_settings.painted;
+    mesh_settings.painted = paintedInFrame(painted, M);
     auto m = unsignedMeshWith(sameCellRegion(localRegion(region, Mi), refLocal, double(mesh_settings.min_feature)), T, F, mesh_settings);
+    mesh_settings.painted = painted;
     mesh_settings.min_feature = savedFeature;
     intoWorld(m, M);
     return m;
@@ -220,9 +233,6 @@ std::unique_ptr<libfive::Mesh> Shape::unsignedMesh(const libfive::Region<3>& reg
 std::unique_ptr<libfive::Mesh> Shape::unsignedMeshWith(const libfive::Region<3>& region, const libfive::Tree& T, const libfive::Tree& F, const libfive::BRepSettings& settings)
 {
     ensureField();
-    // (the field is the distance to the sheet only where the sheet is flat: where it is steep -- a wave of a big amplitude -- the field grows |grad| times faster than the distance, so a shell cut at a fixed
-    // value of it is |grad| times thinner in space, its two layers fall in one cell and the sheet tears into strips (measured: a wave of amplitude 6 and period 10, drawn in strips with gaps, and the same after
-    // a handle drag, the user, 2026-11-04).  The steepest |grad| found at a spread of places of the region thickens the cut by that much, so the shell is as thick in space on a steep sheet as on a flat one)
     float steep = 1.0f;
     {
         libfive::JacobianEvaluator probe(T, vars);
@@ -268,9 +278,6 @@ std::unique_ptr<libfive::Mesh> Shape::unsignedMeshWith(const libfive::Region<3>&
     const size_t N = m->verts.size();
     if (F.is_valid())
     {
-        // The layer is said by the sheet's own signed field: a vertex of the shell is on the side of the sheet where that field is positive or where it is negative, and the layer that is drawn is the positive one --
-        // every triangle with its three corners there.  A triangle across the rim has corners on both sides and goes with the other layer.  Nothing is joined into pieces and no piece is dropped, so the sheet cannot
-        // lose a part of itself, and what is left of the mesh is never both layers (the user, 2026-11-04: "the rendering is so unstable that it often just disappears or doesnt render its parts")
         libfive::JacobianEvaluator jf(F, vars);
         std::vector<char> positive(N, 0);
         for (size_t i = 0; i < N; ++i)
@@ -361,6 +368,14 @@ Shape::~Shape()
     {
         mesh_future.waitForFinished();
     }
+    // (a shape that goes frees what it holds on the graphics card, with the context of the view it is a child of: without it its textures stayed there after every run.  When the view itself goes, it has
+    // freed its shapes already, and by then the parent is no widget any more)
+    if (auto view = qobject_cast<QOpenGLWidget*>(parent()))
+    {
+        view->makeCurrent();
+        freeGL();
+        view->doneCurrent();
+    }
 }
 
 void Shape::setColorField(const libfive::Tree& field, float lo, float hi, bool autoRange,
@@ -402,7 +417,7 @@ void Shape::setMarkers(std::vector<QVector3D> points)
     marker_key = m_markers.empty() ? QString() : QString("|dots %1 %2").arg(m_markers.size()).arg(h, 0, 16);
 }
 
-void Shape::setRenderHint(QVector3D lo, QVector3D hi, float res, float side, float scene_res)
+void Shape::setRenderHint(QVector3D lo, QVector3D hi, float res, float side, float scene_res, bool own)
 {
     has_hint = res > 0 && side > 0 && scene_res > 0;
     hint_lo = lo;
@@ -410,6 +425,7 @@ void Shape::setRenderHint(QVector3D lo, QVector3D hi, float res, float side, flo
     hint_res = res;
     hint_side = side;
     hint_scene_res = scene_res;
+    hint_own = own && has_hint;
 }
 
 void Shape::setExactMesh(std::shared_ptr<const ExactMesh> mesh, const double* matrix)
@@ -520,8 +536,6 @@ std::unique_ptr<libfive::Mesh> Shape::exactMeshOf(const ExactMesh& E, const doub
 
 bool Shape::hasGizmo() const
 {
-    // A point that is locked to its body -- a corner, a point of an edge -- cannot be moved, but its influence is locked to nothing: the ring that drags it is the gizmo it has (the user, 2026-10-28:
-    // "the point is locked to the corner, but the influence is not and thus the influence gizmo should appear")
     const bool ringOfLocked = m_locked && m_isPoint && m_gizmo.present && m_gizmo.influence && vars.count(m_gizmo.influence);
     if ((m_locked && !ringOfLocked) || !m_gizmo.present || m_gizmo.hidden || (m_gizmo.dotOnly && !m_activeCopy) || m_gizmo.mode == Gizmo::NEVER) return false;
     if (m_gizmo.mode == Gizmo::CLICK && !isSelected()) return false;
@@ -539,6 +553,7 @@ bool Shape::hasGizmo() const
 
 bool Shape::dotPosition(QVector3D& p) const
 {
+    if (offScreen()) return false;
     if (m_gizmo.present)
     {
         p = gizmoPivot();
@@ -580,21 +595,38 @@ QVector3D Shape::carriedPivotOf(const Gizmo& g) const
     for (int a = 0; a < 3; ++a)
     {
         const auto it = g.move[a] ? vars.find(g.move[a]) : vars.end();
-        move[a] = it != vars.end() ? it->second : 0.0f;
+        move[a] = it != vars.end() ? it->second : g.moveAt[a];
     }
     return g.about + move;
 }
 
 QVector3D Shape::carriedPivot() const
 {
+    return carriedPivotIn(vars);
+}
+
+QVector3D Shape::ownPivot() const
+{
+    QVector3D lo(mesh_bounds.lower.x(), mesh_bounds.lower.y(), mesh_bounds.lower.z()), hi(mesh_bounds.upper.x(), mesh_bounds.upper.y(), mesh_bounds.upper.z());
+    if (!mesh || (lo == hi && !meshBox(lo, hi))) return carriedPivot();
+    return 0.5f * (lo + hi) + (carriedPivot() - m_meshCarried);
+}
+
+QVector3D Shape::carriedPivotIn(const std::map<libfive::Tree::Id, float>& values) const
+{
     QVector3D lo, hi;
     bool first = true;
     for (const Gizmo& g : m_carried)
     {
         bool moves = false;
-        for (int a = 0; a < 3; ++a) moves = moves || (g.move[a] && vars.count(g.move[a]));
+        for (int a = 0; a < 3; ++a) moves = moves || (g.move[a] && values.count(g.move[a]));
         if (!moves) continue;
-        const QVector3D P = carriedPivotOf(g);
+        QVector3D P = g.about;
+        for (int a = 0; a < 3; ++a)
+        {
+            const auto it = g.move[a] ? values.find(g.move[a]) : values.end();
+            P[a] += it != values.end() ? it->second : g.moveAt[a];
+        }
         lo = first ? P : QVector3D(std::min(lo.x(), P.x()), std::min(lo.y(), P.y()), std::min(lo.z(), P.z()));
         hi = first ? P : QVector3D(std::max(hi.x(), P.x()), std::max(hi.y(), P.y()), std::max(hi.z(), P.z()));
         first = false;
@@ -733,6 +765,90 @@ bool Shape::controlNumbersOf(const std::vector<ControlPoint>& points, bool face,
     return true;
 }
 
+QVector3D Shape::meshCornerFile(int k, bool run) const
+{
+    const MeshCorner& c = m_meshCorners[size_t(k)];
+    const std::map<int, QVector3D>& held = run ? m_runCornerHeld : m_cornerHeld;
+    const auto h = held.find(k);
+    if (h != held.end()) return h->second;
+    QVector3D p = c.at;
+    for (int a = 0; a < 3; ++a)
+    {
+        const auto it = c.var[a] ? vars.find(c.var[a]) : vars.end();
+        if (it != vars.end()) p[a] = it->second;
+    }
+    return p;
+}
+
+bool Shape::meshCornersMoved() const
+{
+    if (!m_cornerHeld.empty()) return true;
+    for (const MeshCorner& c : m_meshCorners)
+        for (int a = 0; a < 3; ++a)
+        {
+            const auto it = c.var[a] ? vars.find(c.var[a]) : vars.end();
+            if (it != vars.end() && std::fabs(it->second - c.made[a]) > 1e-6f * (1.0f + std::fabs(c.made[a]))) return true;
+        }
+    return false;
+}
+
+void Shape::holdCorners(const std::map<int, QVector3D>& moved)
+{
+    for (const auto& kv : moved)
+        if (kv.first >= 0 && kv.first < int(m_meshCorners.size())) m_cornerHeld[kv.first] = kv.second;
+    const bool preview = cornerPreviewOk();
+    if (!hasMorph() && !preview) return;
+    if ((preview && running) || target_div != default_div) mesh_settings.cancel.store(true);          // (the quick picture of a plain import takes the place of a final render that is on its way: the run of the release makes that one again)
+    startRender(RenderSettings { m_last_settings, MESH_DIV_NEW_VARS, m_last_alg });
+}
+
+bool Shape::holdsCornersOneToOne() const
+{
+    if (m_meshCorners.empty() || !hasMorph()) return false;
+    const size_t controls = m_morph_tape_out.empty() ? m_morph_controls.size() / 3 : m_morph_tape_out.size() / 3;
+    return controls == m_meshCorners.size();
+}
+
+bool Shape::canHoldCorners() const
+{
+    return holdsCornersOneToOne() || cornerPreviewOk();
+}
+
+void Shape::setMeshFaces(std::vector<uint32_t> triangles)
+{
+    m_meshFaceTris = std::move(triangles);
+    m_previewFacesOk = !m_meshFaceTris.empty() && !m_meshCorners.empty();
+    for (size_t k = 0; m_previewFacesOk && k < m_meshCorners.size(); ++k)
+        if (!m_meshCorners[k].shown) m_previewFacesOk = false;          // (a corner that is a point() of the script has its own place: the plain faces do not know it)
+    for (size_t i = 0; m_previewFacesOk && i < m_meshFaceTris.size(); ++i)
+        if (m_meshFaceTris[i] >= m_meshCorners.size()) m_previewFacesOk = false;
+}
+
+QString Shape::cornerHoldWhy() const
+{
+    const size_t controls = m_morph_tape_out.empty() ? m_morph_controls.size() / 3 : m_morph_tape_out.size() / 3;
+    return QString("corners %1, quick-only %2, has morph %3 (controls %4, tape %5, recipe %6, triangles %7), controls per corner %8, held %9")
+        .arg(m_meshCorners.size()).arg(0).arg(hasMorph() ? 1 : 0).arg(m_morph_controls.size()).arg(m_morph_tape_out.size())
+        .arg(m_morph_recipe_start.size()).arg(m_morph_triangles.size()).arg(controls == m_meshCorners.size() ? "equal" : "unequal").arg(m_cornerHeld.size());
+}
+
+QVector3D Shape::meshCornerAt(int k) const
+{
+    QVector3D p;
+    bool live = false;
+    if (k >= 0 && k < int(m_meshCorners.size()) && canHoldCorners())
+    {
+        std::lock_guard<std::mutex> lock(m_morph_mutex);
+        if (m_morph_at.size() == m_meshCorners.size())
+        {
+            p = m_morph_at[size_t(k)];
+            live = true;
+        }
+    }
+    if (!live) p = m_meshFrame.map(meshCornerFile(k));
+    return m_previewShown ? m_previewXform.map(p) : p;
+}
+
 libfive::Tree::Id Shape::soleVarOf(const libfive::Tree& expression)
 {
     libfive::Tree::Id found = nullptr;
@@ -747,6 +863,16 @@ libfive::Tree::Id Shape::soleVarOf(const libfive::Tree& expression)
         }
     }
     return count == 1 ? found : nullptr;
+}
+
+static void pullPositive(double frame[9])
+{
+    const Eigen::Vector3d u(frame[3], frame[4], frame[5]), v(frame[6], frame[7], frame[8]);
+    const Eigen::Vector3d n = u.cross(v);
+    int k = 2;
+    if (std::abs(n.y()) > std::abs(n[k]) + 1e-9) k = 1;
+    if (std::abs(n.x()) > std::abs(n[k]) + 1e-9) k = 0;
+    if (n[k] < 0) for (int a = 0; a < 3; ++a) frame[6 + a] = -frame[6 + a];
 }
 
 void Shape::setPrism(std::vector<ControlPoint> points, bool smoothDefault, libfive::Tree a, libfive::Tree b, std::vector<std::pair<libfive::Tree::Id, float>> guard)
@@ -788,6 +914,7 @@ bool Shape::prismWallAt(const QVector3D& press, PrismWall& out) const
     for (const auto& c : cs) where.push_back(c.pos);
     double frame[9];
     if (!libfive::pointshapes::planeOf(where, frame)) return false;
+    pullPositive(frame);
     const Eigen::Vector3d o(frame[0], frame[1], frame[2]), u(frame[3], frame[4], frame[5]), w(frame[6], frame[7], frame[8]);
     const Eigen::Vector3d n = u.cross(w).normalized();
     const Eigen::Vector3d p(press.x(), press.y(), press.z());
@@ -839,10 +966,6 @@ bool Shape::prismWallAt(const QVector3D& press, PrismWall& out) const
 
 bool Shape::prismEndAt(const QVector3D& press, PrismWall& out, bool needNumber) const
 {
-    // The END FACE of the prism that a press is on, for pulling its length (the user, E1: "the handles to drag the extrusion just straight up dont work").  The field of an extrusion of a profile of
-    // points is a mesh with a and b baked in, so the general pull of a surface has no number to follow (the kernel gives a mesh no slope along a variable); the end is pulled by its own number as a wall
-    // is: the face moves along the normal of the plane of the profile, and a (or b) changes by exactly that move.  False where the press is not on an end, or where that end is not a number of its
-    // own (a number or an expression in the call): the pull of a surface is what is left then
     std::vector<libfive::pointshapes::Control> cs;
     double a = 0, b = 0;
     if (!prismNow(vars, cs, a, b)) return false;
@@ -850,6 +973,7 @@ bool Shape::prismEndAt(const QVector3D& press, PrismWall& out, bool needNumber) 
     for (const auto& c : cs) where.push_back(c.pos);
     double frame[9];
     if (!libfive::pointshapes::planeOf(where, frame)) return false;
+    pullPositive(frame);
     const Eigen::Vector3d o(frame[0], frame[1], frame[2]), u(frame[3], frame[4], frame[5]), w(frame[6], frame[7], frame[8]);
     const Eigen::Vector3d n = u.cross(w).normalized();
     const double height = n.dot(Eigen::Vector3d(press.x(), press.y(), press.z()) - o);
@@ -896,12 +1020,79 @@ void Shape::setSweep(std::vector<ControlPoint> profile, bool profileDefault, std
     }
 }
 
+// The widest circle that fits inside the closed outline `poly` (in the plane): its radius and middle -- found on a grid over the box of the outline, then narrowed in on.  profile.py's
+// _inscribed does the same on the same outline, so that the picture and the field move an outline by the same amount
+static void inscribedCircle(const std::vector<Eigen::Vector2d>& poly, double& radius, Eigen::Vector2d& middle)
+{
+    radius = 0;
+    middle = Eigen::Vector2d::Zero();
+    const size_t n = poly.size();
+    if (n < 3) return;
+    double lox = 1e300, hix = -1e300, loy = 1e300, hiy = -1e300;
+    for (const auto& p : poly)
+    {
+        lox = std::min(lox, p.x());
+        hix = std::max(hix, p.x());
+        loy = std::min(loy, p.y());
+        hiy = std::max(hiy, p.y());
+    }
+    const auto depth = [&](double x, double y) {
+        bool inside = false;
+        double best = 1e300;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const Eigen::Vector2d& a = poly[i];
+            const Eigen::Vector2d& b = poly[(i + 1) % n];
+            if ((a.y() > y) != (b.y() > y) && x < a.x() + (y - a.y()) * (b.x() - a.x()) / (b.y() - a.y())) inside = !inside;
+            const double dx = b.x() - a.x(), dy = b.y() - a.y(), l2 = dx * dx + dy * dy;
+            const double t = l2 > 0 ? std::max(0.0, std::min(1.0, ((x - a.x()) * dx + (y - a.y()) * dy) / l2)) : 0.0;
+            const double px = a.x() + t * dx - x, py = a.y() + t * dy - y;
+            best = std::min(best, px * px + py * py);
+        }
+        return inside ? std::sqrt(best) : -std::sqrt(best);
+    };
+    double bx = 0.5 * (lox + hix), by = 0.5 * (loy + hiy), bd = depth(bx, by);
+    const int cells = 24;
+    const double sx = (hix - lox) / cells, sy = (hiy - loy) / cells;
+    for (int i = 0; i < cells; ++i)
+    {
+        for (int j = 0; j < cells; ++j)
+        {
+            const double x = lox + (i + 0.5) * sx, y = loy + (j + 0.5) * sy, d = depth(x, y);
+            if (d > bd) { bd = d; bx = x; by = y; }
+        }
+    }
+    double wx = sx, wy = sy;
+    for (int round = 0; round < 6; ++round)
+    {
+        const double cx = bx, cy = by;
+        for (int i = -2; i <= 2; ++i)
+        {
+            for (int j = -2; j <= 2; ++j)
+            {
+                const double x = cx + i * wx * 0.5, y = cy + j * wy * 0.5, d = depth(x, y);
+                if (d > bd) { bd = d; bx = x; by = y; }
+            }
+        }
+        wx *= 0.5;
+        wy *= 0.5;
+    }
+    if (bd > 0)
+    {
+        radius = bd;
+        middle = Eigen::Vector2d(bx, by);
+    }
+}
+
 struct Shape::SweepNumbers
 {
     std::vector<libfive::pointshapes::Control> profile, path;
     bool profileDefault = false, pathDefault = false, closed = false, placed = false, free = false, plain = false;          // (plain: the profile carried along the path, nothing taken out -- what the viewport draws; the field gets the cleaned mesh)
+    bool offset = false;                                                    // (a thickness moves the outline in or out by an offset, not scales it: see Shape::sweepMesh, and profile.py)
+    bool roundStart = false, roundEnd = false;                              // (a dome at that end of an open path, in place of the flat face: `ends=` of path_extrude)
     double twist = 0;                                                       // (degrees)
     int steps = 14;                                                         // (the pieces a piece of a curve is cut in, for the outline and the path: follows the scene's resolution, see curveSteps)
+    int ringSteps = 0;                                                      // (the pieces a piece of the OUTLINE alone is cut in; 0: `steps`.  The field of a sweep is made finer than the picture on the outline: see kFieldOutlineSteps)
     Eigen::Vector3d about = Eigen::Vector3d::Zero(), move = Eigen::Vector3d::Zero(), rotate = Eigen::Vector3d::Zero(), scale = Eigen::Vector3d::Ones();
 };
 
@@ -921,6 +1112,9 @@ bool Shape::sweepNow(const std::map<libfive::Tree::Id, float>& v, SweepNumbers& 
     out.pathDefault = m_sweep_path_default;
     out.closed = m_sweep_closed;
     out.free = m_sweep_free;
+    out.offset = m_sweep_offset;
+    out.roundStart = m_sweep_round_start;
+    out.roundEnd = m_sweep_round_end;
     out.twist = evalConstant(m_sweep_twist, v);
     if (!std::isfinite(out.twist)) return false;
     out.placed = m_sweep_placed;
@@ -960,10 +1154,6 @@ void Shape::setMorph(std::vector<libfive::Tree> controls, std::vector<uint32_t> 
 
 namespace
 {
-// The numbers of the control points of a body of points, worked out DIRECTLY (H68, the user, 2026-11-02: "Also dragging Points out of the side STILL LAGS THE ENTIRE PROGRAM ... FIX THAT. IT IS VERY IMPORTANT"):
-// the expressions of all the control points are walked once (every distinct node once, leaves to root) into a list of plain operations, and a step of a drag runs through that list with the numbers of the
-// variables.  What was done before -- ONE tree, the sum over k of hat(x - k) times number k, read in batches of the evaluator's width -- ran through the WHOLE tape for each batch, so that the cost of a step went
-// with the square of the number of control points.
 struct MorphPlan
 {
     struct Node
@@ -977,12 +1167,9 @@ struct MorphPlan
     std::vector<std::pair<int, libfive::Tree::Id>> vars;       // (the node of each variable, and its id)
     std::vector<int> output;                                   // (the node of each number of the control points: three to a control point)
     std::vector<double> value;
-    std::vector<double> tape;                                  // (H164: the value of each operation of the tape)
+    std::vector<double> tape;
 };
 
-// The nodes of the expression `root` that are not in `slot` yet, leaves first, each once.  The walk goes only into nodes that are new, so the part that the expressions of many control points have in common
-// is entered once in all and not once for each of them: `root.walk()` for each of 432 control points of a smooth body went over its 42 000 nodes again and again and took about 600 ms (the log of the window:
-// "direct reading: 41490 operations for 1296 numbers" and the body drawn 615 ms into the level; the user, 2026-11-02, H70).  False for an operation the direct reading does not do
 bool newNodes(const libfive::Tree& root, const std::unordered_map<const void*, int>& slot, std::vector<const libfive::Tree::Data*>& order)
 {
     namespace Op = libfive::Opcode;
@@ -1121,7 +1308,6 @@ bool Shape::morphDirect(const std::map<libfive::Tree::Id, float>& v, std::vector
     }
     if (!m_morph_tape_out.empty())
     {
-        // (H164: the numbers just worked out are the INPUTS of the tape -- the numbers of the points --; the control points are made from them by the tape's plain operations)
         const size_t ops = m_morph_tape_op.size();
         if (plan.tape.size() != ops) plan.tape.assign(ops, 0.0);
         double* t = plan.tape.data();
@@ -1178,13 +1364,11 @@ bool Shape::morphNow(const std::map<libfive::Tree::Id, float>& v, std::vector<Ei
         // of the evaluator's width.  What was done before -- an evaluator for each number, built and zeroed again at each step -- cost 425 to 620 ms for a body of eight spline points.
         std::lock_guard<std::mutex> lock(m_morph_mutex);
         const bool direct = morphDirect(v, at);
-        if (!direct && !m_morph_tape_out.empty()) return false;      // (H164: a body made on a tape has no graph for the evaluator below)
+        if (!direct && !m_morph_tape_out.empty()) return false;
         if (!direct)
         {
         using Evaluator = libfive::ArrayEvaluator;
         int changedNumbers = 0;                 // (how many numbers this step told the evaluator: with FIELDES_TIMING it is printed, to see whether the ring of an influence is among them)
-        // (the evaluator is made again only when a number that the control points are made of was not told to it -- not whenever the map has another size: the map of a drag can hold numbers of other things,
-        // and a first step that made the evaluator again cost 200 to 770 ms, measured in the timing logs of the window runs: the lag at the start of a drag, the user, 2026-11-02, H56)
         bool remake = !m_morph_eval;
         if (!remake)
         {
@@ -1243,6 +1427,18 @@ bool Shape::morphNow(const std::map<libfive::Tree::Id, float>& v, std::vector<Ei
         }
         }       // (the evaluator above reads them only when the direct reading could not)
     }
+    if (!m_runCornerHeld.empty() && at.size() == m_meshCorners.size())
+        for (const auto& kv : m_runCornerHeld)
+        {
+            if (kv.first < 0 || kv.first >= int(at.size())) continue;
+            const QVector3D p = m_meshFrame.map(kv.second);
+            at[size_t(kv.first)] = Eigen::Vector3d(double(p.x()), double(p.y()), double(p.z()));
+        }
+    {
+        std::lock_guard<std::mutex> lock(m_morph_mutex);
+        m_morph_at.resize(at.size());
+        for (size_t k = 0; k < at.size(); ++k) m_morph_at[k] = QVector3D(float(at[k].x()), float(at[k].y()), float(at[k].z()));
+    }
     const size_t count = m_morph_recipe_start.size() - 1;
     out.resize(count);
     for (size_t i = 0; i < count; ++i)
@@ -1287,23 +1483,14 @@ bool Shape::drawnFromNumbers() const
     return false;
 }
 
-// How many pieces a piece of a curve is cut in when a shape is drawn from the numbers of its points (the sweep, the prism): 14 at the scene's resolution 10, in proportion to it -- so that the resolution
-// says how fine they are drawn, as it does for a shape that is meshed from its field, and as it does for a body of points (the user, 2026-11-02: "The path extrude ALSO DOES NOT REACT TO THE RESOLUTION",
-// "you should have inferred that when you fixed it for morph shapes that that applies TO EVERYTHING").  At least 6, at most 40
 static int curveSteps(double sceneResolution)
 {
     if (!(sceneResolution > 0)) return 14;
     return std::max(6, std::min(40, int(std::lround(14.0 * sceneResolution / 10.0))));
 }
 
-// The mesh of a sweep: the outline of the profile (from the middle of its box) carried along the path, a ring of it at both ends of every piece of the path -- in the frame
-// that piece has (the one the field of `path_extrude` has: carried along without turning about the path, turned by the points' rotations, scaled by their thickness) and cut
-// by the planes that bisect the corners (square at the ends of an open path) -- and the walls between the rings; the profile's face closes an open path's ends
-// THE FIELD OF A SWEEP AND OF A PRISM (H63, the user, 2026-11-02: "UNDERLYING SHOULD ALWAYS BE A FUNCTIONING FIELD THAT CAN BE INTERACTED WITH PROPERLY", and of the field of the path extrude: "THAT THE FIELD IS WAY TOO HEAVY
-// AND YOU SHOULD IMPROVE IT ... I ACTUALLY MENTIONED SPECIFICALLY THAT YOU SHOULD IMPROVE THE PATH EXTRUDE AS WELL"): the mesh that the viewport draws a path extrude or an extrude from, as the vertices and triangles that
-// libfive_mesh_from_arrays makes the exact distance field of the triangles of -- the field of a body of points is made so (morph.py _native_field).  An operation on the shape (a union, an offset, round_edges, the selection
-// of an edge) reads that field, and the expression of the shape is not meshed.  The numbers are those the script has when it runs: a number that is dragged moves the picture of the viewport at once, and the field when the script
-// runs again, as it does for a body of points
+static const int kFieldOutlineSteps = 90;
+
 bool Shape::nativeMeshArrays(const std::map<libfive::Tree::Id, float>& v, std::vector<float>& xyz, std::vector<uint32_t>& tri) const
 {
     std::unique_ptr<libfive::Mesh> m;
@@ -1313,6 +1500,7 @@ bool Shape::nativeMeshArrays(const std::map<libfive::Tree::Id, float>& v, std::v
         if (sweepNow(v, sn))
         {
             sn.steps = curveSteps(20.0);
+            sn.ringSteps = kFieldOutlineSteps;
             m = sweepMesh(sn);
         }
     }
@@ -1320,7 +1508,7 @@ bool Shape::nativeMeshArrays(const std::map<libfive::Tree::Id, float>& v, std::v
     {
         std::vector<libfive::pointshapes::Control> cs;
         double a = 0.0, b = 0.0;
-        if (prismNow(v, cs, a, b)) m = prismMesh(cs, m_prism_default, a, b, curveSteps(20.0));
+        if (prismNow(v, cs, a, b)) m = prismMesh(cs, m_prism_default, a, b, kFieldOutlineSteps);
     }
     if (!m || m->verts.size() < 5 || m->branes.empty()) return false;
     // (the first vertex of a libfive mesh is nobody's: the vertices start after it, and so do the indices of the triangles)
@@ -1342,7 +1530,7 @@ bool Shape::nativeMeshArrays(const std::map<libfive::Tree::Id, float>& v, std::v
 
 std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
 {
-    const auto sweepStart = std::chrono::steady_clock::now();          // (the time of one sweep, printed at its end under FIELDES_SWEEP_DEBUG or FIELDES_TIMING: what a frame of a drag of a swept shape costs -- 2026-11-03, H52c: the cut made it 1.3 s and nothing showed in the log)
+    const auto sweepStart = std::chrono::steady_clock::now();
     using Vec = Eigen::Vector3d;
     // The profile in the coordinates of its own plane, from the middle of the box of its outline
     std::vector<Vec> where;
@@ -1351,7 +1539,7 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
     double frame[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
     if (!in.free && !libfive::pointshapes::planeOf(where, frame)) return nullptr;
     const Vec o(frame[0], frame[1], frame[2]), pu(frame[3], frame[4], frame[5]), pv(frame[6], frame[7], frame[8]);
-    const auto outline = libfive::pointshapes::polyline(in.profile, in.profileDefault, true, in.steps);
+    const auto outline = libfive::pointshapes::polyline(in.profile, in.profileDefault, true, in.ringSteps > 0 ? in.ringSteps : in.steps);
     if (outline.size() < 3) return nullptr;
     std::vector<Eigen::Vector2d> prof;
     double lox = 1e300, hix = -1e300, loy = 1e300, hiy = -1e300;
@@ -1374,6 +1562,78 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
     }
     const size_t E = prof.size();
     for (size_t i = 0; i < E; ++i) area += prof[i].x() * prof[(i + 1) % E].y() - prof[(i + 1) % E].x() * prof[i].y();
+    // An offset sweep (`sizing='offset'`): a thickness moves the outline in or out by (size - 1) times the radius of the widest circle it holds.  Each corner moves along the mitre of its two edges, so that every edge
+    // moves by the same amount, and is held back where the outline would fold (half the way to the outline on the far side of it: where an arm is pulled thinner than itself, or a notch pushed shut, the corner stays on
+    // the middle line of it).  The same as the field of path_extrude
+    double inner = 0;
+    Eigen::Vector2d mid = Eigen::Vector2d::Zero();
+    inscribedCircle(prof, inner, mid);
+    const bool offsetMode = in.offset && inner > 1e-9;
+    // (a section whose box middle -- the origin of `prof` -- lies OUTSIDE it, a U, an L, a C, cannot shrink about that middle at its round ends: its arms would be drawn across the notch.  Such a section is eroded at its
+    // ends instead, as an offset section is: the outline moved in along the quarter of a circle until the widest circle it holds is gone.  profile.py does the same in the field)
+    bool originInside = false;
+    for (size_t i = 0; i < E; ++i)
+    {
+        const Eigen::Vector2d& p0 = prof[i];
+        const Eigen::Vector2d& p1 = prof[(i + 1) % E];
+        if ((p0.y() > 0.0) != (p1.y() > 0.0) && 0.0 < p0.x() + (0.0 - p0.y()) * (p1.x() - p0.x()) / (p1.y() - p0.y())) originInside = !originInside;
+    }
+    const bool endsEroded = !in.offset && inner > 1e-9 && !originInside;
+    const bool erodeAny = offsetMode || endsEroded;          // (the corners move along their mitres: the offset sections, and the eroded ends)
+    std::vector<Eigen::Vector2d> mit(E, Eigen::Vector2d::Zero());
+    std::vector<double> limOut(E, HUGE_VAL), limIn(E, HUGE_VAL);
+    if (erodeAny)
+    {
+        const double orient = area >= 0 ? 1.0 : -1.0;
+        std::vector<Eigen::Vector2d> nrm(E, Eigen::Vector2d::Zero());
+        for (size_t i = 0; i < E; ++i)
+        {
+            const Eigen::Vector2d e = prof[(i + 1) % E] - prof[i];
+            const double l = e.norm();
+            if (l > 1e-12) nrm[i] = Eigen::Vector2d(e.y(), -e.x()) * (orient / l);
+        }
+        for (size_t i = 0; i < E; ++i)
+            if (nrm[i].squaredNorm() < 0.5) nrm[i] = nrm[(i + E - 1) % E];           // (an edge of no length: the normal of the one before it)
+        for (size_t i = 0; i < E; ++i)
+        {
+            const Eigen::Vector2d n1 = nrm[(i + E - 1) % E], n2 = nrm[i];
+            const Eigen::Vector2d s = n1 + n2;
+            const double c = 1.0 + n1.dot(n2);
+            Eigen::Vector2d m = c > 0.25 ? Eigen::Vector2d(s / c) : (s.norm() > 1e-9 ? Eigen::Vector2d(s.normalized() * 2.0) : n2);
+            if (m.norm() > 3.0) m = m.normalized() * 3.0;
+            mit[i] = m;
+        }
+        for (size_t i = 0; i < E; ++i)
+        {
+            const double len = mit[i].norm();
+            if (len < 1e-12) continue;
+            const Eigen::Vector2d u = mit[i] / len;
+            for (int dir = 0; dir < 2; ++dir)
+            {
+                const Eigen::Vector2d r = dir == 0 ? u : Eigen::Vector2d(-u);
+                double hit = HUGE_VAL;
+                for (size_t j = 0; j < E; ++j)
+                {
+                    if (j == i || (j + 1) % E == i) continue;
+                    const Eigen::Vector2d a = prof[j], q = prof[(j + 1) % E] - a;
+                    const double den = r.x() * q.y() - r.y() * q.x();
+                    if (std::fabs(den) < 1e-12) continue;
+                    const Eigen::Vector2d w = a - prof[i];
+                    const double t = (w.x() * q.y() - w.y() * q.x()) / den;
+                    const double s2 = (w.x() * r.y() - w.y() * r.x()) / den;
+                    if (t > 1e-9 && s2 >= 0 && s2 <= 1 && t < hit) hit = t;
+                }
+                if (hit < HUGE_VAL) (dir == 0 ? limOut : limIn)[i] = 0.5 * hit / len;
+            }
+        }
+    }
+    // (corner i of the outline at `scale`, moved out by `off` -- in when it is negative)
+    const auto ringPoint = [&](size_t i, double scale, double off) -> Eigen::Vector2d {
+        const Eigen::Vector2d base = prof[i] * scale;
+        if (!erodeAny || std::fabs(off) < 1e-12) return base;
+        const double t = off > 0 ? std::min(off, limOut[i] * scale) : std::min(-off, limIn[i] * scale);
+        return off > 0 ? Eigen::Vector2d(base + mit[i] * t) : Eigen::Vector2d(base - mit[i] * t);
+    };
     static const double unitFrame[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
     const auto cap = libfive::pointshapes::face(flat, unitFrame);                // (the triangles of the profile's face, as indices of its outline)
     if (!cap) return nullptr;
@@ -1385,12 +1645,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
     auto V = libfive::pointshapes::polyline(in.path, in.pathDefault, in.closed, in.steps, &owners);
     const int n = int(V.size());
     if (n < 2) return nullptr;
-    // The sweep starts at the profile: the path says how it travels, not where from.  The first point of the path is the middle of the box of the profile (path_extrude of profile.py
-    // moves the field the same way)
-    {
-        const Vec shift = (o + pu * cx + pv * cy) - V[0];
-        for (auto& p : V) p += shift;
-    }
     const bool closed = in.closed;
     const int pieces = closed ? n : n - 1;
     std::vector<Vec> T;
@@ -1411,9 +1665,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
         const double l = t.norm();
         return l > 1e-12 ? Vec(t / l) : T[size_t(std::min(k, pieces - 1))];
     };
-    // The frames.  The profile is carried along the path as it is -- its two axes u and v, each next frame carried along without turning about the path (the double reflection of
-    // Wang et al.) -- so the first ring is the profile itself, at whatever angle the path leaves it.  A profile whose plane holds the direction of the path (nothing could be swept) is
-    // turned the least that puts it across the path (path_extrude of profile.py does the same)
     std::vector<Vec> Uf, Wf, N, B;
     Uf.resize(size_t(pieces));
     Wf.resize(size_t(pieces));
@@ -1421,10 +1672,22 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
     B.resize(size_t(pieces));
     {
         const Vec ns = pu.cross(pv).normalized();
-        if (std::fabs(ns.dot(T[0])) >= 0.1)
+        const double lean = ns.dot(T[0]);
+        if (std::fabs(lean) >= 1.0 - 1e-9)
         {
             Uf[0] = pu;
             Wf[0] = pv;
+        }
+        else if (std::fabs(lean) >= 0.1)
+        {
+            const Vec target = lean > 0 ? T[0] : Vec(-T[0]);
+            Vec axis = ns.cross(target);
+            const double s = axis.norm();
+            axis /= s;
+            const double c = std::fabs(lean);
+            const auto turn = [&](const Vec& v) -> Vec { return v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c)); };
+            Uf[0] = turn(pu);
+            Wf[0] = turn(pv);
         }
         else
         {
@@ -1464,7 +1727,7 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
     std::map<int, double> angleOf;
     for (int i = 0; i < m; ++i)
     {
-        if (!in.path[size_t(i)].turned) continue;
+        if (!in.path[size_t(i)].turned || i == 0) continue;
         int vertex = -1;
         for (int j = 0; j < n; ++j) if (owners[size_t(j)].first == i && owners[size_t(j)].second == 0.0) { vertex = j; break; }
         if (vertex < 0) continue;
@@ -1490,24 +1753,66 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
         const double a1 = (closed || i + 1 < m) ? angleAt(i1) : a0;
         return a0 * (1 - t) + a1 * t;
     };
-    auto sizeAt = [&](int j) {
-        const int i = owners[size_t(j)].first;
-        const double t = owners[size_t(j)].second;
-        const double s0 = in.path[size_t(i)].scale;
-        const int i1 = (i + 1) % m;
-        const double s1 = (closed || i + 1 < m) ? in.path[size_t(i1)].scale : s0;
-        return std::max(s0 * (1 - t) + s1 * t, 1e-3);
-    };
+    // The size of a point (its scale, or what `sizes=` says) is how thick the profile is there; between the points it runs along a smooth curve through the sizes -- a monotone cubic (Fritsch and Butland), so that
+    // it never goes past them, a point thicker than both its neighbours is the top of a bulge, and the thickness changes direction at no point -- in the LENGTH of the path between the points, not in the parameter of
+    // the spline, which runs fast where a point is big and left a step in the thickness where the sizes differ.  Two points, or sizes that are all alike: the straight line.  _smooth_sizes and _size_slopes of
+    // profile.py do the same, so that the viewport draws what the field is
+    const size_t stretches = size_t(closed ? m : m - 1);
+    std::vector<double> vertexSize(size_t(n), 1.0);
+    {
+        std::vector<double> sz(size_t(m), 1.0);
+        for (int i = 0; i < m; ++i) sz[size_t(i)] = in.path[size_t(i)].scale;
+        std::vector<double> arc(size_t(n) + 1, 0.0);
+        for (int k = 0; k < (closed ? n : n - 1); ++k) arc[size_t(k) + 1] = arc[size_t(k)] + (V[size_t((k + 1) % n)] - V[size_t(k)]).norm();
+        std::vector<int> at(size_t(m), -1);
+        for (int j = 0; j < n; ++j)
+            if (owners[size_t(j)].second == 0.0 && at[size_t(owners[size_t(j)].first)] < 0) at[size_t(owners[size_t(j)].first)] = j;
+        std::vector<double> start(stretches, 0.0), reach(stretches, 1.0);
+        std::vector<char> byArc(stretches, 0);
+        for (size_t i = 0; i < stretches; ++i)
+        {
+            const int a = at[i];
+            const int b = int(i) + 1 < m ? at[i + 1] : (closed ? n : -1);
+            if (a < 0 || b < 0 || b <= a) continue;            // (a point that is no vertex of the path: the parameter of the spline stands for the length)
+            start[i] = arc[size_t(a)];
+            reach[i] = std::max(arc[size_t(b)] - arc[size_t(a)], 1e-9);
+            byArc[i] = 1;
+        }
+        std::vector<double> secant(stretches, 0.0), slope(size_t(m), 0.0);
+        for (size_t i = 0; i < stretches; ++i) secant[i] = (sz[size_t((i + 1) % size_t(m))] - sz[i]) / reach[i];
+        for (int i = 0; i < m; ++i)
+        {
+            if (!closed && (i == 0 || i == m - 1))
+            {
+                slope[size_t(i)] = secant.empty() ? 0.0 : (i == 0 ? secant.front() : secant.back());
+                continue;
+            }
+            const size_t before = size_t((i + int(stretches) - 1) % int(stretches)), after = size_t(i) % stretches;
+            const double a = secant[before], b = secant[after];
+            if (a * b <= 0.0) continue;
+            const double h0 = reach[before], h1 = reach[after];
+            const double w0 = 2.0 * h1 + h0, w1 = h1 + 2.0 * h0;
+            slope[size_t(i)] = (w0 + w1) / (w0 / a + w1 / b);
+        }
+        for (int j = 0; j < n; ++j)
+        {
+            const int i = owners[size_t(j)].first;
+            if (!(closed || i + 1 < m)) { vertexSize[size_t(j)] = sz[size_t(i)]; continue; }
+            const int i1 = (i + 1) % m;
+            const double u = byArc[size_t(i)] ? std::min(std::max((arc[size_t(j)] - start[size_t(i)]) / reach[size_t(i)], 0.0), 1.0) : owners[size_t(j)].second;
+            const double h = reach[size_t(i)], u2 = u * u, u3 = u2 * u;
+            vertexSize[size_t(j)] = (2 * u3 - 3 * u2 + 1) * sz[size_t(i)] + (u3 - 2 * u2 + u) * h * slope[size_t(i)]
+                                    + (3 * u2 - 2 * u3) * sz[size_t(i1)] + (u3 - u2) * h * slope[size_t(i1)];
+        }
+    }
+    auto sizeAt = [&](int j) { return std::max(vertexSize[size_t(j)], 1e-3); };
     const double total = in.twist * M_PI / 180.0;
 
     auto out = std::make_unique<libfive::Mesh>();
     using Tri = Eigen::Matrix<uint32_t, 3, 1>;
-    // The rings.  Two pieces that meet at a vertex of the path each have a ring there -- the profile in the frame of that piece, slid along the piece onto the plane that bisects the corner -- and the two are the
-    // same only for a profile that is its own mirror image: the frames are carried along the path, not mirrored.  They used to be two sets of vertices, and where they differ the walls of the two pieces cross
-    // or leave a slit: the thin dark lines inside the bends of a horn (measured in a window picture, 2026-11-02; the user, A8: "THERE SHOULD NOT BE A VISUAL INTERRUPTION HERE").  The surface is built on ONE
-    // ring at each vertex of the path -- the mean of the two -- so that it is whole by construction, and the walls of a piece run from the ring at its start to the ring at its end
     std::vector<Vec> ringStart(size_t(pieces) * E), ringEnd(size_t(pieces) * E);
     std::vector<double> facingOf(size_t(pieces), 1.0);
+    Vec endU[2] = {Vec::UnitX(), Vec::UnitX()}, endW[2] = {Vec::UnitY(), Vec::UnitY()};
     std::vector<Vec> planeNormal(size_t(pieces), Vec(0.0, 0.0, 1.0));       // (the normal of the plane of the profile in the frame of each piece: the plane of the rings at the ends of the path)
     for (int k = 0; k < pieces; ++k)
     {
@@ -1519,6 +1824,8 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
         // (which way the profile faces along the path: a profile that the path leaves backwards is swept the other way round)
         facingOf[size_t(k)] = nk.cross(bk).dot(Tk) >= 0 ? 1.0 : -1.0;
         planeNormal[size_t(k)] = nk.cross(bk).normalized();
+        if (k == 0) { endU[0] = nk; endW[0] = bk; }          // (the frames at the two ends: the domes of round ends stand on them)
+        if (k == pieces - 1) { endU[1] = nk; endW[1] = bk; }
         // (the ring at the start of the piece, then the one at its end: the profile in this piece's frame, slid along the piece onto the plane that bisects the corner)
         for (int end = 0; end < 2; ++end)
         {
@@ -1533,7 +1840,9 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             size_t i = 0;
             for (const auto& q : prof)
             {
-                Vec off = (nk * q.x() + bk * q.y()) * size;
+                // (an offset section: the outline moved out by (size - 1) times the radius of the widest circle, not scaled)
+                const Eigen::Vector2d r = offsetMode ? ringPoint(i, 1.0, (size - 1.0) * inner) : Eigen::Vector2d(q * size);
+                Vec off = nk * r.x() + bk * r.y();
                 Vec p = centre + off;
                 if (!freeEnd && std::fabs(slope) > 1e-6) p -= Tk * (cut.dot(p - centre) / slope);
                 ring[size_t(k) * E + i] = p;
@@ -1541,14 +1850,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             }
         }
     }
-    // THE EXCESS MATERIAL AT A TIGHT BEND IS TAKEN OUT AND THE SURFACE IS BUILT AROUND IT (the user, 2026-11-02, H52: "THE SOLUTION IS REMOVING THE ACCESS MATERIAL AND BUILDING AROUND IT CLEANLY.  THERE SHOULD NOT BE A
-    // VISUAL INTERRUPTION HERE.  THAT IS THE REQUEST."; H52b: "THE APPROACH IS WRONG ... REDO IT" and "THE ISSUE IS WITH THE TASK THAT WAS GIVEN TO YOU" -- after a cap, a relaxation and a soft limit, which all press the
-    // section to fit the bend and leave the material where it is).  Each point of the profile travels along the path as a line for each piece: its wall in that piece is the stretch of that line between the ring at the
-    // start of the piece and the ring at its end.  Where the section is wider than the bend, the wall of a piece for the points inside the bend runs backwards or has hardly any length: that stretch is the excess, the
-    // material of the section that lies inside the sections of the pieces next to it and is no part of the surface.  It is taken out: the piece has no wall for that point, and the lines of the piece before it and of the
-    // piece after it meet in one point, where both rings have that point (the offset of a polyline with its backward stretches taken out, as the offset of an outline is cleaned).  What stays is the surface of the union
-    // of the sections as far as the pieces next to each other go: no fold, no crease, nothing pressed flat.  The first and the last piece of an open path have nothing on their other side to be joined to; the cut
-    // below holds those
     if (!in.plain && !std::getenv("FIELDES_SWEEP_RAW"))         // (a measurement: with it set the sweep is drawn as the profile carried along the path, nothing taken out, to put next to the result)
     {
         const std::vector<Vec> ringStart0 = ringStart, ringEnd0 = ringEnd;
@@ -1613,11 +1914,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
                 work.push_back(after);
             }
         }
-        // THE POINTS OF THE PROFILE NEXT TO EACH OTHER TAKE OUT THE SAME PIECES (the user, 2026-11-03, H52c: "The scarring looks just as ugly on this.  You did not improve it, still needs fixing."; measured on the horn, 416 pairs
-        // of triangles that cross and a serrated band of teeth on the inner tube of the tight curl).  What is taken out was decided for each point of the profile on its own, so that a piece one point drops and its
-        // neighbour keeps -- a hole in the mask of removed pieces, or one piece of it -- leaves the strip of walls between the two points to run from one line to another that are not the same: a fan of slivers, a tooth.  The
-        // mask is made the median of three along the profile (a piece is out for a point when it is out for two of the three points about it), and every point whose pieces change is taken out again from its own
-        // rings as they were made
         if (E >= 3)
         {
             std::vector<std::vector<char>> want = goneAt;
@@ -1713,11 +2009,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
         if (!closed && !std::getenv("FIELDES_SWEEP_RAW"))
         {
             long cut = 0;
-            // THE ENDS OF AN OPEN PATH.  The profile at the start is the profile itself, at whatever angle the path leaves it, and the rings after it are cut square across the path, so where the profile leans
-            // the rings that follow lie BEHIND the point the same column has in the first ring -- for as many rings as the lean is long (the wedge between the profile and the first section across the path).
-            // The wall of such a column would run backwards from the face, through the material, and stand out as a flat lip at the root of a horn, longer the larger the section (the user, 2026-11-03, his
-            // pictures 69 to 77; measured on his file: at twice the section 38 to 78 of the 168 columns of each of the first five rings lay behind the face, up to 0.37 mm).  What is behind the face is no part of
-            // the sweep: it is put on the point of the face, so that a wall starts at the face; the same at the other end of the path, against the last ring
             long snapped = 0;
             if (pieces >= 2 && n >= 4)
             {
@@ -1751,7 +2042,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             if (snapped && std::getenv("FIELDES_SWEEP_DEBUG")) fprintf(stderr, "[sweep] %ld ring points that lay behind the face at an end of the path were put on it\n", snapped);
             for (int v = 0; v < pieces; ++v)
             {
-                // (the plain sweep keeps its bends as the profile carries them and holds only the first and the last piece, which have no piece on their other side to be joined to: without it their walls run backwards and stand out as a flat lip at the root end of the horn, the user, 2026-11-03, his pictures 69 and 70; FIELDES_SWEEP_NOENDCUT=1 leaves them out, to put next to the result)
                 if (in.plain && ((v != 0 && v != pieces - 1) || std::getenv("FIELDES_SWEEP_NOENDCUT"))) continue;
                 const Eigen::Vector3f ahead(float(T[size_t(v)].x()), float(T[size_t(v)].y()), float(T[size_t(v)].z()));
                 const float least = 0.05f * float((V[size_t(v + 1)] - V[size_t(v)]).norm());
@@ -1769,12 +2059,7 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             if (cut && std::getenv("FIELDES_SWEEP_DEBUG")) fprintf(stderr, "[sweep] %ld ring points were held ahead of the ring before them (folds cut)\n", cut);
         }
     }
-    // The rounded ends (the user, 2026-10-28, RE1: "Spline edges at the ends of path extrusions should have rounded ends", and "If an end point is a spline point it is rounded off" -- a corner or a round corner at the end
-    // stays the flat cutoff).  The end ring of an open path whose end point is a spline point is closed by a dome: `domeRings` rings, each the end ring shrunk toward the point of the path by cos and carried on along the
-    // path by D sin, the angle running a quarter turn, the last ring one point.  D is half the thinner side of the box of the profile, times its size at the point and the influence of the point.  The ring is carried
-    // along the path -- sheared, as the walls of a slanted end run -- so that the cross-section at a distance s past the end plane is the profile shrunk by sqrt(1 - (s / D)^2): exactly what the field of path_extrude
-    // (profile.py) makes, so that the field and the mesh are the one shape.  This is done after the rings are made smooth, from the rings as they are
-    const int domeRings = 12;
+    const int domeRings = std::max(8, std::min(48, 3 * in.steps));
     struct Dome
     {
         bool on = false;
@@ -1791,8 +2076,16 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             const int piece = e == 0 ? 0 : pieces - 1;
             const auto& endPoint = in.path[e == 0 ? size_t(0) : in.path.size() - 1];
             const bool spline = endPoint.smooth == 1 || (endPoint.smooth < 0 && in.pathDefault);
-            const double depth = thin * sizeAt(v) * std::max(0.0, endPoint.influence);
-            if (!spline || !(depth > 1e-9)) continue;
+            // How far the dome reaches past the end: at a spline end point, half the thinner side of the box of the ring (an eroded section: the widest circle it holds) times the size and the influence of the point; an end
+            // rounded by `ends=` otherwise, the mean distance of the ring from its middle times the size (an offset or eroded section: the widest circle).  An offset sweep's spline end stays flat.  As profile.py has it
+            const bool round = e == 0 ? in.roundStart : in.roundEnd;
+            const double size = sizeAt(v);
+            const double splineDepth = (endsEroded ? inner : thin) * size * std::max(0.0, endPoint.influence);
+            const bool splineDome = !offsetMode && spline && splineDepth > 1e-9;
+            if (!splineDome && !round) continue;
+            double meanRadius = 0;
+            for (size_t i = 0; i < E; ++i) meanRadius += prof[i].norm() / double(E);
+            const double depth = splineDome ? splineDepth : (erodeAny ? std::max(inner * size, 1e-6) : std::max(meanRadius * size, 1e-6));
             // (the normal of the end plane that leaves the sweep: forward at the end of the path, backward at its start)
             Vec outward = planeNormal[size_t(piece)];
             if (outward.dot(T[size_t(piece)]) < 0) outward = -outward;
@@ -1801,21 +2094,37 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             const Vec advance = (e == 0 ? Vec(-T[size_t(piece)]) : Vec(T[size_t(piece)])) / lean;
             dome[e].on = true;
             dome[e].first = uint32_t(out->verts.size());
-            for (int j = 1; j < domeRings; ++j)
+            // (a section that shrinks about its middle ends in one point; an eroded one -- offset, or a U, an L, a C -- ends on a last ring of its own, which the triangles of the face close: a fan from one point drew a
+            // flat triangle across the notch of a U)
+            const int lastRing = erodeAny ? domeRings : domeRings - 1;
+            for (int j = 1; j <= lastRing; ++j)
             {
                 const double angle = 0.5 * M_PI * double(j) / double(domeRings);
                 const double shrink = std::cos(angle), height = depth * std::sin(angle);
                 for (size_t i = 0; i < E; ++i)
                 {
-                    const Eigen::Vector3f r = out->verts[ringBase[size_t(v)] + i];
-                    const Vec q = Vec(double(r.x()), double(r.y()), double(r.z())) - V[size_t(v)];
-                    const Vec p = V[size_t(v)] + q * shrink + advance * height;
+                    Vec p;
+                    if (erodeAny)
+                    {
+                        // (the section of the end, moved in along the quarter of a circle: every section of the dome lies inside the one below it)
+                        const Eigen::Vector2d w = offsetMode ? ringPoint(i, 1.0, (size - 1.0) * inner - depth * (1.0 - shrink)) : ringPoint(i, size, -depth * (1.0 - shrink));
+                        p = V[size_t(v)] + endU[e] * w.x() + endW[e] * w.y() + advance * height;
+                    }
+                    else
+                    {
+                        const Eigen::Vector3f r = out->verts[ringBase[size_t(v)] + i];
+                        const Vec q = Vec(double(r.x()), double(r.y()), double(r.z())) - V[size_t(v)];
+                        p = V[size_t(v)] + q * shrink + advance * height;
+                    }
                     out->verts.push_back(Eigen::Vector3f(float(p.x()), float(p.y()), float(p.z())));
                 }
             }
-            dome[e].apex = uint32_t(out->verts.size());
-            const Vec tip = V[size_t(v)] + advance * depth;
-            out->verts.push_back(Eigen::Vector3f(float(tip.x()), float(tip.y()), float(tip.z())));
+            if (!erodeAny)
+            {
+                dome[e].apex = uint32_t(out->verts.size());
+                const Vec tip = V[size_t(v)] + advance * depth;
+                out->verts.push_back(Eigen::Vector3f(float(tip.x()), float(tip.y()), float(tip.z())));
+            }
         }
     }
     for (int k = 0; k < pieces; ++k)
@@ -1872,10 +2181,19 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
         const bool forward = area * facing >= 0;
         std::vector<uint32_t> ringsAlong;
         ringsAlong.push_back(ringBase[size_t(v)]);
-        for (int j = 1; j < domeRings; ++j) ringsAlong.push_back(dome[e].first + uint32_t(size_t(j - 1) * E));
+        for (int j = 1; j <= (erodeAny ? domeRings : domeRings - 1); ++j) ringsAlong.push_back(dome[e].first + uint32_t(size_t(j - 1) * E));
         if (e == 0) std::reverse(ringsAlong.begin(), ringsAlong.end());
         for (size_t j = 0; j + 1 < ringsAlong.size(); ++j) strip(ringsAlong[j], ringsAlong[j + 1], facing);
-        if (e == 1)
+        if (erodeAny)
+        {
+            // (the last ring, closed by the triangles of the face, faced as the flat cap at that end of the path is)
+            const uint32_t tipRing = e == 1 ? ringsAlong.back() : ringsAlong.front();
+            const bool asFace = e == 1 ? facing > 0 : !(facing > 0);
+            for (const Tri& t : cap->branes)
+                out->branes.push_back(asFace ? Tri(tipRing + t[0] - capFirst, tipRing + t[1] - capFirst, tipRing + t[2] - capFirst)
+                                             : Tri(tipRing + t[0] - capFirst, tipRing + t[2] - capFirst, tipRing + t[1] - capFirst));
+        }
+        else if (e == 1)
         {
             const uint32_t last = ringsAlong.back();
             for (size_t i = 0; i < E; ++i)
@@ -1894,15 +2212,9 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             }
         }
     }
-    // THE VERTICES THAT THE REMOVAL ABOVE PUT AT ONE POINT ARE ONE VERTEX (the user, 2026-11-02, H52b: the plain sweep has the right look and only has mesh intersections, "UNACCEPTABLE IN A FUCKING ENGINEERING SOFTWARE MADE
-    // FOR SIMULATIONS": nothing but the intersections is changed).  The rings that the removal put at one point -- the same point of the profile at two rings that follow each other, the same position -- are welded, and a
-    // triangle that is left with two corners at one vertex is no triangle and is dropped: the mesh stays one closed surface and has no face of no area.  Nothing else moves
     {
         std::vector<uint32_t> same(out->verts.size());
         for (uint32_t v = 0; v < uint32_t(same.size()); ++v) same[v] = v;
-        // (H52c, the serrated band of teeth on the inside of the tight curl of the horn: where the tube bends tighter than it is wide the rings pile up on the inside and the strip of walls between two rings is a row of
-        // slivers -- long along the profile, almost nothing along the path.  A ring pair whose rings are at some points of the profile much closer than at most of them -- under 0.3 of the median distance of
-        // the pair -- is welded there as well, so that a sliver is no triangle and is dropped below; FIELDES_SWEEP_NOSLIVER=1 leaves it out, to compare the two)
         const bool noSliver = std::getenv("FIELDES_SWEEP_NOSLIVER") != nullptr;
         size_t nearWelded = 0;
         for (int k = 0; k < pieces; ++k)
@@ -2041,7 +2353,6 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
                 highest, longest, worst, out->verts[tri[0]].x(), out->verts[tri[0]].y(), out->verts[tri[0]].z(), out->verts[tri[1]].x(), out->verts[tri[1]].y(), out->verts[tri[1]].z(),
                 out->verts[tri[2]].x(), out->verts[tri[2]].y(), out->verts[tri[2]].z(), E, pieces);
     }
-    // (FIELDES_SWEEP_DUMP=<file>: the mesh as it is, as an OBJ, to look at it outside the program -- a measurement of the teeth of H52c on the real mesh)
     if (const char* dump = std::getenv("FIELDES_SWEEP_DUMP"))
     {
         static std::atomic<int> dumpCount{0};
@@ -2053,10 +2364,9 @@ std::unique_ptr<libfive::Mesh> Shape::sweepMesh(const SweepNumbers& in)
             fclose(file);
         }
     }
-    // Placed by the gizmo: scaled about its point, turned about x, then y, then z (degrees), then moved -- as the placement arguments place a shape
     if (in.placed)
     {
-        const Eigen::Matrix3d R = (Eigen::AngleAxisd(in.rotate.z() * M_PI / 180.0, Vec::UnitZ()) * Eigen::AngleAxisd(in.rotate.y() * M_PI / 180.0, Vec::UnitY()) *
+        const Eigen::Matrix3d R = (Eigen::AngleAxisd(in.rotate.z() * M_PI / 180.0, Vec::UnitZ()) * Eigen::AngleAxisd(-in.rotate.y() * M_PI / 180.0, Vec::UnitY()) *
                                    Eigen::AngleAxisd(in.rotate.x() * M_PI / 180.0, Vec::UnitX())).toRotationMatrix();
         for (auto& p : out->verts)
         {
@@ -2091,17 +2401,106 @@ bool Shape::flatPlane(double frame[9]) const
     return true;
 }
 
+template <class Mesh, class Vars>
+static std::vector<char> patchMembers(const Mesh& mesh, const std::vector<float>& values, float cutoff, const libfive::Tree& field, const Vars& vars)
+{
+    std::vector<char> member(mesh.branes.size(), 0), middleOn(mesh.branes.size(), 0);
+    std::vector<uint32_t> asked;          // (the triangles with a corner on the patch)
+    for (size_t t = 0; t < mesh.branes.size(); ++t)
+    {
+        const auto& tri = mesh.branes[t];
+        if (values[tri[0]] <= cutoff || values[tri[1]] <= cutoff || values[tri[2]] <= cutoff) asked.push_back(uint32_t(t));
+    }
+    libfive::ArrayEvaluator e(field, vars);
+    const size_t N = LIBFIVE_EVAL_ARRAY_SIZE;
+    for (size_t i = 0; i < asked.size(); i += N)
+    {
+        const size_t n = std::min(N, asked.size() - i);
+        for (size_t j = 0; j < n; ++j)
+        {
+            const auto& tri = mesh.branes[asked[i + j]];
+            const Eigen::Vector3f middle = (mesh.verts[tri[0]] + mesh.verts[tri[1]] + mesh.verts[tri[2]]) / 3.0f;
+            e.set(middle, j);
+        }
+        const auto got = e.values(n);
+        for (size_t j = 0; j < n; ++j) middleOn[asked[i + j]] = got[j] <= cutoff;
+    }
+    const auto normal = [&](size_t t) {
+        const auto& tri = mesh.branes[t];
+        const Eigen::Vector3f a = mesh.verts[tri[1]] - mesh.verts[tri[0]], b = mesh.verts[tri[2]] - mesh.verts[tri[0]];
+        return Eigen::Vector3f(a.cross(b).normalized());
+    };
+    const auto key = [](uint32_t a, uint32_t b) { return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a; };
+    std::unordered_multimap<uint64_t, uint32_t> on;
+    for (const uint32_t t : asked)
+        if (middleOn[t])
+            for (int k = 0; k < 3; ++k) on.emplace(key(mesh.branes[t][k], mesh.branes[t][(k + 1) % 3]), t);
+    // (the pieces of the patch: triangles with their middle on it that meet at an edge without a fold.  The tolerance of a picked surface reaches onto the face beside it, as a strip along the sharp edge between them: a
+    // piece of its own, no wider than a few times the tolerance, which is left out.  The largest piece is always the patch)
+    std::vector<uint32_t> up(mesh.branes.size());
+    for (uint32_t i = 0; i < up.size(); ++i) up[i] = i;
+    const auto find = [&](uint32_t a) { while (up[a] != a) a = up[a] = up[up[a]]; return a; };
+    const auto joined = [&](uint32_t a, uint32_t b) { return a != b && normal(a).dot(normal(b)) > 0.866f; };
+    for (const uint32_t t : asked)
+        for (int k = 0; middleOn[t] && k < 3; ++k)
+        {
+            const auto range = on.equal_range(key(mesh.branes[t][k], mesh.branes[t][(k + 1) % 3]));
+            for (auto it = range.first; it != range.second; ++it)
+                if (joined(t, it->second)) up[find(t)] = find(it->second);
+        }
+    std::vector<double> area(mesh.branes.size(), 0.0), around(mesh.branes.size(), 0.0);
+    uint32_t largest = 0;
+    double most = -1.0;
+    for (const uint32_t t : asked)
+    {
+        if (!middleOn[t]) continue;
+        const auto& tri = mesh.branes[t];
+        const uint32_t root = find(t);
+        area[root] += 0.5 * double((mesh.verts[tri[1]] - mesh.verts[tri[0]]).cross(mesh.verts[tri[2]] - mesh.verts[tri[0]]).norm());
+        if (area[root] > most) { most = area[root]; largest = root; }
+        for (int k = 0; k < 3; ++k)
+        {
+            bool inner = false;
+            const auto range = on.equal_range(key(tri[k], tri[(k + 1) % 3]));
+            for (auto it = range.first; it != range.second; ++it) inner = inner || (it->second != t && find(it->second) == root);
+            if (!inner) around[root] += double((mesh.verts[tri[(k + 1) % 3]] - mesh.verts[tri[k]]).norm());
+        }
+    }
+    for (const uint32_t t : asked)
+        if (middleOn[t])
+        {
+            const uint32_t root = find(t);
+            member[t] = root == largest || 2.0 * area[root] > 3.0 * double(cutoff) * around[root];
+        }
+    for (const uint32_t t : asked)
+    {
+        const auto& tri = mesh.branes[t];
+        if (middleOn[t] || (values[tri[0]] <= cutoff && values[tri[1]] <= cutoff && values[tri[2]] <= cutoff)) continue;          // (all corners on the patch and the middle not: a triangle across another face)
+        for (int k = 0; k < 3 && !member[t]; ++k)
+        {
+            const auto range = on.equal_range(key(tri[k], tri[(k + 1) % 3]));
+            for (auto it = range.first; it != range.second; ++it)
+                if (member[it->second] && joined(t, it->second)) member[t] = 1;
+        }
+    }
+    return member;
+}
+
 bool Shape::patchPlane(double frame[9]) const
 {
-    // The triangles of the mesh whose corners are all on the patch (the value at a vertex at most the cutoff: see setColorCutoff) are the patch.  Each is an area, as a vector (the mesh is
+    // The triangles of the patch (patchMembers) with all their corners on it (the value at a vertex at most the cutoff: see setColorCutoff) are taken.  Each is an area, as a vector (the mesh is
     // counter-clockwise from outside).  The plane that the patch covers the most area of is the one whose normal is the most along the normals of its triangles, weighted by their areas:
     // the strongest direction of the sum of area n n^T (for a flat face that is its normal, and for a bent one the one most of it faces)
     if (!has_cutoff || !mesh || color_values.size() < mesh->verts.size()) return false;
     Eigen::Matrix3d moment = Eigen::Matrix3d::Zero();
     Eigen::Vector3d sum = Eigen::Vector3d::Zero(), centre = Eigen::Vector3d::Zero();
     double area = 0;
+    const std::vector<char> member = color_field.is_valid() ? patchMembers(*mesh, color_values, color_cutoff, color_field, vars) : std::vector<char>();
+    size_t number = 0;
     for (const auto& t : mesh->branes)
     {
+        const size_t here = number++;
+        if (!member.empty() && !member[here]) continue;
         if (!(color_values[t[0]] <= color_cutoff && color_values[t[1]] <= color_cutoff && color_values[t[2]] <= color_cutoff)) continue;
         const Eigen::Vector3d a = mesh->verts[t[0]].cast<double>(), b = mesh->verts[t[1]].cast<double>(), c = mesh->verts[t[2]].cast<double>();
         const Eigen::Vector3d vector = 0.5 * (b - a).cross(c - a);
@@ -2206,8 +2605,6 @@ int Shape::sweepControlOf(const Shape* point) const
 // Whether a point is one of the points a body of points -- morph_polyhedron, morph_body -- is made of: a number its gizmo moves is one of the numbers the control points of the body are made of
 bool Shape::morphUses(const Shape* point) const
 {
-    // (H164, measured 2026-11-09 in the window: a body meshed from its field has no drawing data, so hasMorph() is false for it, and then no point was "a point of a body": the wheel over a point zoomed the view
-    // instead of changing its influence.  A body of points says so itself -- `_morph_faces` -> isPointBody -- and the numbers its points move are in its field)
     if (!point || !(hasMorph() || isPointBody())) return false;
     const auto& g = point->gizmo();
     for (int a = 0; a < 3; ++a)
@@ -2348,9 +2745,7 @@ bool Shape::nativeDragOk() const
     // (a linked copy has the numbers of its original in its tree: its surfaces are pulled by them, and so the original's are -- the two are one shape, and dragging
     // either moves both)
     if (m_locked) return false;
-    // (a sweep has no surfaces to pull -- its numbers are the points', which have their own gizmos -- and pulling one meant making and compiling its whole field, in the GUI's
-    // thread, when a click that missed a point of the path landed on the tube beside it: seconds to minutes of a window that did not answer)
-    if (hasSweep() || hasMorph()) return false;
+    if (hasSweep() || (hasMorph() && !m_morphPlaced)) return false;
     buildDeps();
     const auto gizmo = pullMask();
     for (const void* d : m_deps)
@@ -2363,37 +2758,54 @@ bool Shape::nativeDragOk() const
     return false;
 }
 
-bool Shape::curveTangentAt(int index, QVector3D& t) const
+// The way the curve through the controls `cs` goes at the one numbered `index`
+static bool curveWayAt(const std::vector<libfive::pointshapes::Control>& cs, bool smoothDefault, bool closed, int index, QVector3D& t)
 {
-    if (!hasControls() || m_controls_face) return false;
-    std::vector<libfive::pointshapes::Control> cs;
-    if (!controlNumbers(vars, cs) || index < 0 || index >= int(cs.size()) || cs.size() < 2) return false;
+    if (index < 0 || index >= int(cs.size()) || cs.size() < 2) return false;
     std::vector<std::pair<int, double>> owners;
-    const auto V = libfive::pointshapes::polyline(cs, m_controls_default, m_controls_closed, 14, &owners);
+    const auto V = libfive::pointshapes::polyline(cs, smoothDefault, closed, 512, &owners);
     const int n = int(V.size());
     int at = -1;
     for (int j = 0; j < n; ++j)
         if (owners[size_t(j)].first == index && owners[size_t(j)].second == 0.0) { at = j; break; }
     if (at < 0 || n < 2) return false;
-    const int before = at > 0 ? at - 1 : (m_controls_closed ? n - 1 : at);
-    const int after = at + 1 < n ? at + 1 : (m_controls_closed ? 0 : at);
-    Eigen::Vector3d d = V[size_t(after)] - V[size_t(before)];
+    const int before = at > 0 ? at - 1 : (closed ? n - 1 : at);
+    const int after = at + 1 < n ? at + 1 : (closed ? 0 : at);
+    const Eigen::Vector3d in = V[size_t(at)] - V[size_t(before)], out = V[size_t(after)] - V[size_t(at)];
+    Eigen::Vector3d d = Eigen::Vector3d::Zero();
+    if (in.norm() > 1e-12) d += in.normalized();
+    if (out.norm() > 1e-12) d += out.normalized();
     if (!(d.norm() > 1e-12)) return false;
     d.normalize();
     t = QVector3D(float(d.x()), float(d.y()), float(d.z()));
     return true;
 }
 
-static float gizmoNumber(const std::map<libfive::Tree::Id, float>& vars, libfive::Tree::Id id)
+bool Shape::curveTangentAt(int index, QVector3D& t) const
+{
+    if (!hasControls() || m_controls_face) return false;
+    std::vector<libfive::pointshapes::Control> cs;
+    return controlNumbers(vars, cs) && curveWayAt(cs, m_controls_default, m_controls_closed, index, t);
+}
+
+bool Shape::sweepPathTangent(const Shape* point, QVector3D& t) const
+{
+    const int index = sweepControlOf(point) - int(m_sweep_profile.size());
+    if (index < 0) return false;
+    std::vector<libfive::pointshapes::Control> cs;
+    return controlNumbersOf(m_sweep_path, false, vars, cs, this) && curveWayAt(cs, m_sweep_path_default, m_sweep_closed, index, t);
+}
+
+static float gizmoNumber(const std::map<libfive::Tree::Id, float>& vars, libfive::Tree::Id id, float plain = 0.0f)
 {
     const auto it = id ? vars.find(id) : vars.end();
-    return it == vars.end() ? 0.0f : it->second;
+    return it == vars.end() ? plain : it->second;
 }
 
 QVector3D Shape::gizmoMove() const
 {
-    return QVector3D(gizmoNumber(vars, m_gizmo.move[0]), gizmoNumber(vars, m_gizmo.move[1]),
-                     gizmoNumber(vars, m_gizmo.move[2]));
+    return QVector3D(gizmoNumber(vars, m_gizmo.move[0], m_gizmo.moveAt[0]), gizmoNumber(vars, m_gizmo.move[1], m_gizmo.moveAt[1]),
+                     gizmoNumber(vars, m_gizmo.move[2], m_gizmo.moveAt[2]));
 }
 
 QVector3D Shape::gizmoCentreNow() const
@@ -2411,17 +2823,14 @@ QVector3D Shape::gizmoCentreNow() const
 
 QVector3D Shape::gizmoScale() const
 {
-    auto one = [&](libfive::Tree::Id id) {
-        const auto it = id ? vars.find(id) : vars.end();
-        return it == vars.end() ? 1.0f : it->second;
-    };
-    return QVector3D(one(m_gizmo.scale[0]), one(m_gizmo.scale[1]), one(m_gizmo.scale[2]));
+    return QVector3D(gizmoNumber(vars, m_gizmo.scale[0], m_gizmo.scaleAt[0]), gizmoNumber(vars, m_gizmo.scale[1], m_gizmo.scaleAt[1]),
+                     gizmoNumber(vars, m_gizmo.scale[2], m_gizmo.scaleAt[2]));
 }
 
 QVector3D Shape::gizmoRotate() const
 {
-    return QVector3D(gizmoNumber(vars, m_gizmo.rotate[0]), gizmoNumber(vars, m_gizmo.rotate[1]),
-                     gizmoNumber(vars, m_gizmo.rotate[2]));
+    return QVector3D(gizmoNumber(vars, m_gizmo.rotate[0], m_gizmo.rotateAt[0]), gizmoNumber(vars, m_gizmo.rotate[1], m_gizmo.rotateAt[1]),
+                     gizmoNumber(vars, m_gizmo.rotate[2], m_gizmo.rotateAt[2]));
 }
 
 QMatrix4x4 Shape::gizmoRotation(const QVector3D& degrees)
@@ -2476,9 +2885,14 @@ float Shape::gizmoMapSign() const
     return d < 0 ? -1.0f : 1.0f;
 }
 
+QMatrix4x4 Shape::rotationOf(const QVector3D& degrees) const
+{
+    return gizmoRotation(isPoint() ? QVector3D(degrees.x(), -degrees.y(), degrees.z()) : degrees);
+}
+
 QMatrix4x4 Shape::gizmoOrientation() const
 {
-    const QMatrix4x4 R = gizmoRotation(gizmoRotate());
+    const QMatrix4x4 R = rotationOf(gizmoRotate());
     return gizmoMapped() ? gizmoMapLinear() * R : R;
 }
 
@@ -2509,12 +2923,9 @@ Shape::GizmoNumbers Shape::gizmoNumbersIn(const std::map<libfive::Tree::Id, floa
         return it == v.end() ? otherwise : it->second;
     };
     GizmoNumbers g;
-    g.move = QVector3D(get(m_gizmo.move[0], 0.0f), get(m_gizmo.move[1], 0.0f), get(m_gizmo.move[2], 0.0f));
-    g.rotate = QVector3D(get(m_gizmo.rotate[0], 0.0f), get(m_gizmo.rotate[1], 0.0f), get(m_gizmo.rotate[2], 0.0f));
-    g.scale = QVector3D(get(m_gizmo.scale[0], 1.0f), get(m_gizmo.scale[1], 1.0f), get(m_gizmo.scale[2], 1.0f));
-    // An operation that carries parts and has no gizmo of its own (H96, the user: "I can still drag a union out of the visible field and it reappears only after a full render"): its one gizmo moves the numbers
-    // of its parts, all by the same amount.  Those numbers are tracked as its own move -- the first part that has one for an axis speaks for the axis -- so that it is drawn moved while it is pulled, as a shape
-    // with a gizmo of its own is, with nothing meshed and the region held by its moved box, and not meshed again at every step in a region that it has already left
+    g.move = QVector3D(get(m_gizmo.move[0], m_gizmo.moveAt[0]), get(m_gizmo.move[1], m_gizmo.moveAt[1]), get(m_gizmo.move[2], m_gizmo.moveAt[2]));
+    g.rotate = QVector3D(get(m_gizmo.rotate[0], m_gizmo.rotateAt[0]), get(m_gizmo.rotate[1], m_gizmo.rotateAt[1]), get(m_gizmo.rotate[2], m_gizmo.rotateAt[2]));
+    g.scale = QVector3D(get(m_gizmo.scale[0], m_gizmo.scaleAt[0]), get(m_gizmo.scale[1], m_gizmo.scaleAt[1]), get(m_gizmo.scale[2], m_gizmo.scaleAt[2]));
     if (!m_gizmo.present && !m_carried.empty())
     {
         for (int a = 0; a < 3; ++a)
@@ -2592,9 +3003,7 @@ bool Shape::movedBox(QVector3D& lo, QVector3D& hi) const
 
 bool Shape::previewGizmoVars(const std::map<libfive::Tree::Id, float>& changed, bool allowed)
 {
-    // Only a plain mesh of this shape can be moved as it is: with colours (they are values of a field at the places of the mesh), a result, a deformation, steps, a
-    // face or a line of points, an imported part (its triangles are placed by a matrix of their own) or a mesh that is not there yet it is made again
-    if (!allowed || (!m_gizmo.present && !carriesParts()) || m_locked || !mesh || has_color || has_result || has_deform || m_flat || hasControls() || m_isPoint ||
+    if (!allowed || (!m_gizmo.present && !carriesParts()) || m_locked || !mesh || has_result || has_deform || m_flat || hasControls() || m_isPoint ||
         exactCurrent() || m_exact || !m_steps.empty())
     {
         static const bool why = std::getenv("FIELDES_TIMING") != nullptr;
@@ -2604,7 +3013,7 @@ bool Shape::previewGizmoVars(const std::map<libfive::Tree::Id, float>& changed, 
         return false;
     }
     auto own = gizmoVars();
-    const bool carrier = !m_gizmo.present;                  // (an operation that carries parts, H96: the numbers that move its parts are what it is pulled by)
+    const bool carrier = !m_gizmo.present;
     if (carrier)
     {
         for (const Gizmo& c : m_carried)
@@ -2695,12 +3104,27 @@ bool Shape::wouldRenderDifferently(const Settings& s) const
     if (!m_geometry_known) return true;
     const RenderGeometry g = renderGeometry(s);
     if (g == m_geometry) return false;
-    // H189 (the user, 2026-11-12: "A large render should never have its render interrupted when nothing in it changes from a script change and when rendered once, never rerender when things are
-    // change that dont affect it."): the region of the scene grows with the models that are shown -- a model made visible, a model that is moved -- and a body whose box is known and lies inside the
-    // region it was meshed over AND inside the new one, at the same resolution and quality, is the same mesh in either: nothing in it changes, so nothing is drawn again and the render that is going is
-    // not interrupted (measured on the small bowl: box_1 made visible grew the region from 334 to 636 mm, and difference_2, whose tree and box were the same, was meshed twice more)
+    const bool onlyRegion = (s.min != m_last_settings.min || s.max != m_last_settings.max) && s.res == m_last_settings.res && s.quality == m_last_settings.quality &&
+                            s.autoScale == m_last_settings.autoScale;
+    if (onlyRegion && s.autoScale && !has_hint && !m_ext_valid && g.exact.empty() && m_geometry.exact.empty() && g.quality == m_geometry.quality)
+    {
+        // (a line or a face made from points, and a body drawn from the numbers of its points, are no part of the region: none of them is made over it)
+        if (hasControls() || drawnFromNumbers()) return false;
+        m_asked = s;
+        m_asked_known = true;
+        if (running) return false;
+        QVector3D lo, hi;
+        const bool known = meshSize(lo, hi);
+        const bool again = !known || cutByRegion() ||
+                           !(lo.x() >= g.lo.x() && lo.y() >= g.lo.y() && lo.z() >= g.lo.z() && hi.x() <= g.hi.x() && hi.y() <= g.hi.y() && hi.z() <= g.hi.z());
+        if (again && std::getenv("FIELDES_TIMING"))
+            fprintf(stderr, "[shape] line %d: meshed again for the region: mesh %s (%.1f %.1f %.1f)..(%.1f %.1f %.1f), made over (%.1f %.1f %.1f)..(%.1f %.1f %.1f), now (%.1f %.1f %.1f)..(%.1f %.1f %.1f), image %d\n",
+                    source_line + 1, known ? "known" : "not known", lo.x(), lo.y(), lo.z(), hi.x(), hi.y(), hi.z(), m_geometry.lo.x(), m_geometry.lo.y(), m_geometry.lo.z(),
+                    m_geometry.hi.x(), m_geometry.hi.y(), m_geometry.hi.z(), g.lo.x(), g.lo.y(), g.lo.z(), g.hi.x(), g.hi.y(), g.hi.z(), int(isSymmetryImage()));
+        return again;
+    }
     if (g.res != m_geometry.res || g.quality != m_geometry.quality || g.exact != m_geometry.exact) return true;
-    if (!g.exact.empty()) return false;                 // (drawn from triangles of its own: the region is no part of it)
+    if (!g.exact.empty()) return !(exactWithin(m_geometry.lo, m_geometry.hi) && exactWithin(g.lo, g.hi));
     if (!s.autoScale || !m_ext_valid || m_ext_stale || has_hint) return true;
     const double cell = g.res > 0 ? 1.0 / g.res : 0.0;
     const QVector3D pad(float(3 * cell), float(3 * cell), float(3 * cell));
@@ -2709,6 +3133,35 @@ bool Shape::wouldRenderDifferently(const Settings& s) const
         return a.x() >= lo.x() && a.y() >= lo.y() && a.z() >= lo.z() && b.x() <= hi.x() && b.y() <= hi.y() && b.z() <= hi.z();
     };
     return !(holds(m_geometry.lo, m_geometry.hi) && holds(g.lo, g.hi));
+}
+
+// Whether every point of the body's own triangles lies in the box: then none of them is left out when it is drawn
+bool Shape::exactWithin(const QVector3D& lo, const QVector3D& hi) const
+{
+    static const double identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const ExactMesh* mesh = m_step_exact ? m_step_exact.get() : m_exact.get();         // (as renderGeometry: a step of an optimisation first)
+    if (!mesh) return true;
+    const double* A = m_step_exact ? &identity[0] : &m_exact_matrix[0];
+    for (size_t i = 0; i + 2 < mesh->verts.size(); i += 3)
+    {
+        const double x = mesh->verts[i], y = mesh->verts[i + 1], z = mesh->verts[i + 2];
+        for (int a = 0; a < 3; ++a)
+        {
+            const float p = float(A[4 * a] * x + A[4 * a + 1] * y + A[4 * a + 2] * z + A[4 * a + 3]);
+            if (p < lo[a] || p > hi[a]) return false;
+        }
+    }
+    return true;
+}
+
+bool Shape::cutByRegion() const
+{
+    QVector3D lo, hi;
+    if (!meshSize(lo, hi)) return false;
+    // (a mesh that comes within a cell and a half of a wall was cut by it)
+    const float pad = m_geometry.res > 0 ? float(1.5 / m_geometry.res) : 0.0f;
+    return lo.x() <= m_geometry.lo.x() + pad || lo.y() <= m_geometry.lo.y() + pad || lo.z() <= m_geometry.lo.z() + pad ||
+           hi.x() >= m_geometry.hi.x() - pad || hi.y() >= m_geometry.hi.y() - pad || hi.z() >= m_geometry.hi.z() - pad;
 }
 
 Shape::RenderGeometry Shape::renderGeometry(const Settings& s) const
@@ -2784,7 +3237,31 @@ void Shape::measureExtent(const Settings& s)
     const bool again = tree.is_valid() && m_ext_failed == tree.id() && m_ext_failed_lo == s.min && m_ext_failed_hi == s.max;
     const float seconds = again ? 0.004f : 0.05f;
     QVector3D lo, hi;
-    const bool found = searchExtent(vars, s.min, s.max, lo, hi, seconds);
+    static std::map<std::string, std::pair<QVector3D, QVector3D>> extents;       // (of the thread of the window, where every search is made)
+    std::string known;
+    // (only where the search would look at all: extentSearchable says what it refuses)
+    if (built_tree.is_valid() && extentSearchable() && !has_cutoff && !m_flat && !hasMorph())
+    {
+        known = libfive::treePersistentKey(built_tree, vars);
+    }
+    if (!known.empty())
+    {
+        char region[200];
+        std::snprintf(region, sizeof(region), "|%a,%a,%a,%a,%a,%a", s.min.x(), s.min.y(), s.min.z(), s.max.x(), s.max.y(), s.max.z());
+        known += region;
+    }
+    const auto had = known.empty() ? extents.end() : extents.find(known);
+    bool found = had != extents.end();
+    if (found)
+    {
+        lo = had->second.first;
+        hi = had->second.second;
+    }
+    else
+    {
+        found = searchExtent(vars, s.min, s.max, lo, hi, seconds);
+        if (found && !known.empty()) extents.emplace(known, std::make_pair(lo, hi));
+    }
     m_ext_failed = (tree.is_valid() && !found) ? tree.id() : libfive::Tree::Id();
     if (!found)
     {
@@ -2797,10 +3274,13 @@ void Shape::measureExtent(const Settings& s)
         m_ext_hi = hi;
         m_ext_valid = true;
         m_ext_stale = false;
-        // A part that is placed turned has its size in its own frame too (the same search through the field taken through the part's placement, as the mesher sees it): the resolution is
-        // normed by that, and so does not change when the part is turned (H146).  The longest side is taken in world units: the own box times the cube root of the scale
         QMatrix4x4 M;
-        if (ownFrame(M))
+        const bool framed = ownFrame(M);
+        if (framed && M.isIdentity())
+        {
+            m_ext_own_L = double(std::max(hi.x() - lo.x(), std::max(hi.y() - lo.y(), hi.z() - lo.z())));
+        }
+        else if (framed)
         {
             bool ok = false;
             const QMatrix4x4 Mi = M.inverted(&ok);
@@ -2966,18 +3446,7 @@ double Shape::scaledResolution(const Settings& s) const
 {
     // (a body with a resolution of its own -- custom_resolution -- has it in the place of the scene's, and is scaled by its size as the scene's is)
     const double base = m_res_override > 0 ? double(m_res_override) : double(s.res);
-    // (a point is not painted -- its dot is drawn where its numbers say -- so its mesh is seen by nobody: it is meshed at the scene's plain resolution, not at a hundred samples across its little ball, which
-    // made a script of forty points cost half a minute: the user's sheep horn, 2026-10-29, "just way slower")
-    // (H217, the user, 2026-11-15, capitals: "THAT IS BROKEN THEN AND NEEDS FIXING!!!! YOU FIX THE ROOT CAUSE OBVIOUSLY, NOT THE SYMPTOM"; "Since the resolution auto scales for part 12 does not mean 12 per mm"): a RESULT is a
-    // body like any other and is normed like one.  Until 2026-11-15 a result drawn from the elements of a solver was the one exception: it was meshed at the scene's number as samples per mm, so the same number
-    // meant something else for it than for everything beside it, every script had to know it, and a plate 3.35 m across and its boundary conditions could not both be drawn: at 12 the conditions were
-    // right (120 samples across) and the result 40,000 across (minutes), at 0.1 the result was quick and the conditions one sample across.  Its colours are read from the elements at the vertices of whatever mesh is
-    // drawn, whatever its size, and the elements themselves are drawn on it)
     if (!s.autoScale || has_hint || (m_isPoint && no_paint)) return base;
-    // The resolution is NORMED by the size of the part (the user, 2026-10-29: "Make resolution be normed by the bounding box size of the part ... so that when you scale the same part it does not change its
-    // amount of triangles and when you create a huge cylinder next to a small one, they both have the same amount of vertices"): the setting says how many samples go across the longest side of the part's
-    // box -- ten for every unit of it, a hundred at the default 10 -- whatever the size of the part in mm and whatever is beside it.  The sqrt(R / L) of before made a part finer the smaller it was
-    // next to the region, and a big one cost as many samples per mm as a small one: a cube of 50 mm at "10" was 500 samples across, and took seconds
     constexpr double kAcross = 10.0;
     double L = 0;
     QVector3D lo, hi;
@@ -2985,9 +3454,6 @@ double Shape::scaledResolution(const Settings& s) const
     {
         const QVector3D size = m_ext_hi - m_ext_lo;
         L = std::max(size.x(), std::max(size.y(), size.z()));
-        // (a part that is placed turned is normed by the box it has in its own frame, not by the box it fills in the world's axes, which is larger the more it is turned: its resolution is the
-        // same however it stands -- the user, 2026-11-04, H146: "When you rotate an object, its meshing keeps the meshing direction correctly, but its resolution changes ... the render should not change")
-        // (where the search through the field could not measure that box, the script says it: the box the part had before it was placed)
         double ownL = m_ext_own_L;
         QMatrix4x4 placedAs;
         if (ownL <= 0 && m_script_own_L > 0 && !m_ext_stale && ownFrame(placedAs)) ownL = m_script_own_L;
@@ -3041,12 +3507,23 @@ int Shape::defaultDivFor(const Settings& s)
     const double feature = finestFeature();
     if (div > 0 && feature > 0 && m_ext_valid)
     {
-        // (the first level -- the picture a drag shows, and what a long render starts with -- has cells of at most a fifth of the smallest feature of the surface: a coarser one draws a thread as the
-        // random spikes of a grid it does not fit, which changes at every move of the hand.  The user, 2026-10-28: "super weird lower res renders when changing it in real time ... nauseating")
         const int fine = int(std::floor(std::log2(std::max(1.0, autoResolution(s) * feature / 5.0))));
         div = std::min(div, std::max(0, fine));
     }
     return div;
+}
+
+int Shape::coarsestDivFor(const Settings& s)
+{
+    QVector3D lo = m_ext_lo, hi = m_ext_hi;
+    if (!m_ext_valid && !meshSize(lo, hi)) return s.defaultDiv();
+    const QVector3D size = hi - lo;
+    const double L = std::max(size.x(), std::max(size.y(), size.z()));
+    if (!(L > 1e-6)) return s.defaultDiv();
+    int coarsest = std::max(0, int(std::lround(std::log2(std::max(1.0, autoResolution(s) * L / 16.0)))));
+    const double feature = finestFeature();
+    if (feature > 0) coarsest = std::min(coarsest, std::max(0, int(std::floor(std::log2(std::max(1.0, autoResolution(s) * feature / 5.0))))));
+    return coarsest;
 }
 
 int Shape::sizedDivFor(const Settings& s)
@@ -3062,9 +3539,6 @@ int Shape::sizedDivFor(const Settings& s)
     const double L = std::max(size.x(), std::max(size.y(), size.z()));
     if (!(L > 1e-6)) return s.defaultDiv();
     const double across = autoResolution(s) * L;            // (samples across the shape at the finest level)
-    // (H164, the user, 2026-11-09: "THERE IS NO COARSE LEVEL RENDER WHEN DRAGGING A POINT OUT OF A SURFACE. IT IS JUST FROZEN FOR LIKE 15 SECONDS": measured on a body of 26 points -- the first picture at 64 cells across took
-    // 1.2 s, the finest 8.5 s, and a body with more points costs more at every level.  A body of points starts at 16 cells across, two levels coarser: its first picture comes in about a tenth of a second, as the
-    // drag of a point does, and the finer levels follow one after the other)
     return std::max(0, int(std::lround(std::log2(std::max(1.0, across / (isPointBody() ? 16.0 : 64.0))))));
 }
 
@@ -3094,6 +3568,43 @@ void Shape::placedHint(QVector3D& out_lo, QVector3D& out_hi, float& out_side) co
     out_side = hint_side;
     if (!has_hint || !m_gizmo.present)
     {
+        return;
+    }
+    if (hint_own)
+    {
+        const QVector3D move = gizmoMove();
+        const QVector3D turn = gizmoRotate();
+        const QVector3D grow = gizmoScale();
+        if (!hint_run_known)
+        {
+            hint_run_move = move;
+            hint_run_turn = turn;
+            hint_run_grow = grow;
+            hint_run_known = true;
+            return;
+        }
+        QVector3D c = 0.5f * (hint_lo + hint_hi);
+        QVector3D half = 0.5f * (hint_hi - hint_lo);
+        float side = hint_side;
+        QVector3D ratio(1, 1, 1);
+        for (int a = 0; a < 3; ++a)
+            if (std::fabs(hint_run_grow[a]) > 1e-4f) ratio[a] = grow[a] / hint_run_grow[a];
+        if (ratio != QVector3D(1, 1, 1))
+        {
+            // (scaled about the middle of the cube: the pivot of a placement is the middle of the box it places)
+            half = QVector3D(half.x() * std::fabs(ratio.x()), half.y() * std::fabs(ratio.y()), half.z() * std::fabs(ratio.z()));
+            side *= std::max({std::fabs(ratio.x()), std::fabs(ratio.y()), std::fabs(ratio.z()), 1e-3f});
+        }
+        if (turn != hint_run_turn)
+        {
+            half *= 1.75f;
+            side *= 1.75f;
+        }
+        const QVector3D shift = move - hint_run_move;
+        c += m_gizmo.mapped ? m_gizmo.map.mapVector(shift) : shift;
+        out_lo = c - half;
+        out_hi = c + half;
+        out_side = side;
         return;
     }
     // The part's own-resolution cube follows its gizmo: scaled, moved by the
@@ -3211,8 +3722,6 @@ void refineForColour(libfive::Mesh& m, float detail, size_t maxVerts = std::nume
     };
     for (int level = 0; level < 10; ++level)
     {
-        // (H217: a PREVIEW level, whose triangles are far bigger than the solver's elements, is cut down to the element only as far as the budget of vertices it is given: the colour of a preview is read at every vertex of
-        // every field of the result, and cutting a coarse mesh to the size of the elements made it tens of thousands of vertices -- 25 s at one level of the plate of LE1, for a picture that the next level replaces)
         if (m.verts.size() > maxVerts) break;
         std::unordered_map<uint64_t, uint32_t> mids;      // an edge split: its midpoint vertex
         bool any = false;
@@ -3516,8 +4025,6 @@ void Shape::setResult(std::vector<FieldChannel> channels, int current,
                 float lo = v[0], hi = v[0];
                 if (m_grid.isMesh && m_grid.visibleRange && !m_grid.mfaceTet.empty())
                 {
-                    // (H219: the range of a displayed mesh is the one of the cells that are drawn -- the tetrahedra of its boundary faces; the cells inside cannot be seen, and a range over all of them put every
-                    // visible cell of a cube at the dark end of the map: "WHY IS EVERYTHING THE LOWEST VALUE???")
                     lo = std::numeric_limits<float>::max();
                     hi = std::numeric_limits<float>::lowest();
                     for (int32_t t : m_grid.mfaceTet)
@@ -3539,8 +4046,6 @@ void Shape::setResult(std::vector<FieldChannel> channels, int current,
                 }
                 if (!(hi > lo))
                 {
-                    // (every element has the same value -- a mesh of cubes of one size: the value is the middle of the colour map, not the dark end that the lowest value of a range of no width gets; the mesh was
-                    // drawn all black and its edges were lost on it, H203)
                     const float half = lo != 0.0f ? 0.5f * std::abs(lo) : 0.5f;
                     lo -= half;
                     hi += half;
@@ -3584,7 +4089,7 @@ void Shape::applyChannel()
     color_field = c.tree;
     color_lo = c.lo;
     color_hi = c.hi > c.lo ? c.hi : c.lo + 1e-6f * (1 + std::abs(c.lo));
-    applyUserRange();                    // (H191: the ends typed in the legend for this channel stand over the values' own)
+    applyUserRange();
     color_label = c.label;
     const Step* st = currentStep();
     if (st && !st->channels.empty() && !st->tree.is_valid())
@@ -3740,7 +4245,7 @@ void Shape::stashStepMesh()
     sm.region = render_bounds;
     sm.channels = channel_values;
     sm.disp = disp;
-    step_meshes[geometryKey()] = std::move(sm);
+    step_meshes[shownStepKey()] = std::move(sm);
 }
 
 void Shape::setStep(int k)
@@ -3757,7 +4262,7 @@ void Shape::setStep(int k)
     {
         tree = want;
         es_stale = true;
-        auto it = step_meshes.find(geometryKey());
+        auto it = step_meshes.find(shownStepKey());
         if (it != step_meshes.end())
         {   // meshed before: shown at once
             mesh = it->second.mesh;
@@ -4063,7 +4568,7 @@ void Shape::buildElements()
     }
     const std::vector<float>& values = m_grid.values[size_t(m_channel)];
     float vlo, vhi;
-    elementRange(vlo, vhi);                 // (the ends of the legend: the elements' own, or the ones typed in it -- H191)
+    elementRange(vlo, vhi);
     const float span = vhi - vlo;
 
     std::vector<GLfloat> tri, line;
@@ -4200,8 +4705,6 @@ void Shape::buildElements()
     upload(elem_line_vao, elem_line_vbo, line);
 }
 
-// H193 (a thin plate of 303,584 elements came out SOLID BLACK in the window: the outline of every element, 5 pixels across, covers the colours): the mean length of the outline segments and
-// the middle of them, so that the outlines can be left out where the elements are only a few pixels across (drawElements)
 void Shape::measureElementEdges(const std::vector<float>& line)
 {
     elem_edge = 0;
@@ -4238,7 +4741,6 @@ void Shape::buildMeshElements()
         if (moved) p += m_deform * QVector3D(g.mdisp[3 * size_t(v)], g.mdisp[3 * size_t(v) + 1], g.mdisp[3 * size_t(v) + 2]);
         return p;
     };
-    // The edges of the drawn tetrahedra that are not an edge of their element (the diagonal across a face of a cube) are not drawn: a hexahedron has its twelve edges and nothing else (H203)
     std::unordered_set<uint64_t> hiddenEdges;
     hiddenEdges.reserve(g.mhidden.size());
     for (size_t i = 0; i + 1 < g.mhidden.size(); i += 2)
@@ -4287,7 +4789,7 @@ void Shape::buildMeshElements()
     }
     const std::vector<float>& values = g.values[size_t(m_channel)];
     float vlo, vhi;
-    elementRange(vlo, vhi);                 // (the ends of the legend: the elements' own, or the ones typed in it -- H191)
+    elementRange(vlo, vhi);
     const float span = vhi - vlo;
 
     std::vector<GLfloat> tri, line;
@@ -4363,7 +4865,7 @@ void Shape::buildMeshElements()
 
 float Shape::displayLo() const
 {
-    if (has_result && hasUserRange()) return m_user_range.at(m_channel).first;            // (typed in the legend: H191)
+    if (has_result && hasUserRange()) return m_user_range.at(m_channel).first;
     if (has_result && m_show_elements && hasElements() && size_t(m_channel) < m_elem_lo.size())
         return m_elem_lo[size_t(m_channel)];
     return color_lo;
@@ -4377,7 +4879,6 @@ float Shape::displayHi() const
     return color_hi;
 }
 
-// H191: the ends of the colour scale, as typed in the legend.  An empty range (high not above low) is not taken: the legend keeps what it had
 void Shape::setUserRange(float lo, float hi)
 {
     setUserRangeOf(rangeKey(), lo, hi);
@@ -4572,8 +5073,6 @@ void Shape::drawElements(const QMatrix4x4& M, bool monochrome, QColor color)
     glDrawArrays(GL_TRIANGLES, 0, elem_tris);
     elem_vao.release();
     glDisable(GL_POLYGON_OFFSET_FILL);
-    // The outline of the elements: left out where they are only a few pixels across (H193: the plate of 303,584 elements, each 5 pixels, was solid black -- the outlines covered the colours).  The
-    // length of an element's edge on the screen is the mean length of the outline segments (made with them), at the middle of them, through the matrix of the picture, the largest of the three axes
     bool outline = !monochrome && elem_lines;
     if (outline && elem_edge > 0.0f)
     {
@@ -4607,9 +5106,6 @@ void Shape::drawElements(const QMatrix4x4& M, bool monochrome, QColor color)
     if (wholeElements() && clipping) glEnable(GL_CLIP_DISTANCE0);
 }
 
-// The numbers of the script, copied into a shape that has them already.  Every shape of a run has all the numbers of the script (3321 of them for the 1107 points of a mesh) and the ids are the same
-// in the same order from run to run, so the values are written in place: no node of the map is made or freed (the copy of the map made 1107 x 3321 of them at every release of a drag: with the
-// find for each number in updateVars it was 1.4 ms a shape, 1.5 s on the window's thread, H90, the stall test of 2026-11-03)
 static void assignNumbers(std::map<libfive::Tree::Id, float>& into, const std::map<libfive::Tree::Id, float>& from)
 {
     if (into.size() == from.size())
@@ -4624,9 +5120,9 @@ static void assignNumbers(std::map<libfive::Tree::Id, float>& into, const std::m
 
 bool Shape::updateFrom(Shape* other)
 {
-    assert(other->id() == id());
-    // (the same tree: only whether its gizmo is shown, and its pivot,
+    // (the same shape -- the very tree of the run before, or one that optimizes to the same: only whether its gizmo is shown, and its pivot,
     // can differ, and whether it is locked)
+    m_given = other->m_given;
     m_gizmo = other->m_gizmo;
     m_outlineMode = other->m_outlineMode;           // (when the gizmo of a profile or a line is shown: the mode of its gizmo button changes nothing in its tree)
     m_editLine = other->m_editLine;                 // (the line of the outline an image is an image of: what pressing its outline edits)
@@ -4639,13 +5135,18 @@ bool Shape::updateFrom(Shape* other)
     m_sourceId = other->m_sourceId;
     m_followId = other->m_followId;
     m_followKind = other->m_followKind;
+    m_carriedCopy = other->m_carriedCopy;
+    m_objectTreeId = other->m_objectTreeId;
     m_symDef = other->m_symDef;
     m_locked = other->m_locked;
     m_linked = other->m_linked;
+    m_morphPlaced = other->m_morphPlaced;           // (a placed copy of a part drawn from its corners: its own gizmo, see setMorphPlaced)
     m_isPoint = other->m_isPoint;
-    // (what kind of point it is -- a corner, a spline point, a round corner: the picture of its dot -- is what the script says NOW.  A double click on a dot changes the kind in the text, the run makes a new shape that
-    // stands for this one, and this one kept the kind it had: the dot changed only when the file was closed and opened -- the user, 2026-11-11, H172: "The point type icon does not change in real time")
     m_point_style = other->m_point_style;
+    m_meshCorners = other->m_meshCorners;
+    m_meshFrame = other->m_meshFrame;
+    m_meshFaceTris = other->m_meshFaceTris;
+    m_previewFacesOk = other->m_previewFacesOk;
     m_hasPointPos = other->m_hasPointPos;
     m_pointPos = other->m_pointPos;
     m_liveTerms = other->m_liveTerms;
@@ -4653,14 +5154,23 @@ bool Shape::updateFrom(Shape* other)
     m_appLabel = other->m_appLabel;
     m_appShown = other->m_appShown;
     bool started = false;
+    if (other->hint_own)
+    {
+        hint_run_move = other->gizmoMove();
+        hint_run_turn = other->gizmoRotate();
+        hint_run_grow = other->gizmoScale();
+        hint_run_known = true;
+    }
+    else
+        hint_run_known = false;
     // The part's own render (its cube and resolution) is what the script says NOW: roi_resolution gives other ones when the models
     // of the scene change.  If that changes what is meshed, this render goes again with it -- and only then
     // (a hint the script no longer gives -- the bin of a custom_resolution row -- goes: the shape is drawn at the scene's again)
     if ((other->has_hint || has_hint) &&
         (has_hint != other->has_hint || hint_lo != other->hint_lo || hint_hi != other->hint_hi || hint_res != other->hint_res ||
-         hint_side != other->hint_side || hint_scene_res != other->hint_scene_res))
+         hint_side != other->hint_side || hint_scene_res != other->hint_scene_res || hint_own != other->hint_own))
     {
-        setRenderHint(other->hint_lo, other->hint_hi, other->hint_res, other->hint_side, other->hint_scene_res);
+        setRenderHint(other->hint_lo, other->hint_hi, other->hint_res, other->hint_side, other->hint_scene_res, other->hint_own);
         if (m_geometry_known && wouldRenderDifferently(m_last_settings))
         {
             startRender(RenderSettings { m_last_settings, defaultDivFor(m_last_settings), m_last_alg });
@@ -4713,9 +5223,6 @@ bool Shape::updateFrom(Shape* other)
     bool varsChanged = false;
     if (m_isPoint && no_paint)
     {
-        // A point is not drawn from them and renders nothing, whichever of them changed: it takes the numbers that the new shape of this run was made with -- the map of 3321 numbers of a mesh of 1107
-        // points -- as they are, by swapping, with no walk over them (the walk was 0.4 ms a shape, 0.5 s of every release of a dragged point, H90).  The new shape is discarded after this and takes the
-        // old numbers with it
         vars.swap(other->vars);
     }
     else
@@ -4757,8 +5264,6 @@ void Shape::buildDeps() const
         // (the field of a sweep or a prism that is not made is not walked: the numbers it is made of are the ones of its points, which are below)
         if (m_field_ready.load() || !(hasSweep() || hasPrism() || hasMorph()))
         {
-            // (a point is not drawn from its field: the numbers its tree is made of are read from the tree as it was made, without the optimized tree and the eight evaluators, 1 to 3 ms each -- 50 of them, the images
-            // of the points of the horn, were made after every run that changed a number, the user, 2026-11-10: putting a point in a body takes seconds.  The tree as it was made has every number the optimized one has)
             if (m_isPoint && !m_field_ready.load())
             {
                 add(built_tree);
@@ -4769,9 +5274,6 @@ void Shape::buildDeps() const
                 add(tree);
             }
         }
-        // (a body of points: the numbers its control points are made of.  They are read from the plan of the direct reading, which walks every node once: a tree for each of the 2241 numbers of a mesh of 747
-        // points was flattened and walked one by one, which is what the first step of a drag waited for, 714 ms in the log of the window, H90.  A control that has an operation the plan does not do -- an oracle --
-        // is walked tree by tree as before)
         bool controlsKnown = false;
         if (!m_morph_controls.empty())
         {
@@ -4862,8 +5364,6 @@ bool Shape::updateVars(const std::map<libfive::Tree::Id, float>& vs)
     int div = MESH_DIV_NEW_VARS_SMALL;
     std::vector<libfive::Tree::Id> used;            // (the numbers this shape uses that changed)
 
-    // The numbers of the script that this shape has and that are not what it has: found by walking the two maps side by side when they hold the same ids (they do, for every shape of a run: a find
-    // for each of the 3321 numbers of a mesh of 1107 points was most of the 1.4 ms a shape took, H90), by a find for each when they do not
     std::vector<std::pair<std::map<libfive::Tree::Id, float>::iterator, float>> differing;
     {
         bool sameIds = vs.size() == vars.size();
@@ -4894,8 +5394,6 @@ bool Shape::updateVars(const std::map<libfive::Tree::Id, float>& vs)
         {
             const float before = va->second;
             va->second = v.second;      // (kept: the next render takes the whole map)
-            // A point is not painted: its number is kept and nothing is rendered, whichever numbers it uses.  Asking which it uses builds its field, 1 ms for each of the 1107 points of a mesh, which is the
-            // 1.1 s that the first step of a drag waited for on the window's thread (H90, the stall test of 2026-11-03)
             if (m_isPoint && no_paint) continue;
             // ...but only a variable this shape uses makes it render again
             if (!usesVar(v.first))
@@ -5072,6 +5570,7 @@ void Shape::setPictureMesh(std::shared_ptr<libfive::Mesh> picture, float alpha)
 
 void Shape::draw(const QMatrix4x4& M)
 {
+    if (offScreen()) return;
     if (mesh && !gl_ready)
     {
         initializeOpenGLFunctions();
@@ -5094,16 +5593,22 @@ void Shape::draw(const QMatrix4x4& M)
         // A continuous colour map is made per fragment from the interpolated value; the categories of the boundary conditions' map and a patch (one colour for all its vertices) are the colours themselves
         lut_in_use = has_color && color_values.size() == mesh->verts.size() && !has_cutoff && color_map != "bc";
         size_t vk = 0;
+        bool bounded = false;
         for (auto& v0 : mesh->verts)
         {
+            const bool stands_for_none = vk == 0 && v0.isZero(0.0f) && mesh->verts.size() > 1;
             const Eigen::Vector3f v = deform ? Eigen::Vector3f(v0 + m_deform * dd[vk]) : Eigen::Vector3f(v0);
             vk++;
             const auto v_ = v.template cast<double>().array().eval();
             // Track mesh's bounding box
-            if (i == 0)
+            if (stands_for_none)
+            {
+            }
+            else if (!bounded)
             {
                 mesh_bounds.lower = v_;
                 mesh_bounds.upper = v_;
+                bounded = true;
             }
             else
             {
@@ -5167,6 +5672,13 @@ void Shape::draw(const QMatrix4x4& M)
             tris[i++] = t[0];
             tris[i++] = t[1];
             tris[i++] = t[2];
+        }
+        // (a patch of a surface draws its own triangles only, see patchMembers; the others are made empty)
+        if (has_cutoff && color_field.is_valid() && color_values.size() == mesh->verts.size())
+        {
+            const std::vector<char> member = patchMembers(*mesh, color_values, color_cutoff, color_field, vars);
+            for (size_t tr = 0; tr < mesh->branes.size(); ++tr)
+                if (!member[tr]) tris[3 * tr] = tris[3 * tr + 1] = tris[3 * tr + 2] = 0;
         }
         tri_vbo.create();
         tri_vbo.setUsagePattern(QOpenGLBuffer::StaticDraw);
@@ -5278,7 +5790,16 @@ void Shape::draw(const QMatrix4x4& M)
         glUniform1i(Shader::basic->uniformLocation("use_rest"), 1);
         glUniform1i(Shader::basic->uniformLocation("patch_mode"), (has_cutoff || has_floor) ? 1 : 0);
         vao.bind();
+        const bool forward = selected || has_cutoff;
+        const GLboolean offsetWas = forward ? glIsEnabled(GL_POLYGON_OFFSET_FILL) : GL_FALSE;
+        if (forward)
+        {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            if (has_cutoff) glPolygonOffset(-2.0f, -8.0f);
+            else glPolygonOffset(-1.0f, -2.0f);
+        }
         glDrawElements(GL_TRIANGLES, mesh->branes.size() * 3, GL_UNSIGNED_INT, NULL);
+        if (forward && !offsetWas) glDisable(GL_POLYGON_OFFSET_FILL);
         vao.release();
         glUniform1i(Shader::basic->uniformLocation("lut_mode"), 0);
         glUniform1i(Shader::basic->uniformLocation("patch_mode"), 0);
@@ -5289,6 +5810,7 @@ void Shape::draw(const QMatrix4x4& M)
 
 void Shape::drawMonochrome(const QMatrix4x4& M, QColor color)
 {
+    if (offScreen()) return;
     if (gl_ready && m_show_elements && hasElements())
     {
         drawElements(M, true, color);
@@ -5318,10 +5840,6 @@ void Shape::drawMonochrome(const QMatrix4x4& M, QColor color)
 
 void Shape::startRender(Settings s, libfive::BRepAlgorithm alg)
 {
-    // A point is not painted -- its dot is drawn where its numbers say -- so nobody sees its mesh: its extent is not searched for and it is not meshed at all.  The 692 points of a mesh that is imported as a body
-    // of points (the user, 2026-11-03, H90: "it took a long time and when dragging points it sometimes froze the program") cost 20 s of the extent search and 56 s of the mesher's time -- 28 s of a window
-    // that did not answer, again after every edit of the script, which a point let go of is -- for balls that nothing draws.  Such a shape has no render to wait for: done() is true, as it is for a shape
-    // that has not been asked to render yet
     if (m_isPoint && no_paint)
     {
         if (std::getenv("FIELDES_TIMING")) fprintf(stderr, "[shape] line %d: a point is not rendered (no extent, no mesh)\n", source_line + 1);
@@ -5400,7 +5918,7 @@ void Shape::startRender(RenderSettings s)
             for (int a = 0; a < 3; ++a) run_deform[a] = deform_tree[a];
             run_has_deform = has_deform;
             run_color_detail = color_detail;
-            step_rendering = geometryKey();
+            step_rendering = shownStepKey();
             run_step_exact = m_step_exact;
         }
         if (s.div == MESH_DIV_NEW_VARS ||
@@ -5430,6 +5948,7 @@ void Shape::startRender(RenderSettings s)
 
         target_div = s.div;
         m_runGizmo = gizmoNumbersIn(cache_vars);        // (the gizmo numbers this render's mesh will be of: the ones the evaluators hold)
+        m_runCarried = carriedPivotIn(cache_vars);      // (and where its parts stand, see ownPivot)
 
         // (a level waiting in the thread pool has done nothing yet: without
         // this it would still show the last level's finished meshing)
@@ -5474,6 +5993,22 @@ void Shape::startRender(RenderSettings s)
             run_heavy = force_low || expected > 150000.0;
         }
         if (m_flat || hasControls() || hasPrism() || hasSweep() || hasMorph()) run_flat_vars = vars;
+        m_runCornerHeld = m_cornerHeld;
+        m_runPreviewPos.clear();
+        m_runPreviewTris.clear();
+        if (!hasMorph() && cornerPreviewOk() && !m_cornerHeld.empty())          // (only while a corner is held: every other picture of a plain import is the mesh of its field, as ever)
+        {
+            m_runPreviewPos.reserve(m_meshCorners.size());
+            for (int k = 0; k < int(m_meshCorners.size()); ++k)
+            {
+                const QVector3D p = m_meshFrame.map(meshCornerFile(k));
+                m_runPreviewPos.push_back(Eigen::Vector3f(p.x(), p.y(), p.z()));
+            }
+            m_runPreviewTris = m_meshFaceTris;
+            if (m_meshFrame.determinant() < 0)
+                for (size_t i = 0; i + 2 < m_runPreviewTris.size(); i += 3)
+                    std::swap(m_runPreviewTris[i + 1], m_runPreviewTris[i + 2]);
+        }
         m_run_virtual_on = m_virtual_on;
         m_run_virtual_after = m_virtual_after;
         m_run_virtual_pos = m_virtual_pos;
@@ -5554,10 +6089,11 @@ void Shape::setGrabbed(bool g)
     }
 }
 
-void Shape::setSelected(bool s)
+void Shape::setSelected(bool s, bool part)
 {
-    bool changed = selected != s;
+    bool changed = selected != s || partLit != (s && part);
     selected = s;
+    partLit = s && part;
     if (changed)
     {
         emit(redraw());
@@ -5595,6 +6131,37 @@ Shape::dragFrom(const QVector3D& v)
         m_pullEdge = std::fabs(at.first) < m_pullBand;
     }
     auto e = new libfive::JacobianEvaluator(pullField(), vars);
+    m_pullIdle.clear();
+    if (mesh && mesh->verts.size() > 1 && !isFlat() && !m_unsigned)
+    {
+        Eigen::Vector3f lo = mesh->verts[1], hi = mesh->verts[1];
+        for (size_t i = 1; i < mesh->verts.size(); ++i)         // (the first vertex of a mesh stands for none)
+        {
+            lo = lo.cwiseMin(mesh->verts[i]);
+            hi = hi.cwiseMax(mesh->verts[i]);
+        }
+        const float reach = 0.002f * (hi - lo).norm();          // (not "near": that is a macro of the Windows headers)
+        const size_t step = std::max<size_t>(1, mesh->verts.size() / 4000);
+        std::set<libfive::Tree::Id> used;
+        size_t looked = 0, on = 0;
+        for (size_t i = 1; i < mesh->verts.size(); i += step)
+        {
+            ++looked;
+            if (!(std::fabs(e->value(mesh->verts[i])) <= reach)) continue;
+            ++on;
+            for (const auto& g : e->gradient(mesh->verts[i]))
+            {
+                if (std::fabs(g.second) > 1e-6f) used.insert(g.first);
+            }
+        }
+        if (looked && on * 5 >= looked * 4)
+        {
+            for (const auto& kv : vars)
+            {
+                if (!used.count(kv.first)) m_pullIdle.insert(kv);
+            }
+        }
+    }
     auto o = e->valueAndPush({v.x(), v.y(), v.z()});
     return std::make_pair(e, o.second);
 }
@@ -5625,7 +6192,7 @@ void Shape::onFutureFinished()
         if (next_follows) next.div = MESH_DIV_EMPTY;
     }
     if (m_cache_on.load()) emit(cacheStateChanged());
-    if (bm.mesh != nullptr && step_rendering != geometryKey())
+    if (bm.mesh != nullptr && step_rendering != shownStepKey())
     {   // a render of a geometry no longer shown: kept when it is finished, not shown
         std::shared_ptr<libfive::Mesh> m(bm.mesh);
         if (target_div == 0)
@@ -5639,9 +6206,6 @@ void Shape::onFutureFinished()
         }
         bm.mesh = nullptr;
     }
-    // H165 (the user, 2026-11-09, with the log of his own hand test: "THE TASK STATES TAHT WHILE MOVING THE GIZMO THIS HAPPENS AND WHEN YOU LET GO IT SNAPS BACK TO THE RIGHT POSITON"): the part and the pivot of its gizmo were the same
-    // to 0.000 until a render that had been running when the gizmo was pressed finished in the middle of the drag; from then on the part was 7.8 mm from the pivot for as long as the gizmo was held, and the render after the
-    // release put it right.  While a gizmo is held the mesh that is drawn moved is exact, and that mesh is of numbers that the render did not know: it is not replaced.  The render at the release takes the new numbers
     if (bm.mesh != nullptr && m_gizmoHeld && mesh)
     {
         delete bm.mesh;
@@ -5653,7 +6217,29 @@ void Shape::onFutureFinished()
         step_disp.clear();
         lines_dirty = true;
         mesh.reset(bm.mesh);
+        {
+            bool bounded = false;
+            size_t vk = 0;
+            for (const auto& v0 : mesh->verts)
+            {
+                if (vk++ == 0 && v0.isZero(0.0f) && mesh->verts.size() > 1) continue;
+                const auto v_ = v0.template cast<double>().array().eval();
+                if (!bounded)
+                {
+                    mesh_bounds.lower = v_;
+                    mesh_bounds.upper = v_;
+                    bounded = true;
+                }
+                else
+                {
+                    mesh_bounds.lower = mesh_bounds.lower.array().cwiseMin(v_);
+                    mesh_bounds.upper = mesh_bounds.upper.array().cwiseMax(v_);
+                }
+            }
+            if (!bounded) mesh_bounds = libfive::Region<3>({0,0,0}, {0,0,0});
+        }
         m_meshGizmo = m_runGizmo;                       // (the new mesh is of the numbers its render started with; shown moved when the shape has been dragged since)
+        m_meshCarried = m_runCarried;
         refreshPreview();
         m_outlines = std::move(bm.outlines);
         m_outline_curves = std::move(bm.curves);
@@ -5672,7 +6258,7 @@ void Shape::onFutureFinished()
             applyChannel();
         }
         if (has_color && color_auto && !color_values.empty()) autoRangeFromValues();
-        applyUserRange();                       // (H191: the ends typed in the legend stand over the values' own, after every mesh)
+        applyUserRange();
 
         gl_ready = false;
         emit(gotMesh());
@@ -5690,7 +6276,7 @@ void Shape::onFutureFinished()
             {
                 default_div--;
             }
-            else if (t > 50)
+            else if (t > 50 && default_div < coarsestDivFor(m_last_settings))
             {
                 default_div++;
             }
@@ -5706,6 +6292,12 @@ void Shape::onFutureFinished()
                            || next.div == MESH_DIV_NEW_TREE)
     {
         startRender(next);
+    }
+    else if (m_asked_known && target_div == 0 && cutByRegion() &&
+             (m_asked.min != m_geometry.lo || m_asked.max != m_geometry.hi))
+    {
+        m_asked_known = false;
+        startRender(m_asked, m_last_alg);
     }
     else
     {
@@ -5788,17 +6380,40 @@ libfive::Tree::Id Shape::getUniqueId(
     // (a sweep or a prism whose field is not made is told from the others by its points and by the tree it was built as -- see identityKey --, not by a tree it
     // would have to make and co-optimise: seconds for a sweep)
     if (!m_field_ready.load() && (hasSweep() || hasPrism() || hasMorph())) return nullptr;
-    // (a point is drawn as a dot from its numbers, its field is not read: its own tree, made one with the other trees of the run, tells it from the others.  H90, measured in a window with an import of
-    // 1106 points: every run made the optimized tree and the eight evaluators of every point, twice (the two setShapes of a run), 4 to 12 s each time on the thread of the window)
     if (isPoint()) return built_tree.cooptimize(canonical).id();
     ensureField();
     return base_tree.cooptimize(canonical).id();
 }
 
-QString Shape::identityKey(std::unordered_map<libfive::TreeDataKey, libfive::Tree>& canonical)
+QString Shape::contentKeyOf(const libfive::Tree& t)
+{
+    if (!t.is_valid()) return QString();
+    for (const auto& known : m_contentKeys)
+        if (known.first.id() == t.id()) return known.second;
+    const QString key = QString::fromStdString(libfive::treeContentKey(t));
+    m_contentKeys.emplace_back(t, key);
+    return key;
+}
+
+bool Shape::matchableByContent() const
+{
+    // (a point is cheap as it is; a sweep, a prism and a body of points are told by the trees they were built as, which a run keeps or makes anew)
+    if (!built_tree.is_valid() || isPoint()) return false;
+    return !(hasSweep() || hasPrism() || hasMorph());
+}
+
+QString Shape::identityKey(std::unordered_map<libfive::TreeDataKey, libfive::Tree>& canonical, bool byContent)
 {
     QString key = colorKey();
+    bool colourByContent = has_color && color_field.is_valid() && !hasSweep() && !hasMorph();
+    if (colourByContent)
+        key = (byContent ? contentKeyOf(color_field) : QString::number(quintptr(color_field.cooptimize(canonical).id()))) + key.mid(key.indexOf('|'));
     if (opacity < 0.999f) key += QString("|alpha%1").arg(int(opacity * 1000));        // (the same geometry drawn see-through -- alpha= -- is another shape)
+    if (m_flat && hasFlatFrame())
+    {
+        key += "|frame";
+        for (const libfive::Tree& t : m_frame_trees) key += QString(",%1").arg(t.is_valid() ? quintptr(t.cooptimize(canonical).id()) : quintptr(0));
+    }
     if (!m_prism_points.empty())
     {
         const auto pid = [&](const libfive::Tree& t) { return t.is_valid() ? quintptr(t.cooptimize(canonical).id()) : quintptr(0); };
@@ -5818,7 +6433,7 @@ QString Shape::identityKey(std::unordered_map<libfive::TreeDataKey, libfive::Tre
     if (hasSweep())
     {
         const auto sid = [&](const libfive::Tree& t) { return t.is_valid() ? quintptr(t.cooptimize(canonical).id()) : quintptr(0); };
-        key += QString("|sweep %1 %2 %3%4|f%5").arg(m_sweep_profile.size()).arg(m_sweep_path.size()).arg(m_sweep_closed ? 1 : 0).arg(m_sweep_free ? "F" : "").arg(quintptr(built_tree.id()));
+        key += QString("|sweep %1 %2 %3%4%5|f%6").arg(m_sweep_profile.size()).arg(m_sweep_path.size()).arg(m_sweep_closed ? 1 : 0).arg(m_sweep_free ? "F" : "").arg(QString(m_sweep_offset ? "o" : "") + (m_sweep_round_start ? "r" : "") + (m_sweep_round_end ? "e" : "")).arg(quintptr(built_tree.id()));          // (offset or scaled sections: not the same mesh)
         for (const auto* list : {&m_sweep_profile, &m_sweep_path})
         {
             for (const ControlPoint& c : *list)
@@ -5891,6 +6506,7 @@ std::unique_ptr<libfive::Mesh> Shape::prismMesh(const std::vector<libfive::point
     for (const auto& c : cs) where.push_back(c.pos);
     double frame[9];
     if (!libfive::pointshapes::planeOf(where, frame)) return nullptr;
+    pullPositive(frame);
     const auto verts = libfive::pointshapes::polyline(cs, smoothDefault, true, steps);
     if (verts.size() < 3) return nullptr;
     const Eigen::Vector3d o(frame[0], frame[1], frame[2]), u(frame[3], frame[4], frame[5]), w(frame[6], frame[7], frame[8]);
@@ -5995,11 +6611,24 @@ Shape::BoundedMesh Shape::renderMesh(RenderSettings s)
         }
     }
     mesh_settings.min_feature = 1 / (res / (1 << s.div));
-    // A surface is a thin shell around its sheet: at a coarse level its cells are bigger than what it bends by and the sheet comes out ragged, which a handle drag (that meshes it again from the coarsest
-    // level at every step) shows over and over (the user, 2026-11-04: "seemingly SPAZZES OUT EVEN MORE WIHT HANDLE DRAGS").  A surface is never coarser than one level above its final cell
     if (m_unsigned) mesh_settings.min_feature = 1 / (res / (1 << std::min(s.div, 1)));
     mesh_settings.max_err = pow(10, -s.settings.quality);
     mesh_settings.alg = s.alg;
+    if (has_color && color_field.is_valid())
+    {
+        auto readers = std::make_shared<std::vector<std::unique_ptr<libfive::ArrayEvaluator>>>(std::max(1u, mesh_settings.workers));
+        mesh_settings.painted = [this, readers](unsigned worker, const float* xyz, size_t n, float* out) {
+            auto& e = (*readers)[worker];
+            if (!e) e.reset(new libfive::ArrayEvaluator(color_field, vars));
+            for (size_t i = 0; i < n; i += LIBFIVE_EVAL_ARRAY_SIZE)
+            {
+                const size_t count = std::min<size_t>(LIBFIVE_EVAL_ARRAY_SIZE, n - i);
+                for (size_t j = 0; j < count; ++j) e->set(Eigen::Vector3f(xyz[3 * (i + j)], xyz[3 * (i + j) + 1], xyz[3 * (i + j) + 2]), j);
+                const auto values = e->values(count);
+                for (size_t j = 0; j < count; ++j) out[i + j] = values[j];
+            }
+        };
+    }
 
     static const double identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     std::vector<std::vector<Eigen::Vector3f>> flat_outlines;
@@ -6017,8 +6646,6 @@ Shape::BoundedMesh Shape::renderMesh(RenderSettings s)
             fprintf(stderr, "[prism] line %d: %s\n", source_line + 1,
                     m ? "drawn from the numbers of its points" : ready ? "its outline cannot be cut into triangles: its field is meshed" : "its guard or its numbers do not hold: its field is meshed");
     }
-    // A body of points -- morph_polyhedron, morph_body -- is drawn from the numbers its points have now: its vertices are evaluated and its triangles drawn, no field is meshed, so a point that is dragged is
-    // followed at once (the user, 2026-10-29: "the standard is instant real time editing like the path extrude and the profile editing")
     if (!m && hasMorph())
     {
         std::vector<Eigen::Vector3f> positions;
@@ -6029,13 +6656,21 @@ Shape::BoundedMesh Shape::renderMesh(RenderSettings s)
                     m ? "drawn from the numbers of its points" : ready ? "its triangles cannot be drawn: its field is meshed" : "its numbers cannot be read: its field is meshed",
                     1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tLevel).count());
     }
+    if (!m && !hasMorph() && !m_runPreviewPos.empty())
+    {
+        m = morphMesh(m_runPreviewPos, m_runPreviewTris);
+        if (std::getenv("FIELDES_TIMING"))
+            fprintf(stderr, "[preview] line %d: %s (%.1f ms into the level)\n", source_line + 1,
+                    m ? "a plain import drawn from the places of its corners and the faces of its file" : "its faces cannot be drawn: its field is meshed",
+                    1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tLevel).count());
+    }
     if (!m && hasSweep())
     {
         SweepNumbers sn;
         const bool ready = sweepNow(run_flat_vars, sn);
         if (ready)
         {
-            sn.steps = curveSteps(double(s.settings.res)); sn.plain = true;          /* (H52c, 2026-11-03, put back at 21:40: the viewport draws the PLAIN sweep, which is what he judged better than the cleaned one -- the cleaning makes long teeth at a tight bend of a thick tube; the field, nativeMeshArrays, keeps the cleaned mesh) */          // (the resolution of the scene says how finely it is cut, as it does for what is meshed)
+            sn.steps = curveSteps(double(s.settings.res)); sn.plain = true;          // (the resolution of the scene says how finely it is cut, as it does for what is meshed)
             m = sweepMesh(sn);
         }
         if (std::getenv("FIELDES_TIMING"))
@@ -6332,7 +6967,6 @@ Shape::BoundedMesh Shape::renderMesh(RenderSettings s)
                         1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tCut).count());
         }
         const auto tChannels = std::chrono::steady_clock::now();
-        // (H217: every field of the result is read at every vertex, on all the threads the mesher uses -- one field after the other on one thread took 25 s for 20 fields at 30,000 vertices)
         const size_t readThreads = std::max<size_t>(1, es.size());
         if (result_pools.size() < result_evals.size()) result_pools.resize(result_evals.size());
         for (size_t c = 0; c < run_channels.size(); c++)
@@ -6387,7 +7021,8 @@ Shape::BoundedMesh Shape::renderMesh(RenderSettings s)
         // number of threads
         auto evaluate = [&](size_t first, size_t last, bool report) -> size_t {
             const size_t batches = (last - first + N - 1) / N;
-            const size_t T = std::max<size_t>(1, std::min<size_t>(es.size(), (batches + 3) / 4));
+            const size_t machine = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            const size_t T = std::max<size_t>(1, std::min<size_t>(std::max<size_t>(es.size(), machine), (batches + 3) / 4));
             color_evals.resize(std::max(color_evals.size(), T));
             std::atomic<size_t> next{0}, done{0};
             auto work = [&](size_t t) {
@@ -6517,10 +7152,6 @@ Shape::BoundedMesh Shape::renderMesh(RenderSettings s)
 ////////////////////////////////////////////////////////////////////////////////
 // The render cache (see Shape::setRenderCache)
 
-// The build the program is.  fieldesBuildStamp: the time of its executable, shown at the right of the status bar so that a picture of a window says which build it is from.
-// fieldesBuildKey: the newest time of the executable and of the Python library beside it, part of the key of every mesh the render cache keeps in the user's folder, so that a mesh kept by
-// another build is never read back as this one's (2026-11-03: a mesh kept at 13:36 was read by a later build at 18:57).  Both are read the first time they are asked, the window asks when it is
-// made: a window that goes on while the next build replaces the file keeps the build it started as.
 QString fieldesBuildStamp()
 {
     static const QString stamp = QFileInfo(QCoreApplication::applicationFilePath()).lastModified().toString("yyyy-MM-dd HH:mm");
@@ -6569,9 +7200,11 @@ QString cacheFile(const std::string& key)
 
 // What comes with the program: `seed-cache/render-cache` beside the executable, the meshes of what the guided tour shows and takes long to mesh, read where it is when the user's own folder has no file for
 // the key (the folder may be read-only; nothing is copied).  FIELDES_NO_SEED=1 has none; FIELDES_SEED_CACHE_DIR names the folder of the solved problems (`result-cache`), and the meshes are in `render-cache` beside it
+std::atomic<bool> g_seedsOff{false};
+
 QString seedCacheFile(const std::string& key)
 {
-    if (!qEnvironmentVariableIsEmpty("FIELDES_NO_SEED")) return QString();
+    if (g_seedsOff.load() || !qEnvironmentVariableIsEmpty("FIELDES_NO_SEED")) return QString();
     const QByteArray env = qgetenv("FIELDES_SEED_CACHE_DIR");
     const QString dir = !env.isEmpty() ? QFileInfo(QString::fromLocal8Bit(env)).absoluteDir().absoluteFilePath("render-cache")
                                        : QCoreApplication::applicationDirPath() + "/seed-cache/render-cache";
@@ -6645,6 +7278,7 @@ QString Shape::renderCacheDir()
 
 int Shape::clearRenderCache()
 {
+    g_seedsOff = true;
     int n = 0;
     for (const auto& f : QDir(renderCacheDir()).entryInfoList({"*.fdmesh", "*.fdmesh.*"}, QDir::Files))
     {
@@ -6722,9 +7356,6 @@ std::string Shape::renderCacheKey(const RenderSettings& s, const libfive::Region
         }
         resultKey += "|map|" + color_map.toStdString();
     }
-    // H189: a body whose box is known and lies inside the region it is meshed over is the same mesh whatever the room round it is -- the scene's region grows with the models that are shown --, so
-    // its key says its box (the box of the render that starts, rounded out to 64ths of its length and a few cells: the search that finds it may differ in the last digits from one region to another),
-    // not the region: the mesh that was kept when a model was shown is the one that is read when it is hidden again, and in another session whose region is another
     Eigen::Vector3d keyLo(region.lower.x(), region.lower.y(), region.lower.z()), keyHi(region.upper.x(), region.upper.y(), region.upper.z());
     bool boxKey = false;
     if (run_ext_known && res > 0)
@@ -6764,7 +7395,7 @@ bool Shape::readRenderCache(const std::string& key, BoundedMesh& out) const
     const bool userFile = f.exists();          // (a hit on the user's own folder sets the file time to now at the end: the time of a kept mesh is the time it was last used)
     if (!f.exists())
     {
-        const QString seed = seedCacheFile(key);            // (the user's own folder first)
+        const QString seed = seedCacheFile(key);
         if (seed.isEmpty()) return false;
         f.setFileName(seed);
     }

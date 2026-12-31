@@ -1,4 +1,4 @@
-''' H164, step 1 of the native morph body (the user, 2026-11-09: "ON SMALLER FILES IT SHOULD LEGIT TAKE NO TIME AT ALL. FOR LARGE FILES IT SHOULD BE REAL TIME").
+''' Step 1 of the native morph body.
 
     A plain number that has the methods of an expression (`max`, `min`, `sqrt`, `square`, `sin`, `cos`) and the arithmetic of one, so that the code that builds the patches of a body of points (morph.py) can run
     on numbers instead of building a graph of expression nodes: one Python call for each node, about 7 microseconds, 128,000 nodes for a body of 28 points.  The same arithmetic on these costs a fraction of
@@ -66,11 +66,6 @@ def wrap(v):
     ''' What `Shape.wrap` is for expressions: a number as a Num (a Num stays) '''
     return v if isinstance(v, Num) else Num(v)
 
-
-# ---- H164 step 2: the same arithmetic RECORDED as a tape of plain operations instead of worked out ------------------------------------------------------------------------------------------------------------
-# (the design is in the task H164: Shape::morphDirect already runs a flat tape on doubles at every step of a drag, but the tape is made by walking 128,000 libfive nodes that Python built one call at a time.  Here
-# the patch code writes the tape itself: each operation appends (op, a, b) to the tape of the run, a leaf is an INPUT -- one of the numbers of the points, still an expression of the var()s, worked out by the
-# viewport -- or a constant.  The ops are the ones of Shape::morphDirect.)
 
 OP_INPUT, OP_CONST, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MIN, OP_MAX, OP_SQRT, OP_SQUARE, OP_NEG, OP_SIN, OP_COS = range(13)
 

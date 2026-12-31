@@ -10,6 +10,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <map>
 #include <cmath>
 #include <queue>
@@ -384,9 +385,6 @@ libfive_tree libfive_import_mesh(const char* filename, float scale,
     return finishMeshImport(std::move(t), ok, error, mi, info);
 }
 
-// THE FIELD OF A MESH THAT WAS MADE A MOMENT AGO FROM THE SAME ARRAYS (the user, 2026-11-10: putting a point in a body takes seconds; measured on sheep_horn: the sweep of a path extrusion and the sweep of its mirror image are 81 000
-// triangles each, and making their distance fields took 154 and 197 ms at EVERY run of the script, from the same numbers).  The arrays are compared whole -- no hash that could be wrong --, the field is the same tree, so a run
-// that makes the same mesh again is given the field it made before.  Only a field that took 20 ms or more to make is kept (a small mesh costs less than keeping it), and at most six of them, the one used last kept longest
 namespace {
 struct KeptMeshField
 {
@@ -448,13 +446,21 @@ libfive_tree libfive_mesh_from_arrays(const float* xyz, uint32_t vertex_count,
     return finishMeshImport(std::move(t), ok, error, mi, info);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------------
-// SMOOTHING THE SURFACE OF A MESH (H178, the user, 2026-11-14: "The smoothing still separated different parts at even small radii like 3 mm and DID NOT ACTUALLY SMOOTH IT IN GENERAL and made the topology
-// optimizations edges SUPER JAGGED"; measured on his bowl at 2 mm: smooth(radius=3, steps=2) of the optimized part kept 50 % of its volume, in four pieces, and its surface was rougher than before).  An average of
-// copies of the FIELD is a diffusion: whatever is thinner than its radius is eaten, and with a few copies a bump smaller than the radius is only copied round.  The optimized part is a surface already, so the surface is
-// what is smoothed: Taubin's filter (the umbrella step with a weight `lambda`, which shrinks, then one with the weight `mu` < -lambda, which swells it back: what is longer than a few edges is not moved, what is shorter
-// is smoothed away, the volume stays).  Each vertex goes to the mean of its neighbours; the vertices on an edge that only one triangle has (the border of an open surface: the design stops there, a plane of the part
-// holds it) and on one that more than two have are held where they are.  `pairs` steps of the two.  1 when it was done
+libfive_tree libfive_mesh_from_arrays_later(const float* xyz, uint32_t vertex_count,
+                                            const uint32_t* tri, uint32_t tri_count)
+{
+    std::string error;
+    Tree t = mesh::meshTreeFromArraysLater(xyz, vertex_count, tri, tri_count, error);
+    libfive_mesh_import_info info;
+    return finishMeshImport(std::move(t), error.empty(), error, mesh::MeshImportInfo(), &info);
+}
+
+void libfive_forget_kept_meshes()
+{
+    std::lock_guard<std::mutex> lock(g_keptMeshLock);
+    keptMesh().clear();
+}
+
 extern "C" int libfive_mesh_smooth(float* xyz, uint32_t vertex_count, const uint32_t* tri, uint32_t tri_count, int32_t pairs, float lambda, float mu)
 {
     if (!xyz || !tri || vertex_count < 4 || tri_count < 4 || pairs < 1) return 0;
@@ -532,13 +538,29 @@ extern "C" int libfive_mesh_smooth(float* xyz, uint32_t vertex_count, const uint
     return 1;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------------
-// THE LEVELS OF A CATMULL-CLARK SUBDIVISION AS WEIGHTS (the user, 2026-11-10: putting a point in a body takes seconds; the weights of the vertices of the finest mesh over the points of the net it starts from took
-// 0.4 s of Python for a body of 36 points, and were made again whenever a point was put in, since the faces were new).  The same steps as morph.py's _cc_step, then the limit position, on the same numbers: a mesh of quadrilaterals with
-// the weights of every vertex over the points of the first mesh, `kind` of every vertex (0 the points that the steps make: a crease through them if two crease edges meet there, a corner if more; 1 a corner; 2 smooth), the crease
-// edges; `level` - 1 steps of the rule and then the LIMIT position of every vertex.  The result is the rows of weights (the ones of 1e-9 or less left out), the quadrilaterals of the finest mesh, the quadrilateral of the first mesh
-// each is part of and where its four corners are in it (s, t) -- what the mesh at any number of pieces is sampled from
 namespace {
+
+// Runs fn(first, last) over [0, n) in parallel chunks
+template <typename F>
+void parallelChunks(size_t n, size_t minChunk, F fn)
+{
+    const size_t hw = std::max(1u, std::thread::hardware_concurrency());
+    const size_t threads = std::min(hw, std::max<size_t>(1, n / minChunk));
+    if (threads <= 1)
+    {
+        fn(size_t(0), n);
+        return;
+    }
+    std::vector<std::thread> pool;
+    const size_t per = (n + threads - 1) / threads;
+    for (size_t t = 0; t < threads; ++t)
+    {
+        const size_t a = t * per, b = std::min(n, a + per);
+        if (a >= b) break;
+        pool.emplace_back([&fn, a, b]() { fn(a, b); });
+    }
+    for (auto& th : pool) th.join();
+}
 
 typedef std::vector<std::pair<int32_t, double> > CcRow;
 
@@ -546,6 +568,7 @@ class CcSum
 {
 public:
     explicit CcSum(size_t n) : value(n, 0.0), seen(n, 0) {}
+    size_t size() const { return value.size(); }        // (the number of points the weights are over: what another thread's sum is made with)
     void add(const CcRow& row, double c)
     {
         for (const auto& kv : row)
@@ -606,15 +629,67 @@ std::vector<std::vector<int32_t> > ccCreaseNeighbours(size_t nv, const std::vect
     return out;
 }
 
+struct CcEdgeTable
+{
+    std::vector<uint64_t> keys;
+    std::vector<int32_t> ids;
+    size_t mask;
+    explicit CcEdgeTable(size_t most)          // (`most`: no more edges than this are put in)
+    {
+        size_t cap = 64;
+        while (cap < most * 2) cap <<= 1;
+        keys.assign(cap, ~uint64_t(0));
+        ids.assign(cap, -1);
+        mask = cap - 1;
+    }
+    size_t slot(uint64_t key) const
+    {
+        size_t i = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+        while (keys[i] != ~uint64_t(0) && keys[i] != key) i = (i + 1) & mask;
+        return i;
+    }
+    int32_t at(uint64_t key) const { return ids[slot(key)]; }
+};
+
+struct CcLists
+{
+    struct Range
+    {
+        const int32_t* a;
+        const int32_t* b;
+        const int32_t* begin() const { return a; }
+        const int32_t* end() const { return b; }
+        size_t size() const { return static_cast<size_t>(b - a); }
+    };
+    std::vector<int32_t> start, item;
+    Range operator[](size_t v) const { return Range{item.data() + start[v], item.data() + start[v + 1]}; }
+};
+
+// `each(add)` calls add(vertex, value) for every entry; it is run once to count and once to place, so the values of a vertex keep the order they are given in
+template <typename F>
+CcLists ccLists(size_t nv, F each)
+{
+    CcLists out;
+    out.start.assign(nv + 1, 0);
+    each([&](int32_t v, int32_t) { ++out.start[static_cast<size_t>(v) + 1]; });
+    for (size_t v = 0; v < nv; ++v) out.start[v + 1] += out.start[v];
+    out.item.resize(static_cast<size_t>(out.start[nv]));
+    std::vector<int32_t> place(out.start.begin(), out.start.end() - 1);
+    each([&](int32_t v, int32_t value) { out.item[static_cast<size_t>(place[static_cast<size_t>(v)]++)] = value; });
+    return out;
+}
+
 // One step of Catmull-Clark with creases on a mesh of quadrilaterals, the rule of morph.py's _cc_step; false where the mesh is not closed
 bool ccStep(const CcMesh& in, CcMesh& out, CcSum& sum)
 {
     const size_t nv = in.verts.size();
     const size_t nf = in.faces.size();
     // the edges in the order they are first met, and the two faces of each
-    std::unordered_map<uint64_t, int32_t> edgeId;
+    CcEdgeTable edgeId(nf * 4);
     std::vector<std::pair<int32_t, int32_t> > edgeEnds;
     std::vector<std::array<int32_t, 3> > edgeFaces;                  // (face, face, how many)
+    edgeEnds.reserve(nf * 2);
+    edgeFaces.reserve(nf * 2);
     for (size_t fi = 0; fi < nf; ++fi)
     {
         const auto& f = in.faces[fi];
@@ -622,14 +697,15 @@ bool ccStep(const CcMesh& in, CcMesh& out, CcSum& sum)
         {
             const int32_t a = f[k], b = f[(k + 1) % 4];
             const uint64_t key = ccEdgeKey(a, b);
-            auto it = edgeId.find(key);
-            if (it == edgeId.end())
+            const size_t at = edgeId.slot(key);
+            if (edgeId.keys[at] != key)
             {
-                it = edgeId.emplace(key, static_cast<int32_t>(edgeEnds.size())).first;
+                edgeId.keys[at] = key;
+                edgeId.ids[at] = static_cast<int32_t>(edgeEnds.size());
                 edgeEnds.emplace_back(a < b ? a : b, a < b ? b : a);
                 edgeFaces.push_back({-1, -1, 0});
             }
-            auto& ef = edgeFaces[static_cast<size_t>(it->second)];
+            auto& ef = edgeFaces[static_cast<size_t>(edgeId.ids[at])];
             if (ef[2] >= 2) return false;
             ef[static_cast<size_t>(ef[2])] = static_cast<int32_t>(fi);
             ef[2] += 1;
@@ -646,68 +722,83 @@ bool ccStep(const CcMesh& in, CcMesh& out, CcSum& sum)
     std::sort(creaseSet.begin(), creaseSet.end());
     auto isCrease = [&](int32_t a, int32_t b) { return std::binary_search(creaseSet.begin(), creaseSet.end(), ccEdgeKey(a, b)); };
 
+    constexpr size_t kChunk = 1500;
     std::vector<CcRow> fpts(nf), ev(ne);
-    for (size_t fi = 0; fi < nf; ++fi)
-    {
-        for (int k = 0; k < 4; ++k) sum.add(in.verts[static_cast<size_t>(in.faces[fi][k])], 1.0 / 4.0);
-        fpts[fi] = sum.take();
-    }
-    for (size_t e = 0; e < ne; ++e)
-    {
-        const int32_t a = edgeEnds[e].first, b = edgeEnds[e].second;
-        if (isCrease(a, b))
+    parallelChunks(nf, kChunk, [&](size_t first, size_t last) {
+        CcSum local(sum.size());
+        for (size_t fi = first; fi < last; ++fi)
         {
-            sum.add(in.verts[static_cast<size_t>(a)], 0.5);
-            sum.add(in.verts[static_cast<size_t>(b)], 0.5);
+            for (int k = 0; k < 4; ++k) local.add(in.verts[static_cast<size_t>(in.faces[fi][k])], 1.0 / 4.0);
+            fpts[fi] = local.take();
         }
-        else
+    });
+    parallelChunks(ne, kChunk, [&](size_t first, size_t last) {
+        CcSum local(sum.size());
+        for (size_t e = first; e < last; ++e)
         {
-            sum.add(in.verts[static_cast<size_t>(a)], 0.25);
-            sum.add(in.verts[static_cast<size_t>(b)], 0.25);
-            sum.add(fpts[static_cast<size_t>(edgeFaces[e][0])], 0.25);
-            sum.add(fpts[static_cast<size_t>(edgeFaces[e][1])], 0.25);
+            const int32_t a = edgeEnds[e].first, b = edgeEnds[e].second;
+            if (isCrease(a, b))
+            {
+                local.add(in.verts[static_cast<size_t>(a)], 0.5);
+                local.add(in.verts[static_cast<size_t>(b)], 0.5);
+            }
+            else
+            {
+                local.add(in.verts[static_cast<size_t>(a)], 0.25);
+                local.add(in.verts[static_cast<size_t>(b)], 0.25);
+                local.add(fpts[static_cast<size_t>(edgeFaces[e][0])], 0.25);
+                local.add(fpts[static_cast<size_t>(edgeFaces[e][1])], 0.25);
+            }
+            ev[e] = local.take();
         }
-        ev[e] = sum.take();
-    }
-    std::vector<std::vector<int32_t> > vfaces(nv), vedges(nv);
-    for (size_t fi = 0; fi < nf; ++fi)
-    {
-        for (int k = 0; k < 4; ++k) vfaces[static_cast<size_t>(in.faces[fi][k])].push_back(static_cast<int32_t>(fi));
-    }
-    for (size_t e = 0; e < ne; ++e)
-    {
-        vedges[static_cast<size_t>(edgeEnds[e].first)].push_back(edgeEnds[e].second);
-        vedges[static_cast<size_t>(edgeEnds[e].second)].push_back(edgeEnds[e].first);
-    }
+    });
+    const CcLists vfaces = ccLists(nv, [&](auto add) {
+        for (size_t fi = 0; fi < nf; ++fi)
+            for (int k = 0; k < 4; ++k) add(in.faces[fi][k], static_cast<int32_t>(fi));
+    });
+    const CcLists vedges = ccLists(nv, [&](auto add) {
+        for (size_t e = 0; e < ne; ++e)
+        {
+            add(edgeEnds[e].first, edgeEnds[e].second);
+            add(edgeEnds[e].second, edgeEnds[e].first);
+        }
+    });
     const auto cnb = ccCreaseNeighbours(nv, in.creases);
-    out.verts.clear();
-    out.verts.reserve(nv + ne + nf);
     for (size_t v = 0; v < nv; ++v)
     {
         const size_t n = vedges[v].size();
         if (n < 2 || vfaces[v].size() != n) return false;
-        if (in.kind[v] == 1 || (in.kind[v] == 0 && cnb[v].size() >= 3))
-        {
-            out.verts.push_back(in.verts[v]);
-            continue;
-        }
-        if (in.kind[v] == 0 && cnb[v].size() == 2)
-        {
-            sum.add(in.verts[v], 0.75);
-            sum.add(in.verts[static_cast<size_t>(cnb[v][0])], 0.125);
-            sum.add(in.verts[static_cast<size_t>(cnb[v][1])], 0.125);
-            out.verts.push_back(sum.take());
-            continue;
-        }
-        const double nn = static_cast<double>(n);
-        const double n2 = 1.0 / (nn * nn);
-        sum.add(in.verts[v], (nn - 2.0) / nn);
-        for (int32_t w : vedges[v]) sum.add(in.verts[static_cast<size_t>(w)], n2);
-        for (int32_t fi : vfaces[v]) sum.add(fpts[static_cast<size_t>(fi)], n2);
-        out.verts.push_back(sum.take());
     }
-    for (size_t e = 0; e < ne; ++e) out.verts.push_back(std::move(ev[e]));
-    for (size_t fi = 0; fi < nf; ++fi) out.verts.push_back(std::move(fpts[fi]));
+    out.verts.clear();
+    out.verts.resize(nv + ne + nf);
+    parallelChunks(nv, kChunk, [&](size_t first, size_t last) {
+        CcSum local(sum.size());
+        for (size_t v = first; v < last; ++v)
+        {
+            const size_t n = vedges[v].size();
+            if (in.kind[v] == 1 || (in.kind[v] == 0 && cnb[v].size() >= 3))
+            {
+                out.verts[v] = in.verts[v];
+                continue;
+            }
+            if (in.kind[v] == 0 && cnb[v].size() == 2)
+            {
+                local.add(in.verts[v], 0.75);
+                local.add(in.verts[static_cast<size_t>(cnb[v][0])], 0.125);
+                local.add(in.verts[static_cast<size_t>(cnb[v][1])], 0.125);
+                out.verts[v] = local.take();
+                continue;
+            }
+            const double nn = static_cast<double>(n);
+            const double n2 = 1.0 / (nn * nn);
+            local.add(in.verts[v], (nn - 2.0) / nn);
+            for (int32_t w : vedges[v]) local.add(in.verts[static_cast<size_t>(w)], n2);
+            for (int32_t fi : vfaces[v]) local.add(fpts[static_cast<size_t>(fi)], n2);
+            out.verts[v] = local.take();
+        }
+    });
+    for (size_t e = 0; e < ne; ++e) out.verts[nv + e] = std::move(ev[e]);
+    for (size_t fi = 0; fi < nf; ++fi) out.verts[nv + ne + fi] = std::move(fpts[fi]);
     const int32_t fbase = static_cast<int32_t>(nv + ne);
     out.faces.clear();
     out.faces.reserve(nf * 4);
@@ -751,48 +842,54 @@ bool ccStep(const CcMesh& in, CcMesh& out, CcSum& sum)
 std::vector<CcRow> ccLimit(const CcMesh& m, CcSum& sum)
 {
     const size_t nv = m.verts.size();
-    std::vector<std::vector<int32_t> > en(nv), dn(nv);
-    for (const auto& q : m.faces)
-    {
-        for (int k = 0; k < 4; ++k)
-        {
-            const size_t v = static_cast<size_t>(q[k]);
-            en[v].push_back(q[(k + 1) % 4]);
-            en[v].push_back(q[(k + 3) % 4]);
-            dn[v].push_back(q[(k + 2) % 4]);
-        }
-    }
+    const CcLists ens = ccLists(nv, [&](auto add) {
+        for (const auto& q : m.faces)
+            for (int k = 0; k < 4; ++k)
+            {
+                add(q[k], q[(k + 1) % 4]);
+                add(q[k], q[(k + 3) % 4]);
+            }
+    });
+    const CcLists dns = ccLists(nv, [&](auto add) {
+        for (const auto& q : m.faces)
+            for (int k = 0; k < 4; ++k) add(q[k], q[(k + 2) % 4]);
+    });
     auto unique = [](std::vector<int32_t>& list) {
         std::sort(list.begin(), list.end());
         list.erase(std::unique(list.begin(), list.end()), list.end());
     };
     const auto cnb = ccCreaseNeighbours(nv, m.creases);
-    std::vector<CcRow> out;
-    out.reserve(nv);
-    for (size_t v = 0; v < nv; ++v)
-    {
-        if (m.kind[v] == 1 || (m.kind[v] == 0 && cnb[v].size() >= 3))
+    std::vector<CcRow> out(nv);
+    parallelChunks(nv, 1500, [&](size_t first, size_t last) {
+        CcSum local(sum.size());
+        std::vector<int32_t> en, dn;
+        for (size_t v = first; v < last; ++v)
         {
-            out.push_back(m.verts[v]);
-            continue;
+            if (m.kind[v] == 1 || (m.kind[v] == 0 && cnb[v].size() >= 3))
+            {
+                out[v] = m.verts[v];
+                continue;
+            }
+            if (m.kind[v] == 0 && cnb[v].size() == 2)
+            {
+                local.add(m.verts[v], 4.0 / 6.0);
+                local.add(m.verts[static_cast<size_t>(cnb[v][0])], 1.0 / 6.0);
+                local.add(m.verts[static_cast<size_t>(cnb[v][1])], 1.0 / 6.0);
+                out[v] = local.take();
+                continue;
+            }
+            en.assign(ens[v].begin(), ens[v].end());
+            dn.assign(dns[v].begin(), dns[v].end());
+            unique(en);
+            unique(dn);
+            const double n = static_cast<double>(en.size());
+            const double denom = n * (n + 5.0);
+            local.add(m.verts[v], n * n / denom);
+            for (int32_t e : en) local.add(m.verts[static_cast<size_t>(e)], 4.0 / denom);
+            for (int32_t d : dn) local.add(m.verts[static_cast<size_t>(d)], 1.0 / denom);
+            out[v] = local.take();
         }
-        if (m.kind[v] == 0 && cnb[v].size() == 2)
-        {
-            sum.add(m.verts[v], 4.0 / 6.0);
-            sum.add(m.verts[static_cast<size_t>(cnb[v][0])], 1.0 / 6.0);
-            sum.add(m.verts[static_cast<size_t>(cnb[v][1])], 1.0 / 6.0);
-            out.push_back(sum.take());
-            continue;
-        }
-        unique(en[v]);
-        unique(dn[v]);
-        const double n = static_cast<double>(en[v].size());
-        const double denom = n * (n + 5.0);
-        sum.add(m.verts[v], n * n / denom);
-        for (int32_t e : en[v]) sum.add(m.verts[static_cast<size_t>(e)], 4.0 / denom);
-        for (int32_t d : dn[v]) sum.add(m.verts[static_cast<size_t>(d)], 1.0 / denom);
-        out.push_back(sum.take());
-    }
+    });
     return out;
 }
 
@@ -804,13 +901,12 @@ struct libfive_cc_levels_s
     std::vector<double> weight, corner;
 };
 
-libfive_cc_levels_t* libfive_cc_levels(int32_t vertex_count, int32_t quad_count, const int32_t* quads, const int32_t* kind,
-                                       int32_t crease_count, const int32_t* creases, int32_t level)
+namespace {
+
+// `level` - 1 steps of the rule from the first mesh, then the limit position of every vertex of the last mesh (`a`).  False where a number is out of range or the mesh is not closed
+bool ccRun(int32_t vertex_count, int32_t quad_count, const int32_t* quads, const int32_t* kind, int32_t crease_count, const int32_t* creases, int32_t level,
+           CcMesh& a, std::vector<CcRow>& limit)
 {
-    if (vertex_count < 1 || quad_count < 1 || level < 1 || !quads || !kind) return nullptr;
-    try
-    {
-    CcMesh a;
     a.verts.resize(static_cast<size_t>(vertex_count));
     for (int32_t i = 0; i < vertex_count; ++i) a.verts[static_cast<size_t>(i)].emplace_back(i, 1.0);
     a.faces.resize(static_cast<size_t>(quad_count));
@@ -821,7 +917,7 @@ libfive_cc_levels_t* libfive_cc_levels(int32_t vertex_count, int32_t quad_count,
         for (int k = 0; k < 4; ++k)
         {
             const int32_t v = quads[4 * i + k];
-            if (v < 0 || v >= vertex_count) return nullptr;
+            if (v < 0 || v >= vertex_count) return false;
             a.faces[static_cast<size_t>(i)][static_cast<size_t>(k)] = v;
         }
         a.quad[static_cast<size_t>(i)] = i;
@@ -831,17 +927,22 @@ libfive_cc_levels_t* libfive_cc_levels(int32_t vertex_count, int32_t quad_count,
     for (int32_t i = 0; i < crease_count; ++i)
     {
         const int32_t x = creases[2 * i], y = creases[2 * i + 1];
-        if (x < 0 || y < 0 || x >= vertex_count || y >= vertex_count) return nullptr;
+        if (x < 0 || y < 0 || x >= vertex_count || y >= vertex_count) return false;
         a.creases.emplace_back(x < y ? x : y, x < y ? y : x);
     }
     CcSum sum(static_cast<size_t>(vertex_count));         // (the points the weights are over are those of the first mesh)
     CcMesh b;
     for (int32_t step = 1; step < level; ++step)
     {
-        if (!ccStep(a, b, sum)) return nullptr;
+        if (!ccStep(a, b, sum)) return false;
         std::swap(a, b);
     }
-    const std::vector<CcRow> limit = ccLimit(a, sum);
+    limit = ccLimit(a, sum);
+    return true;
+}
+
+libfive_cc_levels_t* ccPack(const CcMesh& a, const std::vector<CcRow>& limit)
+{
     auto* out = new libfive_cc_levels_s();
     out->rowStart.reserve(limit.size() + 1);
     out->rowStart.push_back(0);
@@ -863,10 +964,77 @@ libfive_cc_levels_t* libfive_cc_levels(int32_t vertex_count, int32_t quad_count,
     out->corner.reserve(a.corner.size() * 8);
     for (const auto& c : a.corner) out->corner.insert(out->corner.end(), c.begin(), c.end());
     return out;
+}
+
+}   // anonymous namespace
+
+libfive_cc_levels_t* libfive_cc_levels(int32_t vertex_count, int32_t quad_count, const int32_t* quads, const int32_t* kind,
+                                       int32_t crease_count, const int32_t* creases, int32_t level)
+{
+    if (vertex_count < 1 || quad_count < 1 || level < 1 || !quads || !kind) return nullptr;
+    try
+    {
+        CcMesh a;
+        std::vector<CcRow> limit;
+        if (!ccRun(vertex_count, quad_count, quads, kind, crease_count, creases, level, a, limit)) return nullptr;
+        return ccPack(a, limit);
     }
     catch (const std::exception&)
     {
         return nullptr;                 // (a crease that is no edge, no memory: the caller says the mesh is no closed surface)
+    }
+}
+
+// AN EDGE FROM A CORNER TO A SMOOTH POINT ROUNDS OUT (morph.py _subdiv_topology): the surface with such edges sharp all along (`creases`) is blended into the one with them smooth (`plain`: the creases without them), vertex for vertex -- the same steps give the
+// same vertices -- by how much of a corner there is: `share`, one number for each point of the first mesh (1 at a corner of the cage, 0 at the other points of the cage, their means on the points of the edges and faces), smoothed over the mesh with the points
+// of the cage (the first `held`) held.  Where it is kFadeTo or more (round the corners) the surface is the sharp one, where it is kFadeFrom or less (round the smooth points, which stay exactly the points) the smooth one.  A crease that stopped half way along
+// the edge left a ragged spot at its end, with bends inward
+libfive_cc_levels_t* libfive_cc_levels_faded(int32_t vertex_count, int32_t quad_count, const int32_t* quads, const int32_t* kind, int32_t crease_count, const int32_t* creases,
+                                             int32_t plain_count, const int32_t* plain, int32_t held, const double* share, int32_t level)
+{
+    constexpr double kFadeFrom = 0.3, kFadeTo = 0.9;
+    if (vertex_count < 1 || quad_count < 1 || level < 1 || !quads || !kind || !share || held < 0 || held > vertex_count) return nullptr;
+    try
+    {
+        CcMesh a, b, c;
+        std::vector<CcRow> sharp, smooth, spread;
+        std::vector<int32_t> hold(static_cast<size_t>(vertex_count), 0);
+        std::fill(hold.begin(), hold.begin() + held, 1);
+        bool okSharp = false, okSmooth = false, okSpread = false;
+        std::thread second([&]() {
+            try { okSmooth = ccRun(vertex_count, quad_count, quads, kind, plain_count, plain, level, b, smooth); }
+            catch (const std::exception&) { okSmooth = false; }
+        });
+        std::thread third([&]() {
+            try { okSpread = ccRun(vertex_count, quad_count, quads, hold.data(), 0, nullptr, level, c, spread); }
+            catch (const std::exception&) { okSpread = false; }
+        });
+        try { okSharp = ccRun(vertex_count, quad_count, quads, kind, crease_count, creases, level, a, sharp); }
+        catch (const std::exception&) { okSharp = false; }
+        second.join();
+        third.join();
+        if (!okSharp || !okSmooth || !okSpread) return nullptr;
+        if (sharp.size() != smooth.size() || sharp.size() != spread.size()) return nullptr;
+        CcSum sum(static_cast<size_t>(vertex_count));
+        for (size_t v = 0; v < sharp.size(); ++v)
+        {
+            double s = 0.0;
+            for (const auto& kv : spread[v]) s += kv.second * share[kv.first];
+            const double u = std::min(1.0, std::max(0.0, (s - kFadeFrom) / (kFadeTo - kFadeFrom)));
+            const double w = u * u * (3.0 - 2.0 * u);
+            if (w <= 0.0) sharp[v] = std::move(smooth[v]);
+            else if (w < 1.0)
+            {
+                sum.add(sharp[v], w);
+                sum.add(smooth[v], 1.0 - w);
+                sharp[v] = sum.take();
+            }
+        }
+        return ccPack(a, sharp);
+    }
+    catch (const std::exception&)
+    {
+        return nullptr;
     }
 }
 
@@ -891,6 +1059,24 @@ void libfive_cc_copy(const libfive_cc_levels_t* r, int32_t* row_start, int32_t* 
 void libfive_cc_free(libfive_cc_levels_t* r)
 {
     delete r;
+}
+
+bool libfive_weighted_points(const double* controls, int32_t control_count, int32_t point_count, const int32_t* start,
+                             const int32_t* column, const double* weight, float* out)
+{
+    if (!controls || !start || !column || !weight || !out || control_count < 0 || point_count < 0) return false;
+    for (int32_t i = 0; i < point_count; ++i)
+    {
+        double p[3] = {0, 0, 0};
+        for (int32_t k = start[i]; k < start[i + 1]; ++k)
+        {
+            const int32_t c = column[k];
+            if (c < 0 || c >= control_count) return false;
+            for (int a = 0; a < 3; ++a) p[a] += weight[k] * controls[3 * c + a];
+        }
+        for (int a = 0; a < 3; ++a) out[3 * i + a] = static_cast<float>(p[a]);
+    }
+    return true;
 }
 
 // THE CONTROL POINTS OF A BODY OF POINTS (morph.py _subdiv_topology).  The control point at point i is  C_i = sum_j B_ij P_j  where the row B_i is the solution y of  G y = L e_i,  G = L L^T + mu I
@@ -1386,9 +1572,6 @@ float libfive_tree_eval_f(libfive_tree t, libfive_vec3 p)
 
 void libfive_tree_eval_many(const libfive_tree* trees, int n, float* out)
 {
-    // The numbers of many trees that are made of one another (the control points of a body of points: a thousand expressions that share most of their nodes), every distinct node worked
-    // out once, leaves to root -- the way the application reads them at each step of a drag (see MorphPlan in shape.cpp).  An evaluator made of each tree (libfive_tree_eval_f) walks
-    // everything the tree is made of again, so that a thousand of them cost ten seconds (H68c, the user, 2026-11-02: dragging a point out of a face lags the program).
     namespace Op = libfive::Opcode;
     struct Node { int op; int a; int b; };
     std::vector<Node> nodes;
@@ -1483,30 +1666,6 @@ void libfive_tree_eval_many(const libfive_tree* trees, int n, float* out)
     zero.x = zero.y = zero.z = 0.0f;
     for (int i = 0; i < n; ++i) out[i] = libfive_tree_eval_f(trees[i], zero);
 }
-
-namespace {
-// Runs fn(first, last) over [0, n) in parallel chunks
-template <typename F>
-void parallelChunks(size_t n, size_t minChunk, F fn)
-{
-    const size_t hw = std::max(1u, std::thread::hardware_concurrency());
-    const size_t threads = std::min(hw, std::max<size_t>(1, n / minChunk));
-    if (threads <= 1)
-    {
-        fn(size_t(0), n);
-        return;
-    }
-    std::vector<std::thread> pool;
-    const size_t per = (n + threads - 1) / threads;
-    for (size_t t = 0; t < threads; ++t)
-    {
-        const size_t a = t * per, b = std::min(n, a + per);
-        if (a >= b) break;
-        pool.emplace_back([&fn, a, b]() { fn(a, b); });
-    }
-    for (auto& th : pool) th.join();
-}
-}   // anonymous namespace
 
 bool libfive_tree_grid_stats(libfive_tree t, const float* lower3, const float* upper3,
                              int nx, int ny, int nz, double* out9)
@@ -2070,7 +2229,6 @@ struct libfive_tetmesh_
 
 static std::string g_tetmesh_message;
 
-// H225: the limits that every mesh made from now on starts from (the choice surface_fit of the meshing and analysis functions); the values of 'balanced' put them back
 void libfive_tetmesh_set_limits(double floor_ratio, double sliver_angle, double surface_tolerance, double mender_poor)
 {
     fea::MeshLimits& limits = fea::meshLimits();
@@ -2080,7 +2238,6 @@ void libfive_tetmesh_set_limits(double floor_ratio, double sliver_angle, double 
     limits.menderPoor = mender_poor;
 }
 
-// H226: the planes a symmetric part is meshed as the mirror image of a half about, from now on (the argument symmetry of the meshing and analysis functions): bits 1 x, 2 y, 4 z; 7 is every plane (the default), 0 meshes the part whole
 void libfive_tetmesh_set_symmetry(int axes)
 {
     fea::meshLimits().mirrorAxes = axes & 7;
@@ -2103,7 +2260,7 @@ libfive_tetmesh* libfive_tetmesh_mend(libfive_tree shape, int64_t node_count, co
     options.smoothSweeps = sweeps;
     options.splitBadness = split_badness;
     options.surface = surface != 0;
-    options.surfaceTolerance = fea::meshLimits().surfaceTolerance;          // (H225: the user's choice between fewer odd elements and more surface conformity, surface_fit)
+    options.surfaceTolerance = fea::meshLimits().surfaceTolerance;
     options.poor = fea::meshLimits().menderPoor;
     fea::MendStats stats;
     std::unique_ptr<Tree> tree;
@@ -2154,15 +2311,12 @@ static libfive_tetmesh* tetmeshNew(libfive_tree shape, libfive_region3 r, float 
 {
     auto m = new libfive_tetmesh_;
     std::string error;
-    // (no mending here: mesh_tet4 mends after, with libfive_tetmesh_mend.  The edges and the rims are put on by meshShape, as in an analysis: one mesher, H223 -- except for a mesh that is refined after this one, a graded mesh:
-    // the passes on the coarse lattice made the mesh of example 36 worse once it was refined (worst skewness 0.957 with them on the lattice, 0.899 without the rim pass), so it is cleaned up once, after the refinement,
-    // with libfive_tetmesh_snap)
     fea::MeshOptions plain;
     plain.mend = false;
     plain.rims = snap;
     plain.edges = snap;
     plain.smooth = snap;
-    plain.mirrorAxes = 0;       // (H226: the plain mesh is meshed whole: a symmetric part gets its mirrored mesh from libfive_tetmesh_new_symmetric, which mends the half before it mirrors it)
+    plain.mirrorAxes = 0;
     if (!fea::meshShape(Tree(shape), Eigen::Vector3d(r.X.lower, r.Y.lower, r.Z.lower),
                         Eigen::Vector3d(r.X.upper, r.Y.upper, r.Z.upper), h, m->mesh, error, plain))
     {
@@ -2184,10 +2338,6 @@ libfive_tetmesh* libfive_tetmesh_new_plain(libfive_tree shape, libfive_region3 r
     return tetmeshNew(shape, r, h, false);
 }
 
-// H226 (the user, 2026-11-16: "I meshed the bracket myself from a file and the mesh is just not symmetrical, despite the part being symmetrical"): the mesh of mesh_tet4 and mesh_tet10 for a part that is symmetric about a plane
-// through the middle of its box is the half of it mirrored, as the mesh of an analysis is (meshShapeMirrored): a lattice cut by a shape cannot be symmetric, and every pass after it (the mender, the lifting of the caps) went
-// through the whole mesh in an order that a mirror reverses.  The half is mended before it is mirrored (`mend`: what the python side asks for with optimize=True), and the mesh the call returns is then what mesh_tet4 gives:
-// libfive_tetmesh_mirrored says how many planes it was mirrored about, and when it says 0 the part has none (or only a half too thin to mesh) and the mesh is the plain one of libfive_tetmesh_new, which python mends as before
 libfive_tetmesh* libfive_tetmesh_new_symmetric(libfive_tree shape, libfive_region3 r, float h, int mend)
 {
     const Eigen::Vector3d lo(r.X.lower, r.Y.lower, r.Z.lower), hi(r.X.upper, r.Y.upper, r.Z.upper);
@@ -2213,8 +2363,6 @@ int libfive_tetmesh_mirrored(libfive_tetmesh* m)
     return int(m->mesh.mirrored);
 }
 
-// H226: the planes through the middle of a region that a shape is symmetric about, as the one decision the meshers of the python side (the grids of cubes, the Cartesian cells) make their mirrored meshes from -- the
-// same findMeshMirrors that meshShape asks: the axes (0 x, 1 y, 2 z) and the places of at most three planes, only those of the bit set `axes` looked at; returns how many
 int libfive_tetmesh_find_mirrors(libfive_tree shape, libfive_region3 r, float h, int axes, int* out_axis, double* out_at)
 {
     const Eigen::Vector3d lo(r.X.lower, r.Y.lower, r.Z.lower), hi(r.X.upper, r.Y.upper, r.Z.upper);
@@ -4005,16 +4153,14 @@ void libfive_thermal_delete(libfive_thermal* t)
 }
 
 namespace {
-// The tapes of the trees that were read at points last.  A script that looks for an edge or a corner reads the field of ONE tree a hundred times in small batches (a few dozen to a few thousand
-// points), and every read made the tape of the whole tree again -- with the numbers of the script as variables, which cannot be folded into constants, some twenty milliseconds for the tree of a
-// threaded hole: an edge cost seconds, orders of magnitude more than the field itself (the user, 2026-10-28: "unusably slow ... taking up almost all render time on the thread ... when just selecting
-// a simple edge").  The tape is kept: a read makes an evaluator of it, which is cheap, and sets the numbers.  A tape is not for two threads at once (the oracles of a tape hold what a point sets), so
-// a read of a tree locks it.  Batches of more than one chunk are read by several threads, each with a tape of its own, as before
 struct CompiledTree
 {
     CompiledTree(const Tree& t) : tree(t), deck(std::make_shared<Deck>(t)) {}
     Tree tree;                              // (kept, so that the tree the tape was made of is not freed and its address is not another tree's)
     std::shared_ptr<Deck> deck;
+    std::vector<std::shared_ptr<Deck>> others;
+    std::vector<std::unique_ptr<ArrayEvaluator>> evaluators;
+    std::map<Tree::Id, float> numbers;
     std::mutex use;
 };
 std::mutex compiledLock;
@@ -4053,6 +4199,47 @@ void readPoints(ArrayEvaluator& e, const float* xyz, float* out, size_t first, s
         for (size_t k = 0; k < count_; ++k) out[start + k] = vs(k);
     }
 }
+
+void readShared(CompiledTree& c, const float* xyz, float* out, size_t n, const std::map<Tree::Id, float>* vars)
+{
+    std::map<Tree::Id, float> numbers;
+    DefaultVars::forEach([&](Tree::Id id, float value) { numbers[id] = value; });
+    if (vars) for (const auto& v : *vars) numbers[v.first] = v.second;
+    if (numbers != c.numbers) { c.evaluators.clear(); c.numbers = numbers; }
+
+    // (at most 128 MB of kept evaluators for a tree: each holds 256 numbers a clause)
+    const size_t bytes = (c.deck->num_clauses + 1) * ArrayEvaluator::N * sizeof(float);
+    const size_t room = std::max<size_t>(1, (size_t(128) << 20) / bytes);
+    const size_t cores = std::max(1u, std::thread::hardware_concurrency());
+    const size_t threads = c.deck->oracles.empty() ? 1 : std::min(std::min(cores, room), std::max<size_t>(1, n / 16));
+    while (c.others.size() + 1 < threads) c.others.push_back(std::make_shared<Deck>(c.tree));
+    if (c.evaluators.size() < threads) c.evaluators.resize(threads);
+
+    const auto read = [&](size_t thread, size_t first, size_t last) {
+        auto& kept = c.evaluators[thread];
+        if (!kept)
+        {
+            const auto& deck = thread == 0 ? c.deck : c.others[thread - 1];
+            if (vars) kept.reset(new ArrayEvaluator(deck, *vars));
+            else      kept.reset(new ArrayEvaluator(deck));
+        }
+        readPoints(*kept, xyz, out, first, last);
+    };
+    if (threads <= 1)
+    {
+        read(0, 0, n);
+        return;
+    }
+    const size_t per = (n + threads - 1) / threads;
+    std::vector<std::thread> pool;
+    for (size_t k = 1; k < threads; ++k)
+    {
+        const size_t a = k * per, b = std::min(n, a + per);
+        if (a < b) pool.emplace_back(read, k, a, b);
+    }
+    read(0, 0, std::min(n, per));
+    for (auto& th : pool) th.join();
+}
 }
 
 void libfive_tree_eval_points_vars(libfive_tree t, const float* xyz, int n, float* out,
@@ -4066,8 +4253,7 @@ void libfive_tree_eval_points_vars(libfive_tree t, const float* xyz, int n, floa
     {
         const auto compiled = compiledTreeOf(tree);
         std::lock_guard<std::mutex> use(compiled->use);
-        ArrayEvaluator e(compiled->deck, m);
-        readPoints(e, xyz, out, 0, size_t(n));
+        readShared(*compiled, xyz, out, size_t(n), &m);
         return;
     }
     parallelChunks(size_t(n), 4096, [&](size_t first, size_t last) {
@@ -4095,8 +4281,7 @@ void libfive_tree_eval_points(libfive_tree t, const float* xyz, int n, float* ou
     {
         const auto compiled = compiledTreeOf(tree);
         std::lock_guard<std::mutex> use(compiled->use);
-        ArrayEvaluator e(compiled->deck);                // (the numbers the kernel knows the variables by: DefaultVars)
-        readPoints(e, xyz, out, 0, size_t(n));
+        readShared(*compiled, xyz, out, size_t(n), nullptr);     // (the numbers the kernel knows the variables by: DefaultVars)
         return;
     }
     parallelChunks(size_t(n), 4096, [&](size_t first, size_t last) {
@@ -4713,12 +4898,52 @@ void libfive_tree_save_slice(libfive_tree tree, libfive_region2 R, float z, floa
     cs->saveSVG(f);
 }
 
+namespace {
+
+class CancelWithRun
+{
+public:
+    explicit CancelWithRun(const BRepSettings& settings)
+        : m_watch([this, &settings] {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            while (!m_done)
+            {
+                if (libfive::run_progress::cancelFlag().load())
+                {
+                    settings.cancel.store(true);
+                    break;
+                }
+                m_wake.wait_for(lock, std::chrono::milliseconds(50));
+            }
+        })
+    {}
+
+    ~CancelWithRun()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_done = true;
+        }
+        m_wake.notify_all();
+        m_watch.join();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    bool m_done = false;
+    std::thread m_watch;        // (the last member: it runs as soon as it is made, and uses the ones above)
+};
+
+}   // namespace
+
 libfive_mesh* libfive_tree_render_mesh_(libfive_tree tree, libfive_region3 R,
                                         const BRepSettings& settings,
                                         const std::map<Tree::Id, float>* vars = nullptr)
 {
     Region<3> region({R.X.lower, R.Y.lower, R.Z.lower},
                      {R.X.upper, R.Y.upper, R.Z.upper});
+    const CancelWithRun stop_with_run(settings);
     std::unique_ptr<Mesh> ms;
     if (vars && !vars->empty())
     {
@@ -4805,6 +5030,7 @@ libfive_mesh_coords* libfive_tree_render_mesh_coords(libfive_tree tree,
                      {R.X.upper, R.Y.upper, R.Z.upper});
     BRepSettings settings;
     settings.min_feature = 1/res;
+    const CancelWithRun stop_with_run(settings);
     auto ms = Mesh::render(Tree(tree), region, settings);
     if (ms.get() == nullptr)
     {
@@ -4847,8 +5073,9 @@ bool libfive_tree_save_mesh(libfive_tree tree, libfive_region3 R, float res, con
 
     BRepSettings settings;
     settings.min_feature = 1/res;
+    const CancelWithRun stop_with_run(settings);
     auto ms = Mesh::render(Tree(tree), region, settings);
-    return ms->saveSTL(f);
+    return ms && ms->saveSTL(f);
 }
 
 bool libfive_evaluator_save_mesh(libfive_evaluator evaluator, libfive_region3 R, const char *f)
@@ -4872,13 +5099,16 @@ bool libfive_tree_save_meshes(
     BRepSettings settings;
     settings.min_feature = 1/res;
     settings.max_err = pow(10, -quality);
+    const CancelWithRun stop_with_run(settings);
     std::list<const libfive::Mesh*> meshes;
+    bool complete = true;
     for (unsigned i=0; trees[i] != nullptr; ++i){
         auto ms = Mesh::render(Tree(trees[i]), region, settings);
+        if (!ms) { complete = false; break; }       // (stopped with the run: no file of half the bodies)
         meshes.push_back(ms.release());
     }
 
-    const bool out = Mesh::saveSTL(f, meshes);
+    const bool out = complete && Mesh::saveSTL(f, meshes);
     for (auto& m : meshes) {
         delete m;
     }

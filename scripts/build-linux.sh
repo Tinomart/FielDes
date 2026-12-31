@@ -107,7 +107,7 @@ if [ "$PACKAGE" = 1 ]; then
     rsync -a "$SRC/docs" "$SRC/translations" "$OUT/"
     # (the scripts of the Help page "Validation and accuracy": the checks that a user can run again; the internal tests folder is not packaged)
     rsync -a --exclude '__pycache__' "$SRC/validation" "$OUT/"
-    # (the custom blocks folder is EMPTY in a build: the user's own blocks go there -- the user, 2026-10-28: "A new build should have an empty custom blocks folder".  It is made here and not copied, because
+    # (the custom blocks folder is EMPTY in a build: the user's own blocks go there.  It is made here and not copied, because
     # the repository does not keep a folder with no file in it)
     mkdir -p "$OUT/blocks"
     # (the solved problems of the guided tour, made by scripts/make-seed-cache.ps1 from the solvers that are packaged: not in git, a file is made for one version of the solvers)
@@ -133,12 +133,12 @@ if [ "$PACKAGE" = 1 ]; then
               --exclude 'ensurepip' --exclude 'lib2to3' --exclude 'site-packages' --exclude 'config-*' --exclude 'turtle.py' \
               --exclude 'EXTERNALLY-MANAGED' "$d/" "$PYLIB/"
     done
-    # (H200: the Python itself, as the Windows package has it (runtime/python3/python.exe): the program embeds Python and does not need it, but the console does -- `pip install`, `env new` run a Python
+    # (the Python itself, as the Windows package has it (runtime/python3/python.exe): the program embeds Python and does not need it, but the console does -- `pip install`, `env new` run a Python
     # (pyenv.runtime_python looks for runtime/python3/bin/python3).  The machine's own executable is copied; its libraries are collected and its rpath is set with the others below)
     PYEXE=$(readlink -f "$(python3 -c 'import sys; print(sys.executable)')")
     mkdir -p "$OUT/runtime/python3/bin"
     cp -L "$PYEXE" "$OUT/runtime/python3/bin/python3"
-    # (H200: the pip of the console. The Python above leaves ensurepip out; the pip WHEEL that ensurepip carries is all the console needs -- it runs a wheel as it is, see pyenv._bundled_pip --, so it is put
+    # (the pip of the console. The Python above leaves ensurepip out; the pip WHEEL that ensurepip carries is all the console needs -- it runs a wheel as it is, see pyenv._bundled_pip --, so it is put
     # where pyenv looks: Debian and Ubuntu keep it in /usr/share/python-wheels and link to it from ensurepip/_bundled, so the file itself is copied)
     mkdir -p "$PYLIB/ensurepip/_bundled"
     for w in "$PURE"/ensurepip/_bundled/pip-*.whl /usr/share/python-wheels/pip-*.whl; do

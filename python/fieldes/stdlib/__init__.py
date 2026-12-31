@@ -15,6 +15,7 @@ from fieldes.stdlib.custom_resolution import *
 from fieldes.stdlib.cad_import import *
 from fieldes.stdlib.excluded import *
 from fieldes.stdlib.tessellated_import import *
+from fieldes.stdlib.tessellation import *
 from fieldes.stdlib.mesh_import import *
 from fieldes.stdlib.importing import *
 from fieldes.stdlib.exporting import *
@@ -56,6 +57,9 @@ _excluded.install()
 # Every function that makes a model takes position=, rotation=, scale= and alpha= (see fieldes.stdlib.placement)
 from fieldes.stdlib.placement import install as _install_placement
 _install_placement(globals())
+
+from fieldes.stdlib import alpha_args as _alpha_args
+_alpha_args.install(globals())
 
 # progress(fraction, text): your own long computations on the progress bar
 from fieldes.run_progress import progress

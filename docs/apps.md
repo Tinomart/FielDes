@@ -162,7 +162,7 @@ the bar shows how far the script has got, and when it is done the **Outputs** li
 **Open** and **Show in folder**. Closing the window while the app runs asks first.
 
 The form **remembers** what was chosen last time, per app. A file dropped on the window goes into the first file input (the one whose
-filter has its extension). `Ctrl+Return` runs. File → **Read the app again** (F5) re-reads the file.
+filter has its extension). `Ctrl+Return` runs. File → **Reload app** (F5) re-reads the file.
 
 The windows are programs of their own: you can have several apps open, and the editor beside them.
 

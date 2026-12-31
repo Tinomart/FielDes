@@ -50,13 +50,10 @@ class Tutorial : public QObject
 {
     Q_OBJECT
 public:
-    /*  `loadTour` puts the tour's model in the editor (false if the user's own script is in the way and they said no)  */
     Tutorial(QMainWindow* window, View* view, Editor* editor, std::function<bool()> loadTour, QObject* parent = nullptr);
     ~Tutorial() override;
 
     bool active() const { return m_active; }
-    /*  The document in the editor is the model the tour wrote there, not the user's: no question about saving it is asked while the tour is on, and it is not marked as changed
-     *  when the tour ends  */
     bool ownsDocument() const { return m_ownsDocument; }
 
     /*  The welcome card: start the tour, or not (the first time FielDes runs)  */
@@ -107,7 +104,7 @@ private:
     enum Place { Auto, Right, Left, Below, Above, Center, InsideTopRight, InsideBottom, InsideBottomLeft };
 
     void buildSteps();
-    QString chapterTitle(int chapter) const;
+    static QString chapterTitle(int chapter);
     QString chapterAbout(int chapter) const;        // (what the chapter is about: the description on the card that ends the chapter before it)
     void saveProgress();                            // (the step that is open, and the chapters that are done, in the settings)
     int resumeIndex() const;                        // (the step the tour was left at: the first of the first chapter when it never was)
@@ -200,7 +197,7 @@ private:
     double m_baseline = 0;                  // (what a step compares the user's work with)
     QString m_baselineText;                 // (the same, when the work is a stretch of the script)
     bool m_scriptBroken = false;            // (the script has an error: the step that starts from the work of the step before puts the model of its own there instead -- each step has its state)
-    bool m_viewTouched = false;             // (the user has pressed in the view or turned the wheel since a step put its own model there: its camera is theirs)
+    bool m_viewTouched = false;
     QTimer m_poll;
     QTimer m_tick;
     QVector<QRect> m_holes;
@@ -218,7 +215,7 @@ private:
     bool m_ownsDocument = false;            // (the tour's model is the document in the editor: see ownsDocument)
     bool m_menuTriggered = false;           // (the entry of the menu the step is about has been chosen, or the menu it holds has opened)
     QVector<QMetaObject::Connection> m_menuConns;    // (what tells that: connected when the step opens, undone when it changes)
-    bool m_cardMoved = false;               // (the user dragged the card: it stays where they put it until the step changes)
+    bool m_cardMoved = false;
     bool m_demoHolding = false;             // (a "Show me" has made what it shows and it is on the screen for a moment before everything is put back)
     int m_busyTicks = 0;                    // (how long, in polls, the script has been running or the viewport drawing: past a second the card says it is working)
     bool m_noteBusy = false;                // (the line under the card's text says that now)

@@ -160,7 +160,6 @@ void drawKind(QPainter& p, const QString& type, const QColor& c, const QString& 
     }
     else if (type == "simulation" && domain == "mesh")
     {
-        // a mesh (not a result: the user, 2026-11-03, "dont make meshing be marked as simulation"): a patch of triangles, its nodes marked
         const double xs[3] = {2.4, 8.0, 13.6};
         const double ys[3] = {2.6, 8.0, 13.4};
         p.setPen(QPen(alpha(c, 200), 1.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -1637,15 +1636,10 @@ bool drawCell(QPainter& p, const QString& kind, const QColor& c)
     return false;
 }
 
-// The pictures of what the Optimization section of the menus is made of: what designs for an analysis, and what an optimization is given -- each its own (the user, 2026-11-02: "get different icons")
 bool drawOptimization(QPainter& p, const QString& name, const QColor& c)
 {
-    // ---- the Optimization section of the menus: what designs for an analysis, and what an optimization is given -- each its own picture (the user, 2026-11-02: "this should be ordered into its own
-    // optimization section here, obviously and get different icons, just like I told you everything new gets")
     if (name == "topology_optimization")
     {
-        // a part with the material taken out where the load does not need it: the block it started as, dashed, and the truss of two chords and a zig-zag that is left of it (the user, 2026-11-04: the plate with
-        // three holes "looks like a robot face")
         p.setPen(QPen(alpha(c, 170), 1.0, Qt::DashLine, Qt::RoundCap));
         p.setBrush(Qt::NoBrush);
         p.drawRoundedRect(QRectF(1.4, 2.8, 13.2, 10.4), 1.2, 1.2);

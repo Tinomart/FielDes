@@ -46,19 +46,12 @@ namespace fea {
 // (It is a tolerance, not a derived law: the two sides of an imported part are tessellated on their own and differ from each other by a few hundredths of an element -- measured 0.020 to 0.028 on the bracket.)
 constexpr double kSurfaceTolerance = 0.06;
 
-// H225 (the user, 2026-11-15: "The threshold of when elements are removed ... sound like something that should be an argument that the user can choose to have an active choice between less odd elements or more
-// surface conformity"): the numbers that decide what the mesher gives up are one choice, made by the user (the argument surface_fit of the meshing and analysis functions, sim_mesh.py), and the numbers below
-// are what a mesh is made with while a choice stands.  'balanced', the default, is what the mesher has always done; 'surface' puts the edges and the skin first (the mender takes fewer elements out, poorer
-// tetrahedra are accepted beside an edge), 'elements' puts the elements first (the mender works on every tetrahedron under 0.70 and may take the skin further off the exact surface to do it; the skin gets
-// coarser and the mesh takes longer -- measured on the real bracket).  Set with libfive_tetmesh_set_limits; every MeshOptions starts from them
 struct MeshLimits
 {
     double floorRatio = 0.15;                   // the poorest mean ratio that a move of a node onto an edge or a corner may leave a tetrahedron (the edge pass and the bite pass)
     double sliverAngle = 10.0;                  // the smallest dihedral angle, in degrees, that such a move may leave in a tetrahedron
     double surfaceTolerance = kSurfaceTolerance;    // how far the skin may stand off the exact surface, as a fraction of the element size: the mender's collapses of the skin, the check of a mirrored mesh
     double menderPoor = 0.6;                    // the mean ratio under which the mender takes a tetrahedron for poor and swaps, collapses or splits it (tetmender.hpp MendOptions::poor): the threshold of when elements are removed
-    // H226 (the user, 2026-11-16: "this should certainly be an argument for each meshing that can turn it off. But I would definitely have it on by default"): the planes a part that is symmetric about them is meshed as the mirror image
-    // of a half about, as a bit set (1 x, 2 y, 4 z): 7, every plane, is the default and 0 meshes the part whole (the argument symmetry of the meshing and analysis functions, sim_mesh.py).  meshShape looks at it itself
     int mirrorAxes = 7;
 };
 MeshLimits& meshLimits();
@@ -100,46 +93,23 @@ struct MeshOptions
     bool features = true;
     double featureAngle = 30.0;
     double featureReach = 0.6;
-    // The spacing of the lattice along each axis is adjusted -- never more than a twentieth coarser than h, as much finer as it takes (at most a half) -- so that the region is a whole number of cubes across
-    // and both its faces lie on the planes of the cube corners (H202): the element size is a target that the mesh fits to the body, not a request
-    // that is rounded off wherever the lattice falls, and the edges and corners of the body lie on lines and at points of the lattice.
-    // false: the same spacing h along every axis (FIELDES_TET_FIT=0)
     bool fit = true;
     // The poor tetrahedra of the lattice cut are made better by the passes of Netgen's volume optimization (tetmender.hpp; the raw lattice of the body in the box that an
     // analysis was given had 449 tetrahedra with a scaled Jacobian below 0.2 and 699 with a skewness above 0.85 in the 17,000 of the imported bracket at 6 mm, the mended one 9 and 52).
     // `mendSurface` false: nothing on the surface moves or changes (the half of a mesh that is mirrored: the nodes on the plane stay on it).  FIELDES_TET_MEND=0: no mending
     bool mend = true;
     bool mendSurface = true;
-    // H223 (the user, 2026-11-14, of the real example 05 in his window: the rims of its bores were SAWTOOTHED -- of the 62 nodes that the rims of four bores of 20 mm hold at 4 mm, 2 were on them, the others
-    // stood off by up to 0.6 of an element, where mesh_tet4, which had a python pass for it, put 60 on them): the nodes on the RIM of a flat face -- the circle where a bore meets the face of an arm -- are
-    // put on it before the mending.  The lattice cannot: the field is zero all over a flat face (it is the maximum of the face's and the wall's), so the distance of a node on the face to the rim cannot be
-    // read at the node, and the crease pass above puts the node on a point of the tangent planes whose Newton step then leaves the crease.  FIELDES_TET_RIMS=0: none
     bool rims = true;
-    // H223, the edges (the same order, "the edges along the arms are wavy and there are spiky triangles along the creases"; measured on the bracket at 4 mm: 8.2 % of the boundary faces of the analysis mesh lean more than 12 degrees
-    // away from the field in their middle, 4.2 % of mesh_tet4's, which has a python pass for it): the nodes of the faces that lean away from the field are put on the edge or the corner of the body that the lattice cut across,
-    // before the rims.  FIELDES_TET_EDGES=0: none
     bool edges = true;
-    // H223 (the user, 2026-11-14, of the surface triangles on the real bracket: "THAT IS HOW SALOME MESHES TETS IN YOUR VIEW OR WHAT"): the skin made regular after the edges and the rims, as the surface optimizer of
-    // Netgen does (MeshOptimize2d smoothing): the nodes of the smooth parts of the surface go along the surface towards the middle of their neighbours and are put back on it.  Not for a graded mesh, whose triangles
-    // are meant to differ in size.  FIELDES_TET_SMOOTH=0: none
     bool smooth = true;
-    // H223 (the user, 2026-11-14: "the defects are less frequent, but more noticable ... it looks like sore thumb"; the worst triangles of the skin all touch a node of a crease, and 15 % of the nodes of a crease have
-    // two chain edges that differ by more than 1.5): the nodes along an edge or the rim of a flat face are spaced evenly along it, as Netgen's surface optimizer spaces the points of an edge.  Only with `smooth`.
-    // FIELDES_TET_CHAINS=0: none
     bool chains = true;
-    // H223 (found by the NAFEMS LE1 benchmark, 2026-11-15: at three element sizes of nine the stress at the tip of the hole read 14 to 29 % high, the mesh had no node at the corner where the wall of the hole, the plane of symmetry
-    // and a face of the plate meet, and the two edges that end there stopped half an element short of it): a node at the end of the chain of an edge is moved along the edge to the corner where the surface closes it, when that
-    // is within an element.  Only with `edges`.  FIELDES_TET_CORNERS=0: none
     bool corners = true;
     // The poorest mean ratio that a move of a node onto a rim may leave a tetrahedron round it (0.3; 0.1 for a graded mesh, where the layers meet the walls in flat tetrahedra)
     double rimFloor = 0.3;
-    // H225: the choice between fewer odd elements and more surface conformity, see MeshLimits (the values that stand when the options are made)
     double floorRatio = meshLimits().floorRatio;
     double sliverAngle = meshLimits().sliverAngle;
     double surfaceTolerance = meshLimits().surfaceTolerance;
     double menderPoor = meshLimits().menderPoor;
-    // H226: the planes (bits 1 x, 2 y, 4 z) a part that is symmetric about them is meshed as the mirror image of a half about; 0: the part is meshed whole.  meshShape finds the planes itself and mirrors
-    // (every analysis, mesh_tet4 and mesh_tet10 get the symmetric mesh from that one place); the half of a mirrored mesh, which has holdPlanes, is never mirrored again
     int mirrorAxes = meshLimits().mirrorAxes;
     // Planes (axis, where) the mesh is the half of a mesh that is mirrored about: the nodes on them are held and the faces on them kept (meshShapeMirrored)
     std::vector<std::pair<int, double>> holdPlanes;
@@ -155,16 +125,8 @@ bool meshShape(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector
                double h, TetMesh& out, std::string& error,
                const MeshOptions& options = MeshOptions());
 
-/*  H223 (the user, 2026-11-14: "WHY NOT HAVE EVERYTHING BE A PART OF THE KERNEL", "DONT HAVE TWO FUCKING MESHERS"): the clean-up of the surface of a tetrahedral mesh, in the kernel and nowhere else: the edges and corners of the
- *  body that the lattice cut across put back (options.edges), then the nodes on the rim of a flat face put on it (options.rims, options.rimFloor).  meshShape does it on the mesh it makes; this does it on a mesh that was
- *  refined after it (the graded mesh of mesh_tet4).  The boundary is made again first; `edgesSnapped` and `rimsSnapped` of the mesh say how many nodes were moved  */
 void snapSurface(TetMesh& mesh, const Tree& shape, const MeshOptions& options);
 
-/*  H193: the lattice vertices of a mesh at spacing h that lie near the surface of a shape, for a look at how thick the material is there.  A wall thinner than the lattice is lost, or half filled, and
- *  isosurface stuffing says nothing: it is the thickness of the walls against the spacing that decides (a plate of 1.5 mm held 41 % of its volume at spacings of 2.5 and 1.9 mm and all of it from 1.5, a tube
- *  with a wall of 1 mm 58 % at 1.0 and all of it from 0.8).  `nearby` counts the vertices whose value, the field taken as a distance, is under `reach` of the spacing on either side; `pos` and `value` are a
- *  sample of them (every `stride`-th, at most the number asked for) with the field's value there; `vertices` and `inside` count the vertices of the lattice and those inside the shape (a tetrahedron cut
- *  from the lattice has about 6 of them per vertex that is inside); `h` is the spacing the lattice was fitted to  */
 struct SurfaceProbe
 {
     double h = 0;
@@ -213,12 +175,6 @@ struct MeshQuality
 
 MeshQuality meshQuality(const TetMesh& mesh);
 
-/*  H192 (the user, 2026-11-13: "Add rotation restraint control to the fixed restraint with the same vector based restriction input as for the translational restriction"):
- *  a restraint of the TURNING of a set of nodes.  A tetrahedron has no rotation of its own, so the turn of a support's region is the mean turn of its nodes about an axis
- *  through their centre: theta = sum_i coef_i . u_i (the nodes' displacements u_i, coef_i = (axis x r_i) / sum |axis x r_j|^2, r_i the node's place from the centre), the
- *  angle a rotation about the axis by theta moves a rigid body by.  It is held at `target` (radians) by a penalty, the energy 1/2 stiffness (theta - target)^2 added to the
- *  stiffness matrix -- a stiff spring on the mean turn, stiffer than any part (a thousand times the stiffness the nodes have against turning), so the turn is held to a
- *  thousandth of what it would be.  The directions the support holds node by node are not in it (a held direction has no displacement to turn with)  */
 struct TurnConstraint
 {
     std::vector<uint32_t> node;

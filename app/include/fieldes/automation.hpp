@@ -56,6 +56,8 @@ protected:
     QStringList m_lines;
     int m_next=0;
     QTimer m_timer;
+    QString m_waitPath;             // (waitfile: the file that the lines after it wait for; empty when no wait is on)
+    qint64 m_waitUntil = 0;         // (waitfile: the time, in ms since 1970, at which the wait ends without the file)
     QMap<QString, Handler> m_handlers;
 };
 

@@ -1,9 +1,6 @@
 '''
 The body law: every body is a Body, and the field of a Body is its true signed distance.
 
-The user, 2026-11-12 and 2026-11-13 (capitals): "ANY OPERATION THAT PRODUCED A BODY HAS TO FUNDAMENTALLY NOT BE ABLE TO PRODUCE ANYTHING THAT IS NOT A TRUE DISTANCE FIELD ... AS A PART OF THE TYPE
-ITSELF"; "THE BODIES FIELD HAS TO BE A TRUE SIGNED DISTANCE FIELD. That is the DIFFERENCE BETWEEN A FIELD AND A BODY. A Field can be anything arbitrary, a body is always TRUE SIGNED DISTANCE."
-
 The type is fieldes.shape.Body.  This module is the one funnel that makes it hold for everything the library does -- no operation is named here, and an operation that is written tomorrow is
 covered without a line about it:
 
@@ -35,64 +32,74 @@ _SKIPPED = ('progress',)    # (a function that is no operation on shapes: it rep
 def _promote(value):
     ''' Everything in the result of a call that is a body is made one (in place); the result is handed back as it is '''
     t = type(value)
-    if t is Shape:
+    if isinstance(value, Shape):
         become_body(value)
     elif t is tuple or t is list:
         for item in value:
             ti = type(item)
-            if ti is Shape:
+            if isinstance(item, Shape):
                 become_body(item)
             elif ti is tuple or ti is list:
                 _promote(item)
     return value
 
 
+def _plain(v, flipped):
+    ''' The body `v` is the shape it is inside the library -- a Shape, or the subclass of Shape it was made as -- until the call is over '''
+    flipped.append((v, type(v)))
+    v.__class__ = type(v)._plain_class
+
+
 def _demote(values, flipped):
     ''' The bodies among `values` (and in the lists and tuples among them) are given as the plain shapes they are inside the library, until the call is over '''
     for v in values:
         t = type(v)
-        if t is Body:
-            v.__class__ = Shape
-            flipped.append(v)
+        if isinstance(v, Body):
+            _plain(v, flipped)
         elif t is list or t is tuple:
             for w in v:
-                if type(w) is Body:
-                    w.__class__ = Shape
-                    flipped.append(w)
+                if isinstance(w, Body):
+                    _plain(w, flipped)
 
 
 def _field_of(v, flipped):
     ''' A body where a function reads fields: its field.  (The field of a body that is its own distance is the body itself: it is given as a plain shape for the call) '''
-    if type(v) is not Body:
+    if not isinstance(v, Body):
         return v
     f = v.field
-    if type(f) is Body:
-        f.__class__ = Shape
-        flipped.append(f)
+    if isinstance(f, Body):
+        _plain(f, flipped)
     return f
 
 
-def law(fn):
-    ''' `fn` under the body law (see the top of this file) '''
+def law(fn, own=False):
+    ''' `fn` under the body law (see the top of this file).  `own`: `fn` is a method that a subclass of Shape defines itself, so its first argument is that object as it is, never its field '''
     makes_field = getattr(fn, '_makes', None) == 'field'
     reads = makes_field or bool(getattr(fn, '_reads_field', False))
+    first = 1 if own else 0
+    named = tuple(getattr(fn, '_reads_args', ()))
+    at = tuple(list(inspect.signature(fn).parameters).index(n) for n in named)
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         flipped = []
-        if reads:
-            args = tuple(_field_of(a, flipped) for a in args)
-            if kwargs:
-                kwargs = {k: _field_of(v, flipped) for k, v in kwargs.items()}
-        else:
-            _demote(args, flipped)
-            if kwargs:
-                _demote(kwargs.values(), flipped)
         try:
+            _demote(args[:first], flipped)
+            if reads:
+                args = args[:first] + tuple(_field_of(a, flipped) for a in args[first:])
+                if kwargs:
+                    kwargs = {k: _field_of(v, flipped) for k, v in kwargs.items()}
+            else:
+                if named:
+                    args = tuple(_field_of(a, flipped) if i in at else a for i, a in enumerate(args))
+                    kwargs = {k: _field_of(v, flipped) if k in named else v for k, v in kwargs.items()}
+                _demote(args[first:], flipped)
+                if kwargs:
+                    _demote(kwargs.values(), flipped)
             out = fn(*args, **kwargs)
         finally:
-            for b in flipped:
-                b.__class__ = Body
+            for b, cls in reversed(flipped):
+                b.__class__ = cls
         if not makes_field:
             _promote(out)
         return out
@@ -114,6 +121,16 @@ def install(namespace):
             namespace[name] = law(fn)
             WRAPPED.append(name)
     return WRAPPED
+
+
+def install_class(made, cls):
+    ''' The methods that a subclass of Shape defines itself (a terrain's height_at, chunks ...) are under the law for its body class `made`, as the library's methods are for a Body '''
+    for klass in cls.__mro__:
+        if klass is Shape:
+            break
+        for name, fn in list(klass.__dict__.items()):
+            if name not in made.__dict__ and _wrappable(name, fn):
+                setattr(made, name, law(fn, own=True))
 
 
 def install_methods():

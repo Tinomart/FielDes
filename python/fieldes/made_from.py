@@ -69,11 +69,21 @@ def carried(shape, depth=0):
     return out
 
 
+def from_import(shape, depth=0):
+    ''' Whether a model is an imported part, or is made of one (through any number of steps) '''
+    if getattr(shape, '_imported', False):
+        return True
+    if depth > 24:
+        return False
+    return any(from_import(m, depth + 1) for m in getattr(shape, '_made_from', None) or ())
+
+
 def _note_carried(value):
     ''' A model made of others that has no numbers of its own to be placed by carries the gizmos of its parts (`value._carried`): the viewport moves, turns and scales those with it -- the one
-        position of an operation is where its parts put it, and the operation and its parts stay on top of each other (the user, 2026-11-03, H93: "the operation and the underlying parts should
-        always stay on top of each other ... only a one way link is necessary").  Nothing of it is written in the script: the parts and the operation are what the script says they are '''
+        position of an operation is where its parts put it, and the operation and its parts stay on top of each other.  Nothing of it is written in the script: the parts and the operation are what the script says they are '''
     if getattr(value, '_gizmo', None) is not None or hasattr(value, 'xyz') or callable(getattr(value, '_remake', None)) or getattr(value, '_sweep_ppos', None) is not None:
+        return
+    if from_import(value):
         return
     found, seen = [], set()
     for g in carried(value):
@@ -115,7 +125,7 @@ def _smallest_feature(shape, depth=0):
 
 def _note_feature(value, made):
     ''' A model made of others has the smallest feature of theirs: a difference of a threaded rod and a cylinder is drawn at a resolution that shows the turns of the thread, not at the one the
-        cylinder asks for (the user, 2026-10-28: the rim of the hole was torn lumps) '''
+        cylinder asks for '''
     node = value
     for _ in range(8):
         if getattr(node, '_feature_size', None) is not None:

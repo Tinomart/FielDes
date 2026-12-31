@@ -337,10 +337,10 @@ def _problem(shape, boundary, k, element_size, bounds, what, element='tet', mesh
         element_size = default_element_size(shape, lo, hi, 40.0, 1000000) if element == 'tet' else max(size) / 40.0
     element_size = float(element_size)
     if mesh is None and element in ('hex', 'hex_basic'):
-        element_size = _fitted_voxel_size(lo, hi, element_size)         # (the voxels fitted to the part, H202)
+        element_size = _fitted_voxel_size(lo, hi, element_size)
     pad = 1e-6 * max(max(size), 1e-9)
     if element == 'tet':
-        pad = 0.0                   # (the lattice of the tetrahedra is fitted to the region: its faces on the part's faces exactly, not a hair off them -- H202)
+        pad = 0.0
     region = libfive_region_t()
     for i, axis in enumerate((region.X, region.Y, region.Z)):
         axis.lower, axis.upper = lo[i] - pad, hi[i] + pad
@@ -531,7 +531,6 @@ def _thermal_analysis(shape, boundary, material=aluminium, element_size=None, bo
 ################################################################################
 # Topology optimization of a thermal analysis: the call is topology_optimization (fea.py), this is its thermal side
 
-# The numbers a thermal analysis gives are analysis results too (H91): `thermal_analysis_1.max_temperature` -- see analysis_results.wrap_numbers
 from fieldes.stdlib.analysis_results import rebind as _rebind, wrap_class as _wrap_class
 _wrap_class(ThermalResult)
 
@@ -570,7 +569,7 @@ def topology_optimization_thermal(analysis, conditions, iterations=None, filter_
     from fieldes.stdlib.fea import _optimization_analyses, _symmetry_request
     if getattr(lib, 'libfive_tetthermal_optimize_density', None) is None:
         raise FeaError('this FielDes library is too old for topology optimization of a thermal analysis')
-    iterations = 20 if iterations is None else iterations         # (H185: the default of every optimization is 20)
+    iterations = 20 if iterations is None else iterations
     if not conditions:
         raise TypeError("topology_optimization: say what the design is for -- conditions=[minimize(max_temperature_1), keep_below(volume_fraction_1, 0.3), ...]")
     if grow:

@@ -96,7 +96,7 @@ struts of a lattice (the cell map included), any expression of them. A field wit
 TPMS lattice, a field an analysis solved, a mesh distance field) is kept in memory for the session and is computed again in
 the next one — the cache never writes a file it could not read back. The files are in `field-cache` beside the render
 cache (`FIELDES_FIELD_CACHE_DIR` moves them); the folder holds at most 3 GB, oldest first out.
-**Settings → Clear the caches** deletes them together with the kept meshes of the render cache. Pressing the restart button of a script does the same before it runs again: a restart is a clean run.
+**Settings → Clear caches** deletes them together with the kept meshes of the render cache. The restart button of a script (**Run again**) goes further: it does the same and then starts the program afresh. The new program has empty cache and temporary folders of its own, so nothing calculated before can be reused; it opens with your editor tabs (saved or not) and their undo history, the console's history, the view and the window as they were. Imported files are read again.
 
 A call of `lattice_surface_conform` has **one bar** from its first step to its last, so you can tell when that line of the
 script will be over. The text says which of the steps it is in (`step 6 of 17: joining the samples into a surface`, with
@@ -136,8 +136,10 @@ next to its `python` folder, and a problem that the user's own `result-cache` ha
 `read the static analysis back (4.1 MB, 0.1 s, shipped with the program)`); nothing is copied, the folder may be read-only, and
 the user's own files come first. The seeds are made for one version of the solvers -- the key holds `RESULT_VERSION` -- by
 `scripts/make-seed-cache.ps1`, which runs the tour's solving steps in a window with a result cache of its own, and the build
-scripts copy them into the packages (they are not in git). `FIELDES_NO_SEED=1` reads none (to time a cold solve),
-`FIELDES_SEED_CACHE_DIR` names another folder.
+scripts copy them into the packages (they are not in git, so the release workflow makes them on its Linux runner before it
+packages either system). `FIELDES_NO_SEED=1` reads none (to time a cold solve),
+`FIELDES_SEED_CACHE_DIR` names another folder. After the restart button of a script or **Settings → Clear caches** neither these
+problems nor the shipped meshes are read for the rest of the session: a restart is a clean run.
 
 ### Manufacturing results
 
@@ -188,7 +190,7 @@ fields of a solver (a result coloured by stress) cannot: the solvers have caches
 `manufacturing_optimization` can -- its fields are expressions -- and its mesh is kept with the values of every field at its vertices (the key holds each field).
 The meshes that come with the program (`seed-cache/render-cache`, the pictures of the guided tour's printer steps) are read where they are when the
 folder has none. The folder holds at
-most 2 GB (`FIELDES_RENDER_CACHE_MB` changes that), the least recently used files first out; **Settings → Clear the caches**
+most 2 GB (`FIELDES_RENDER_CACHE_MB` changes that), the least recently used files first out; **Settings → Clear caches**
 deletes all of it (and the field cache's files). A mesh is tied to the build that made it (its key holds the time of the program and of the Python library), so a new build never shows a mesh of an older one, and the first start of a new build deletes the old ones from the folder. The program also tidies the folder as it runs, 20 s after a start and every six hours: a mesh that none of the files you opened lately still holds, and one nothing has asked for in two weeks, is deleted. The window's status bar ends with the build it is (`build 2026-11-03 20:05`), so that a picture and a bug report say which program they came from.
 
 ## Editing while it runs
@@ -285,6 +287,7 @@ until it crosses one. `roi_resolution` picks resolutions that are whole numbers 
    picture or STL.
 4. **Analyses: coarse `element_size` first**, then halve it once to check convergence.
 5. **Put expensive, rarely changed operations early** in the script, where caches keep them.
-6. **Use the exact operations sparingly**: `offset_exact`, `round_edges`, `fillet` read the distance from the
-   shape's own field with a few Newton steps, each a handful of calls of it (nothing is meshed), so a drawing
-   of one costs several times the shape's own. Use them on the finished shape, not inside a loop.
+6. **Use the exact operations sparingly**: `offset_exact`, `round_edges` (and `fillet` where a face curves
+   across the round) read the distance from the shape's own field with a few Newton steps, each a handful of
+   calls of it (nothing is meshed), so a drawing of one costs several times the shape's own. Use them on the
+   finished shape, not inside a loop.

@@ -1,10 +1,3 @@
-# pressure(region, value): a load at right angles to the surface (H222; the user, 2026-11-14: "Implement pressure then as a boundary condition ... It takes a surface always").
-# Library checks, no window.  They need the kernel that has libfive_tetfea_add_pressure (a build after the 2026-11-14 pressure change).  Every check has its number written before it is run:
-#   1. a bar pulled by 10 MPa on its end face: the stress is 10 MPa all along it and the end moves by sigma L / E (the held end keeps the bar from contracting a little: within 6 %)
-#   2. the same pressed instead of pulled: the same movement the other way (the sign of the pressure: positive presses INTO the part)
-#   3. the resultant on a CURVED surface is what a pressure makes of it: a hollow cylinder with an inner pressure p (pressing into the wall) has the hoop stress p (b^2 + a^2) / (b^2 - a^2) at its inner wall
-#      (Lame, the standard solution of a thick-walled cylinder), read on a quarter of a long one with 10-node tetrahedra: within 8 %
-#   4. a pressure on a region the part does not touch is refused or says so; a pressure in the supports slot is an error that says where it goes
 import math
 import sys
 import time

@@ -118,7 +118,7 @@ protected slots:
 
     void onExportReady(QList<const libfive::Mesh*> shapes);
 
-    /*  File > Import model: asks for a STEP / STL / OBJ file and adds the
+    /*  File > Import model: asks for a model file (STEP or a mesh) and adds the
      *  code importing it (with an automatic region of interest)  */
     void onImportModel(bool=false);
 
@@ -139,8 +139,10 @@ protected:
     bool dropEvent_(QDropEvent *event);
     void closeEvent(QCloseEvent* event) override;
 
-    /*  Settings > Clear the caches, and the restart button of the script (H166): deletes what the render cache, the field cache and the result cache kept on disk.  `announce`: the status bar says how much  */
     void clearCaches(bool announce);
+    void runAgainAfresh();
+    void takeOver(const QString& handoff);
+    bool m_restarting = false;
 
     /*  File > Open recent  */
     void addRecentFile(const QString& f);
@@ -160,7 +162,6 @@ protected:
     QString workingDirectory() const;
 
     bool loadFile(QString f, bool reload=false);
-    /*  A model file that FielDes imports (.step .stp .stl .obj .ply .3mf .glb .gltf) opened as a file is a new script with its import statement, saved next to it (H180)  */
     bool openImported(const QString& path);
 
     /*  Adds import code for a model file to the script  */
@@ -190,13 +191,13 @@ protected:
     void watchImports(const QString& sceneJson);
 
     /*  The custom blocks (python/fieldes/blocks.py): the files of the blocks folder are watched, and a script that uses a
-     *  block runs again when its file is saved.  Settings > Show the blocks folder opens the folder  */
+     *  block runs again when its file is saved.  Settings > Blocks folder opens the folder  */
     QFileSystemWatcher m_blocksWatcher;
     QTimer m_blocksReload;
     QStringList m_blocksChanged;
     QString m_blocksFolder;
     void watchBlocks();
-    /*  File > Save as custom block: the script as a function in a file of the blocks folder.  `quiet`: no message and no question -- the tour's step that asks for the block in the menu saves the
+    /*  File > Save as block: the script as a function in a file of the blocks folder.  `quiet`: no message and no question -- the tour's step that asks for the block in the menu saves the
      *  block it asked for before, whether or not the step before it was done  */
     Q_INVOKABLE void saveAsCustomBlock(bool quiet = false);
     void setBlocksFolder(const QString& path);

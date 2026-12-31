@@ -4,7 +4,7 @@ Python library of FielDes, built on the libfive CAD kernel
 Hand-written (not code-generated): imports CAD files using FielDes's own
 small, dependency-free STEP reader (see kernel/src/step/).
 
-The entry points are import_model(), reconstruct() and tessellate() (fieldes.stdlib.importing); this
+The entry points are import_model() and reconstruct() (fieldes.stdlib.importing); this
 module is reconstruct()'s: every
 solid is rebuilt as CSG by the reconstruction algorithm (see
 step_reconstruct.hpp): analytic faces (plane / cylinder / cone / sphere /
@@ -587,10 +587,6 @@ def roi_resolution(*items, cells=150, part_cells=64, detail_cells=4.0,
     return r_scene
 
 
-# What a script that imports a model and says nothing of the render resolution gets: the resolution `roi_resolution` picks for the models it imported -- the one the import used to write into
-# the script as `view.set_resolution(roi_resolution(...))`.  Without it the scene is meshed at the default of 10 per mm, which for a bracket 180 mm long is 199 seconds of rendering (window t1,
-# 2026-10-28, after the import stopped writing the line: "When importing a model this code about the ROI and res should no longer be written"): the number is the program's to pick, and the
-# script does not say it.  A script that sets a resolution itself -- before or after the import -- keeps it.
 _run_imports = []
 _auto_resolution = {'value': None}
 
@@ -613,7 +609,7 @@ def _note_import(result):
 # Cache: a plain Python file next to the STEP file
 # ---------------------------------------------------------------------------
 
-_CACHE_FORMAT = 8  # bumped 2026-09-30: keyed to the import version, not the library file's hash
+_CACHE_FORMAT = 8
 _CACHE_SUFFIX = '.fieldes-cache.py'
 _END_MARKER = '# end of FielDes step cache\n'
 _lib_key_memo = []

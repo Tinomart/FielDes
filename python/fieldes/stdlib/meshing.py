@@ -379,7 +379,6 @@ def curvature_size(body, element_size, segments=12, min_size=None, growth_rate=1
 
 
 ################################################################################
-# Thin parts: the element size that holds them (H193)
 
 THIN_AREA = 0.10            # the part of the surface that may lie in walls too thin for the elements before the size is made for them (a rib or two is left to the size the body would have had)
 THIN_AT_RISK = 1.4          # a wall thinner than this many spacings is lost or half filled (measured: a plate held all of its volume from 1.0 spacings, the curved wall of a tube from 1.25; below 1.0 it held 41 %)
@@ -471,7 +470,7 @@ def _thickness(shape, points, h):
 
 
 def thin_size(shape, lo, hi, h, budget, tets_per_cube=12.0, hard=4000000, across=None, walls=None, unit='tetrahedra'):
-    ''' The element size that holds the thin walls of a body (H193, the user, 2026-11-13: "make it recoginze features properly"; found 2026-11-14: a shell box of walls 1.2 mm was refused at its default size, a 1.5 mm
+    ''' The element size that holds the thin walls of a body (measured: a shell box of walls 1.2 mm was refused at its default size, a 1.5 mm
         plate kept 48 % of its volume, a tube with a wall of 1 mm 1 %).  The tetrahedra are cut from a lattice of spacing h, and a wall that is not about as thick as the spacing is lost or half filled: measured, a plate
         of 1.5 mm held 41 % of its volume at spacings of 2.5 and 1.9 mm and all of it from 1.5, the curved wall of a tube 58 % at one spacing across and all of it from 1.25.  The kernel gives a sample of the lattice
         vertices that lie near the surface (probeSurface); the thickness of the material is measured there, along the normal into the body, and when THIN_AREA of them or more lie in walls thinner than THIN_AT_RISK
@@ -579,7 +578,7 @@ class MeshQuality(object):
         self.poor_jacobian = 0          # (the cells whose scaled Jacobian is below 0.2: where the elements are bent or flattened)
         self.skewed = None              # (the cells above skewness 0.85, the cells above 0.95, the cells measured)
         self.graded = False             # (the mesh was made with a size that varies on purpose: graded_size or a field)
-        self.spread = None              # (how much the size of the cells varies, H202: the volume of the largest over the smallest, and the 5th and the 95th percentile of the volumes over the median)
+        self.spread = None
         self.sampled = 0                # (every this-many-th cell was measured: 0 for all of them)
         self.seconds = 0.0
         self.per_cell = None            # (the value of every cell, when it was asked for: see _measure)
@@ -924,19 +923,17 @@ def _cell_volume(P, kind, ids):
 ################################################################################
 # Meshing
 
-_MIRRORED = [0]             # the planes the last mesh of _kernel_tets was mirrored about (H226): 0 for a part that has no symmetry about a plane through the middle of its box
+_MIRRORED = [0]
 
 
 def _kernel_tets(field, lo, hi, h, snap=True, symmetric_mend=None):
-    ''' The kernel's conforming tetrahedra of the inside of a body: (nodes, tetrahedra) as flat arrays.  `symmetric_mend` 0 or 1 (H226, the user, 2026-11-16: "I meshed the bracket myself from a file and the mesh is just
-        not symmetrical, despite the part being symmetrical"): a part that is symmetric about a plane through the middle of its box is meshed as the mirror image of a half that was mended before it was mirrored (1: mended),
+    ''' The kernel's conforming tetrahedra of the inside of a body: (nodes, tetrahedra) as flat arrays.  `symmetric_mend` 0 or 1: a part that is symmetric about a plane through the middle of its box is meshed as the mirror image of a half that was mended before it was mirrored (1: mended),
         as an analysis does it -- the mesh is then symmetric and needs no mending after it: _MIRRORED says how many planes it was mirrored about, and 0 when the mesh is the plain one that is mended after, as before '''
     _need_kernel()
     region = libfive_region_t()
     for i, axis in enumerate((region.X, region.Y, region.Z)):
         axis.lower, axis.upper = lo[i], hi[i]
     _MIRRORED[0] = 0
-    # (a mesh that is refined after this one -- a graded mesh -- is cleaned up once, after the refinement: _snap; on the lattice before it the passes made the mesh of example 36 worse, H223)
     symmetric = snap and symmetric_mend is not None and getattr(lib, 'libfive_tetmesh_new_symmetric', None) is not None
     if symmetric:
         ptr = lib.libfive_tetmesh_new_symmetric(field.ptr, region, float(h), 1 if symmetric_mend else 0)
@@ -1093,8 +1090,7 @@ def _two_planes(p, A, B):
 
 def _split_creases(P, tets, field, notes, sizer, rounds=6):
     ''' The corners that the surface cuts across given nodes of their own.  A boundary edge whose two ends are on different faces of the body -- a node on the wall, a node on the floor -- is a chord
-        across the corner between them, and the faces on it slope across the body (the teeth along the rim of a post in the channel of examples/36_meshing_for_cfd.py: the user, 2026-11-13,
-        "absolutely awful"); the lattice and the bisection put nodes on each face and, between them, none on the crease.  Each such edge is split in two -- every tetrahedron round it, so the mesh stays
+        across the corner between them, and the faces on it slope across the body; the lattice and the bisection put nodes on each face and, between them, none on the crease.  Each such edge is split in two -- every tetrahedron round it, so the mesh stays
         conforming -- and the new node goes to the crease, the point of the line where the two faces' planes meet that is nearest to the middle of the edge, in the steps of _fit_surface (the
         whole way, half or a quarter, whichever turns no tetrahedron inside out; the nodes round it have moved by the next round).  An edge is split only while it cuts the corner by more than
         a twentieth of its length and is longer than four tenths of the size asked for there (`sizer`): without that the corner ends in a cluster of faces a few hundredths of a millimetre
@@ -1167,8 +1163,6 @@ def _split_creases(P, tets, field, notes, sizer, rounds=6):
                 children.append((u, (tuple(m if v == b else v for v in t), tuple(m if v == a else v for v in t))))
             if any(_tet_ratio(P, child) < 0.03 for _, pair in children for child in pair):
                 del P[3 * m:]
-                # The edge cannot be split (the tetrahedra round it are too flat for a node on the corner).  Then one end goes to the corner instead -- the end whose move leaves the tetrahedra round it
-                # best -- so that the faces on the edge are on one side of the corner or the other, not across it (a chamfer: the ledge in the ring of prisms at the ceiling, H193)
                 around_end = {}
                 for t in T:
                     if t is not None:
@@ -1216,8 +1210,7 @@ def _split_creases(P, tets, field, notes, sizer, rounds=6):
 def _fit_surface(P, tets, field, notes, rounds=8, floor=0.1, goals=None):
     ''' The nodes of the surface that are not on it put on it.  A node that the refinement made in the middle of an edge of the surface goes onto the surface, but a node whose move would turn a
         tetrahedron inside out is put back where it was -- in the middle of the edge, off the surface, and it stays there as a corner of a face that slopes across the body: the teeth along the rim
-        of a post in the channel of examples/36_meshing_for_cfd.py (the user, 2026-11-13: "absolutely awful"; 63 of 4,168 faces of its surface were more than a twentieth of their size off it,
-        the worst 0.43 mm).  Here each such node, the worst first, goes the whole way to the surface, or half of it, or a quarter, whichever turns no tetrahedron inside out and leaves
+        of a post in the channel of examples/36_meshing_for_cfd.py.  Here each such node, the worst first, goes the whole way to the surface, or half of it, or a quarter, whichever turns no tetrahedron inside out and leaves
         none worse than `floor` (or than it was); the others round it have moved by the next round, and so on up to `rounds`.  A node that is on a crease is left to the edge pass of the kernel (_snap) '''
     moved_total = 0
     for _ in range(rounds):
@@ -1364,7 +1357,7 @@ def _lift_caps(P, tets, notes, rounds=3, limit=0.6):
 
 
 def _snap(P, tets, field, notes, rim_floor=0.3):
-    ''' The surface of a tetrahedral mesh cleaned up by the kernel (kernel/src/fea/tetmesh.cpp snapSurface -- the one pass that meshShape makes on its own mesh, so that an analysis and mesh_tet4 have one mesher, H223): the
+    ''' The surface of a tetrahedral mesh cleaned up by the kernel: the
         EDGES and CORNERS of the body that the lattice cut across put back (the nodes of the faces that lean away from the field are put on the line where two planes meet, or the corner of three), then the nodes on the
         RIM of a flat face -- the circle where a hole meets the face of a plate -- put on it.  A uniform mesh has had it from the kernel when it was made; this is for a mesh that was refined after that (a graded one:
         the nodes that the bisection puts on the surface).  `rim_floor`: the poorest mean ratio that a move onto a rim may leave a tetrahedron (0.3; 0.1 for a graded mesh, where the layers meet the walls in flat
@@ -1582,8 +1575,7 @@ def _tets_key(tets):
 
 
 def _tets_around(tets):
-    ''' {node: the tetrahedra that have it}, kept for the last list of tetrahedra asked about (H211, the user, 2026-11-14, "A SPEED ISSUE IS AN ISSUE": it was made for every round of every pass, a second each on a mesh of
-        183,000 cells).  The lists in it are the kept ones: the callers read them '''
+    ''' {node: the tetrahedra that have it}, kept for the last list of tetrahedra asked about.  The lists in it are the kept ones: the callers read them '''
     key = _tets_key(tets)
     kept = _AROUND_KEPT[0]
     if key is not None and kept is not None and kept[0] == key:
@@ -1598,8 +1590,7 @@ def _tets_around(tets):
 
 
 def _boundary_edges(tets):
-    ''' The edges of the faces that only one tetrahedron has, and those faces.  (The last answer is kept by the content of `tets`, see _tets_key: the passes that move nodes ask about the same tetrahedra eight times,
-        and a dict of the sorted faces of every tetrahedron was most of a second each time on a mesh of 183,000 cells -- H211, the user, 2026-11-14, "A SPEED ISSUE IS AN ISSUE".  The caller gets copies) '''
+    ''' The edges of the faces that only one tetrahedron has, and those faces.  '''
     key = _tets_key(tets)
     kept = _BOUNDARY_KEPT[0]
     if key is not None and kept is not None and kept[0] == key:
@@ -1633,7 +1624,7 @@ def _boundary_edges_made(tets):
 
 
 def _to_tet10(P, tets, field, curved, planes=(), size=1.0):
-    ''' 10-node tetrahedra: a node in the middle of every edge, on the surface when the edge is (and `curved`).  `planes` ([(axis, at)]): the planes the mesh was mirrored about (H226) -- the middle nodes that
+    ''' 10-node tetrahedra: a node in the middle of every edge, on the surface when the edge is (and `curved`).  `planes` ([(axis, at)]): the planes the mesh was mirrored about -- the middle nodes that
         are put on the surface are put there on one side of them only and mirrored, the Newton steps on a field read in single precision would give a node and its image a hair of difference (0.03 mm, in places 0.3 mm, on the
         real bracket at 6 mm) '''
     boundary, _ = _boundary_edges(tets) if curved else (set(), None)
@@ -2011,8 +2002,6 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
     if element not in ELEMENTS:
         raise ValueError("mesh_tet4: element is " + ', '.join("'%s'" % e for e in ELEMENTS[:-1]) + " or '%s'" % ELEMENTS[-1])
     if element == 'hex_extrusion':
-        # (H213: layers of hexahedra on a wall, as the tetrahedra have layers of prisms: the method meshes the CORE, the body with the layers taken off the wall, and the layers are the quadrilaterals of its
-        # boundary swept to the wall -- see _add_hex_layers)
         inflation = None
         mesh_body, mesh_bounds, wall_distance = body, bounds, None
         if boundary_layers is not None:
@@ -2044,13 +2033,12 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
     if axes is not None:
         return _mesh_turned(body, axes, element_size, element, boundary_layers, zones, default_zone, feature_angle, cell_zones, curved, smooth, optimize, threshold, quanta, bounds, name)
     from fieldes.stdlib.fields import _shape_bounds, tight_extent
-    # (the box the mesh is fitted to: the body's own faces where they are flat -- see tight_extent; H202)
     found = tight_extent(body) if bounds is None and not getattr(body, '_bounds', None) else None
     lo, hi = found if found is not None else _shape_bounds(body, bounds)
     extent = max(float(hi[i]) - float(lo[i]) for i in range(3))
     if not extent > 0:
         raise MeshError('mesh_tet4: the body has no size')
-    pad = 0.0       # (the lattice of the tetrahedra and the grid of the hexahedra are fitted to this box: the faces of the body on theirs exactly, not a millionth off them -- measured on the 10-node plate with a hole: with a millionth of padding the stress concentration was -1.2, +15.1 and +28.8 % off Peterson's at element sizes 0.65, 0.70 and 0.75, without it +1.0, -0.7 and +5.5 %; H202)
+    pad = 0.0
     box = (tuple(float(c) - pad for c in lo), tuple(float(c) + pad for c in hi))
     notes = []
     layers = None
@@ -2060,17 +2048,12 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
         layers = boundary_layers
     hexahedral = element in ('hex_quanta', 'hex_quanta20', 'cartesian')
     if element_size is None:
-        # (the tetrahedra's default size also holds the thin walls of the body, H193: see thin_size; the grids of cubes are made on a size of their own)
         element_size = default_element_size(body, box[0], box[1], 40.0, DEFAULT_ELEMENTS, thin=not hexahedral, notes=notes, quadratic=element == 'tet10')
         if hexahedral:
             # (a grid of cubes: the budget is cells, not tetrahedra -- about a third of the tetrahedra's number holds the same body)
             from fieldes.stdlib.element_size import estimated_volume
             budget = DEFAULT_HEXAHEDRA
             if element == 'cartesian':
-                # (H223, his words of 2026-11-16: "TET4 IS REALLY GOOD", measured on the real bracket at the same nominal size of 3.75 mm, the same code for both: the Cartesian mesh had 4,630 skin faces against 15,584 of the tetrahedra,
-                # 5.2 % of them leaning more than 12 degrees against 1.1 %, 18.2 % with their middle off the true surface against 5.4 %.  The same number is not the same size: it is the EDGE of a tetrahedron, whose skin
-                # triangle has 0.43 of the area of the face of a cube of that edge, and the faces of a curved surface are wrong by about the square of their size.  The cube of the default size has the edge that gives
-                # a skin face of the area of the tetrahedra's: 0.66 of the size.  The budget of cells is 40,000 for it)
                 element_size *= CARTESIAN_DEFAULT_FACTOR
                 budget = CARTESIAN_DEFAULT_CELLS
                 notes.append('the default element size of mesh_cartesian is {:.2g} of the size of the tetrahedra (a cube of {:.4g} mm: its skin faces are as large as the skin triangles of mesh_tet4 at its default size, {:.4g} mm)'.format(
@@ -2078,8 +2061,6 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
             volume = estimated_volume(body, box[0], box[1])
             if volume and volume > 0.0 and volume / element_size ** 3 > budget:
                 element_size = (volume / budget) ** (1.0 / 3.0)
-            # (H193: a grid of cubes loses a wall thinner than about its cube as the lattice of tetrahedra does -- a tube with a wall of 0.6 mm and a length of 40 was meshed at 1 mm and held 22 % of its volume with hexahedra and 61 % with
-            # the cartesian cells --: the size that holds the walls, within the budget of cells as far as that holds them and never more than four times it)
             element_size, note = thin_size(body, box[0], box[1], element_size, budget, 2.0, 4 * budget, None, None, 'hexahedra')
             if note:
                 notes.append(note)
@@ -2118,12 +2099,10 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
     if sizer.uniform is None:
         _fit_surface(P, tet_list, core, notes)
         tet_list = _split_creases(P, tet_list, core, notes, sizer)
-    # (the edges, corners and rims are put right by the kernel (H223): in the lattice mesh that libfive_tetmesh_new makes, as in an analysis -- one mesher; a graded mesh was refined after that, so the kernel does it again, with the poorer floor for the
-    # corners where its layers meet the walls: the ledge in the ring of prisms of example 36 was 0.095 mm with 0.3, 0.004 with 0.1, skewness 0.889 as before)
     if sizer.uniform is None:
         tet_list = _snap(P, tet_list, core, notes, 0.1)
     if mirrored:
-        pass                    # (H226: the half was mended before it was mirrored; a pass over the whole mesh goes through it in an order that a mirror reverses, and the mesh would not be symmetric any more)
+        pass
     elif optimize:
         tet_list = _mend(P, tet_list, core, smooth, notes)
         tet_list = _lift_caps(P, tet_list, notes)
@@ -2137,7 +2116,7 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
     mesh.element = element
     mesh.element_size = sizer.uniform if sizer.uniform is not None else base
     mesh.graded = sizer.uniform is None             # (made with a size that varies on purpose: its spread of sizes is its design, see MeshQuality.spread)
-    mesh.mirrored = mirrored                        # (H226: the planes the mesh was mirrored about: a skin that is remeshed afterwards is remeshed on one side of them too)
+    mesh.mirrored = mirrored
     mesh.notes = notes
     mesh.body = body
     mesh.box = box
@@ -2160,7 +2139,7 @@ def _mesh_any(body, element_size=None, element='tet', boundary_layers=None, zone
 
 def _mirror_planes(field, lo, hi, h):
     ''' The planes through the middle of the box [lo, hi] that `field` is symmetric about and that the symmetry argument allows (sim_mesh.current_symmetry), as [(axis, at)]: the decision is the kernel's, the one that
-        meshShape makes for the tetrahedra (H226); a plane whose half is less than two cells across is left out, as the kernel leaves it out '''
+        meshShape makes for the tetrahedra; a plane whose half is less than two cells across is left out, as the kernel leaves it out '''
     from fieldes.stdlib import sim_mesh
     mask = sim_mesh.current_symmetry()
     fn = getattr(lib, 'libfive_tetmesh_find_mirrors', None)
@@ -2177,7 +2156,7 @@ def _mirror_planes(field, lo, hi, h):
 
 
 def _aligned_note(fit):
-    ''' What the grid did with the flat faces of the body (H223), as a note: '' when no plane of it was put on one '''
+    ''' What the grid did with the flat faces of the body, as a note: '' when no plane of it was put on one '''
     aligned = getattr(fit, 'aligned', None)
     if not aligned or not any(aligned):
         return ''
@@ -2187,7 +2166,7 @@ def _aligned_note(fit):
 
 
 def _fit_cells(core, box, size, **options):
-    ''' The Fit (bodyfit.py) of a grid of cubes cut by `core`: the mirror image of a fit of one side when the body is symmetric about planes through the middle of its box (H226), else a fit of the whole body '''
+    ''' The Fit (bodyfit.py) of a grid of cubes cut by `core`: the mirror image of a fit of one side when the body is symmetric about planes through the middle of its box, else a fit of the whole body '''
     from fieldes.stdlib import bodyfit
     options.setdefault('align', _ALIGN[0])
     planes = _mirror_planes(core, box[0], box[1], size)
@@ -2203,8 +2182,7 @@ def _fit_cells(core, box, size, **options):
 
 def _mesh_hex_cells(body, core, box, sizer, element, quanta, layers, zones, default_zone, feature_angle, cell_zones, notes, name, t0):
     ''' Hexahedra only ('hex_quanta'), or with a node in the middle of every edge ('hex_quanta20'): the cubes of a Cartesian grid that lie in the body, and the cubes that the surface cuts when `quanta` of them is
-        inside -- Salome's Body Fitting with Quanta (see bodyfit.py).  The boundary is a staircase of whole cubes; every cell is a perfect cube.  (The method of this element before H193 -- cubes whose skin was
-        pushed onto the surface and patched where it came out flat -- is gone: the user, 2026-11-14, "This SHOULD NOT BE IN OUR PROGRAM!!") '''
+        inside -- Salome's Body Fitting with Quanta (see bodyfit.py).  The boundary is a staircase of whole cubes; every cell is a perfect cube.  '''
     from fieldes.stdlib import bodyfit
     if sizer.uniform is None:
         raise MeshError("mesh_tet4: a grid of cubes is of one size: give element_size as a number (a size field and graded_size are for tetrahedra)")
@@ -2371,11 +2349,11 @@ def mesh_tet10(body, element_size=None, zones=None, default_zone='wall', feature
                     smooth=smooth, optimize=optimize, bounds=bounds, name=name)
 
 
-_ALIGN = [True]             # (H223: whether the grid of the cubes of the next mesh has its planes put on the flat faces of the body: the argument `align` of the grid meshers, read by _fit_cells)
+_ALIGN = [True]
 
 
 def _symmetric_run(function, symmetry, *args, align=True, **kwargs):
-    ''' _run inside the scope of the symmetry argument (H226): the meshers that have no surface_fit keep the one that stands; and with the choice `align` of the grid meshers (H223) '''
+    ''' _run inside the scope of the symmetry argument: the meshers that have no surface_fit keep the one that stands; and with the choice `align` of the grid meshers '''
     from fieldes.stdlib import sim_mesh
     mask = sim_mesh.symmetry_value(symmetry, function)
     if not isinstance(align, bool):
@@ -2465,11 +2443,9 @@ def _surface(function, body, element_size, quads, zones, default_zone, feature_a
     out = mesh.surface_mesh()
     size = float(out.element_size or 0.0)
     if not zones and size > 0.0 and out.body is not None:
-        # (H223: the skin of the lattice mesh is made regular -- near-equilateral triangles of the size asked, as Salome's surface mesher gives -- see surface_remesh.py; a mesh with zones of its own keeps its skin)
         try:
             from fieldes.stdlib import surface_remesh
             before = out.face_count('tri3')
-            # (H226: a skin that is symmetric is remeshed on one side of the plane and mirrored, so that it stays symmetric; the planes are the kernel's decision, the one the volume mesh was made with)
             planes = _mirror_planes(mesh.body, mesh.box[0], mesh.box[1], size) if getattr(mesh, 'box', None) is not None and getattr(mesh, 'mirrored', 0) else []
             if surface_remesh.remesh_skin(out, size, 30.0 if feature_angle is None else float(feature_angle), planes):
                 out.notes = list(out.notes) + ['the surface remeshed to triangles of about {:.3g} mm: {:,} triangles (the skin of the volume mesh had {:,})'.format(size, out.face_count('tri3'), before)]
@@ -2572,7 +2548,7 @@ class _CoarseEnd(MeshError):
 
 
 def _mirror_quads(pos, quads, axis, at, tol):
-    ''' (pos, quads) with the mirror image about the plane `axis` = `at` added (H226): the nodes within `tol` of the plane are put on it and shared, every other node gets an image, every quadrilateral its image turned
+    ''' (pos, quads) with the mirror image about the plane `axis` = `at` added: the nodes within `tol` of the plane are put on it and shared, every other node gets an image, every quadrilateral its image turned
         the other way (so that the cells made from them keep the one sense) '''
     new_pos = [list(p) for p in pos]
     image = {}
@@ -2618,8 +2594,6 @@ def _extrusion_attempt(body, h, factor, a, layers, smooth, zones, default_zone, 
                 base.append((f[0], f[2], f[1]))                 # (turned to face along the axis: the boundary face looks away from it)
     if not base:
         raise MeshError('mesh_hex_extrusion: the body has no flat end face perpendicular to the {} axis: it is not a prism along it'.format('xyz'[a]))
-    # (H226: a body that is symmetric about a plane along the axis has an end face that is symmetric about it, and the tetrahedral mesh it was taken from is the mirror image of a half.  The pairing of triangles and the
-    # smoothing below go through the end face in an order that a mirror reverses, so the quadrilaterals are made on one side of the plane and mirrored: the plane is a wall of the half, as it is for the tetrahedra)
     planes = []
     if getattr(tet, 'mirrored', 0) and getattr(tet, 'box', None) is not None:
         planes = [(ax, at) for ax, at in _mirror_planes(tet.body, tet.box[0], tet.box[1], factor * h) if ax != a]
@@ -2916,7 +2890,7 @@ MAX_DISPLAYED = 400000          # (tetrahedra the viewer is given: the cells of 
 def _hidden_local():
     ''' For each kind of cell that is drawn as tetrahedra: the pairs of its nodes (by their place in the cell) that are an edge of one of those tetrahedra and NOT an edge of the cell -- the diagonals
         of its quadrilaterals and the one through the cell.  The viewer draws the outline of a tetrahedron only on the edges that are not in this list, so that a hexahedron is drawn as the
-        hexahedron it is, with its twelve edges (H203, the user, 2026-11-14: "THAT IS NOT A HEX ELEMENT. Those are Tets.") '''
+        hexahedron it is, with its twelve edges '''
     out = {}
     for kind, splits in _TET_SPLIT.items():
         real = set((min(a, b), max(a, b)) for a, b in EDGES[kind])
@@ -3140,8 +3114,6 @@ def _display_of(mesh, extra=None):
                         face_tet.append(best)
             verts = array('f', P)
             verts.extend(array('f', added))
-            # (items 8 and 9, for the viewer to draw the cells as the cells they are, H203: the pairs of nodes of the tetrahedra's edges that are not an edge of a cell, which it does not draw, and the cell of
-            # each tetrahedron, which the section view keeps or cuts away whole)
             hidden_pairs = array('i')
             for u, v in sorted(hidden):
                 hidden_pairs.extend((u, v))

@@ -280,7 +280,6 @@ class ResultFormula(_ResultMath, Shape):
         return _clean(self._text)
 
     def __repr__(self):
-        # (what a console shows for a formula of results: the formula, and its number where it is one -- never the name of a class of the program, the user, 2026-11-03, H82)
         if self._text is None:
             return 'a formula of fields'
         text = self.text
@@ -290,8 +289,7 @@ class ResultFormula(_ResultMath, Shape):
 class AnalysisResult(_ResultMath, Shape):
     ''' One result of one analysis (see the module), MADE BY THE ANALYSIS (see result_field): a field -- a value at every point, usable in any expression as every field is (the library's field is the class
         Shape with the kind 'field') -- that also says what it is: `analysis`, `kind` (a ResultKind), `index` (of a list such as the frequencies).  A result that is only a number (the mass, the
-        compliance) is a field that has that number everywhere.  Nobody makes one by hand: the analysis does, and an optimization condition is made from it (the user, 2026-11-03: "TURN ALL OF THE ANALAYSIS
-        RESULTS INTO THE NEW CLASS ... IT REMAINS A FIELD THAT YOU CAN WORK WITH") '''
+        compliance) is a field that has that number everywhere.  Nobody makes one by hand: the analysis does, and an optimization condition is made from it '''
 
     def __init__(self, analysis, kind, index=None, field=None):
         if field is None and kind.field:
@@ -359,8 +357,6 @@ class AnalysisResult(_ResultMath, Shape):
             return float(v)
         raise TypeError("'%s' is a field: a value at every place, not one number" % self.kind.name)
 
-    # A result that is a number is read as that number by whatever asks for one: `float(peak)`, `'%.3g' % peak`, `f'{peak:.2f}'`, `round(peak, 1)`, `print(peak)` (the user, 2026-11-03, H91: the numbers an
-    # analysis gives are results, as its fields are)
     def __float__(self):
         return self._number()
 
@@ -518,7 +514,7 @@ def _is_number(x):
 def wrap_numbers(result):
     ''' The numbers an analysis gives -- the compliance, the peak stress, the mass, the frequencies -- are analysis results too, every one an entry of its properties like the fields are:
         `stress.compliance` is an analysis result (a field that has that number everywhere, which float(), format() and print() read as the number), and no function takes the analysis to
-        make one (the user, 2026-11-03, H91: "EACH OF THOSE FIELDS IS A FUCKING RESULT. NOT A NEW BLOCK THAT YOU MADE UP").  The number itself is kept for the library's own reading
+        make one.  The number itself is kept for the library's own reading
         (`_raw_numbers`, see _raw_number).  Called at the end of the constructor of an analysis (see wrap_class) '''
     physics = physics_of(result)
     if physics is None:
@@ -545,8 +541,7 @@ def wrap_numbers(result):
 
 def property_result(analysis, physics, name, number):
     ''' A number that a PROPERTY of the class of an analysis gives -- the mass, the drag force --, as the result it is: a property of the class stands before the entry of the instance that wrap_numbers makes, so
-        wrap_numbers cannot put it there and the property gives the result itself (the user, 2026-11-03, H91 / H100: every number of an analysis is a result; the flow example had `minimize(drag_force_1)` stop with
-        "not from a float").  The number is kept for the library's own reading (_raw_number) and the same result is given each time; None stays None (the analysis knows no number) '''
+        wrap_numbers cannot put it there and the property gives the result itself.  The number is kept for the library's own reading (_raw_number) and the same result is given each time; None stays None (the analysis knows no number) '''
     if number is None:
         return None
     raw = analysis.__dict__.setdefault('_raw_numbers', {})
@@ -579,8 +574,7 @@ def wrap_class(cls):
 
 def rebind(copy):
     ''' An analysis found again in the cache for another shape is a copy of the one that was made (fea._copy_for): the numbers it gives -- `copy.compliance` -- are results of the copy, not of the analysis it was
-        copied from.  An optimization is given the copy and asks each of its conditions whether it is made of results of the analyses it is given (the user, 2026-11-03, H101: the tour step that
-        runs the script again after an edit raised "it is made of the results of an analysis that the optimization is not given") '''
+        copied from.  An optimization is given the copy and asks each of its conditions whether it is made of results of the analyses it is given '''
     for name, v in list(copy.__dict__.items()):
         if isinstance(v, AnalysisResult) and v.analysis is not copy:
             copy.__dict__[name] = ResultSequence(copy, v.kind) if isinstance(v, ResultSequence) else AnalysisResult(copy, v.kind, v.index)
@@ -609,8 +603,7 @@ _LIBRARY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class OptimizationCondition:
     ''' What an optimization does with the results of its analyses: a comparison it keeps (`how` is 'keep') or a goal (`how` is 'minimize' or 'maximize').  This parent is what a comparison of results
-        is -- `von_mises_1 <= 90`, `mass_1 / volume_1 < 5` -- and the children hold their own logic and take a result and their limits: KeepBelow, KeepAbove, KeepBetween, Minimize, Maximize (the user,
-        2026-11-03: "they are just inherited classes that only take a result and limit and implement their logic internally").  It is kept in the analysis its results are of; made of the results of several analyses (the load cases of one design) it reads each in its own.  `text` is what the
+        is -- `von_mises_1 <= 90`, `mass_1 / volume_1 < 5` -- and the children hold their own logic and take a result and their limits: KeepBelow, KeepAbove, KeepBetween, Minimize, Maximize.  It is kept in the analysis its results are of; made of the results of several analyses (the load cases of one design) it reads each in its own.  `text` is what the
         optimizer reads: the comparison, or for a goal the formula that is made best '''
     how = 'keep'
 

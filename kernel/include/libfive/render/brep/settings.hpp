@@ -9,6 +9,8 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <functional>
 #include <memory>
 
 namespace libfive {
@@ -34,13 +36,6 @@ public:
     void reset() {
         min_feature = 0.1;
         max_err = 1e-8;
-        // Reverted: was temporarily forced to 1 (2026-09-23) to test
-        // whether multi-threaded octree traversal was the cause of STEP
-        // oracle fragmentation. It wasn't (ruled out directly -- fragment
-        // count/shape was identical single- vs multi-threaded). Back to
-        // the normal default; this is a global setting, not STEP-specific,
-        // and leaving it at 1 would slow down interactive re-meshing for
-        // every model in Studio, not just STEP imports.
         workers = 8;
         alg = DUAL_CONTOURING;
         free_thread_handler = nullptr;
@@ -48,7 +43,14 @@ public:
         progress_handler = nullptr;
         cancel.store(false);
         vol = nullptr;
+        painted = nullptr;
     }
+
+    /*  What is painted on the surface, when something is (the colour of a field, a material): one number for each of the n points of
+     *  the mesh in `xyz` (x, y, z after each other) into `out`.  A colour is read at the points of a mesh and runs between them, so a
+     *  flat face is made of few triangles only where this reads the same at all of its points.  It is called from several threads at
+     *  once, `worker` (below `workers`) says from which  */
+    std::function<void(unsigned worker, const float* xyz, size_t n, float* out)> painted;
 
     /*  The meshing region is subdivided until the smallest region edge
      *  is below min_feature in size.  Make this smaller to get a

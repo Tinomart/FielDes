@@ -1712,8 +1712,7 @@ def _inside(body, pts, band):
 
 def _skin_points(body, spacing, seed, bounds):
     ''' Points ON the surface of a body about `spacing` apart, each with the unit normal that points out of the body there: [(point, normal), ...].  Random places near the surface are put onto it along the gradient
-        of the field, and thinned so that none is nearer than 0.85 of a spacing to another one.  A point is where the surface is under it: none is pulled onto an edge or a corner (the user, 2026-10-27: "the cylinder uses
-        the edge pulling that I said should be removed by default") '''
+        of the field, and thinned so that none is nearer than 0.85 of a spacing to another one.  A point is where the surface is under it: none is pulled onto an edge or a corner '''
     from fieldes.stdlib.fields import evaluate
     region = _region_of(body, bounds)
     lo = (region.X.lower, region.Y.lower, region.Z.lower)
@@ -1824,9 +1823,6 @@ def random_points(body=None, spacing=8.0, randomness=0.5, min_distance=None, max
         region = _region_of(body, bounds)
         lo = (region.X.lower, region.Y.lower, region.Z.lower)
         hi = (region.X.upper, region.Y.upper, region.Z.upper)
-    # The layer of one spacing outside the body that has points, so that the cells at its surface are closed -- unless the surface is asked for: then the boundary IS the surface, the points are
-    # in the body and on its surface, and none stands outside it, cut off by it (the user, 2026-10-27: "the random points still creates points outside of the actual body ... This should be different
-    # when choosing surface, because then the boundary is the surface")
     band = 0.0 if surface else spacing
     plo = tuple(c - band for c in lo)
     phi = tuple(c + band for c in hi)
@@ -2535,8 +2531,7 @@ def _follow_crease(body, c, na, nb, w, sign, spacing, unit, blocks, lo, hi):
 def _on_a_crease(body, a, b, spacing, unit):
     ''' Whether the beam from a to b of the frame runs along a crease of the surface of the body: at places along it (one in each spacing, twelve at most) the surface a little way to one side of it and a little way
         to the other, in the surface across the beam, has normals that are more than 35 degrees apart.  A beam that lies on a smooth round face has none of that: it is a place where two face tests agreed by chance -- the line
-        where a plane only touches a thin cylinder, a trace that went on along the surface after the crease was lost -- and is not a beam of the frame (the user, 2026-10-28, of a cylinder of radius 0.1 with points
-        0.1 apart: "it put a line through there at some spot, where there isnt an edge, that seems to be a tangent of the actual edge").  At least half of the places have to show a crease '''
+        where a plane only touches a thin cylinder, a trace that went on along the surface after the crease was lost -- and is not a beam of the frame.  At least half of the places have to show a crease '''
     t = _v_unit(_v_sub(b, a))
     if t is None:
         return False
@@ -2678,8 +2673,7 @@ def _beam_kinds(body, place, walls, beams, spacing):
 
 
 def _voronoi_skeleton(pts, body, keep='all'):
-    ''' The graph of a Voronoi foam that the surface of the body closes, as a Voronoi lattice of a body is made (the user, 2026-10-27: "have you never seen anyone use Voronoi in nTop? That is exactly what it
-        should be like", "I told you to not clip it off"): the cells are the cells of the points -- the points inside the body, and the points of the skin, which are cells that lie against the surface -- and every cell near the surface has its mirror image across the surface, so that it is closed there and nothing is cut off.  The beams are the edges of the cells
+    ''' The graph of a Voronoi foam that the surface of the body closes, as a Voronoi lattice of a body is made: the cells are the cells of the points -- the points inside the body, and the points of the skin, which are cells that lie against the surface -- and every cell near the surface has its mirror image across the surface, so that it is closed there and nothing is cut off.  The beams are the edges of the cells
         that are inside the body or in the surface (where the cells meet it: a Voronoi net of beams over the surface).  The walls are the surface itself: the beams lie on it, and nothing cuts them.
         A flat face is mirrored in (the planes of the faces are found from the skin), a round one by the nearest surface of the field; near an edge a cell is mirrored across each face and across both.
         keep says which beams are kept: 'all' (the whole foam), 'surface' (without the beams that run along a sharp edge: the net on the surface wraps round them), 'frame' (without the net on the faces: only the
@@ -2815,7 +2809,6 @@ def _points_lattice(who, style, points, thickness, radius, density, skin, blend,
     lat = _plus_edges(g.thicken(r, blend), edges, r, blend)       # (the frame is part of the lattice: the body cuts it as it cuts the rest)
     solid_skin = isinstance(skin, numbers.Number) and skin > 0
     if not clip and not solid_skin:
-        # (clip=False: the lattice is left whole -- the beams on the surface and on the edges stand half out of the body, as in nTop, and the user clips them if they want to; the user, 2026-10-28)
         b = getattr(body, '_bounds', None)
         if b:
             pad = (0.0 if closed else 0.5 * pts.spacing) + (float(r) if isinstance(r, numbers.Number) else 0.0)

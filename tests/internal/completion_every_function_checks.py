@@ -1,6 +1,5 @@
 '''
-Every function of the library exposes all of its arguments when a call is made for the user (H201, the user, 2026-11-13: "THE FEATURE IN FIELDES THAT MAKES EVERY FUNCTION EXPOSE ITS VARIABLES ON CREATION ... SHOULD
-ALWAYS AUTOMATICALLY HAPPEN ... THE MESHING FUNCTION DOES NOT HAVE IT RIGHT NOW, WHICH MEANS IT WAS HARD CODED NOT FUNDAMENTAL").
+Every function of the library exposes all of its arguments when a call is made for the user.
 
 The check is the rule, not a list of functions: for EVERY callable of the library the completion knows -- whatever its name, whatever module it is in -- the call `name()` is completed (what the right-click
 menu and the completion list write), and the result must name every parameter of the function's signature, except the ones that are not arguments of a call (`self`, a name that starts with `_`, `**options`)

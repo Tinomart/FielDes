@@ -28,6 +28,9 @@ rebuilding it as fields, runs finite-element analyses on the result, and keeps t
 viewport in step: every button in the viewport edits the script, and every edit of the script re-renders
 the viewport.
 
+> **[FielDev](https://github.com/FieldDrivenAssets/FielDev)**, for creating game and CGI assets, is a fork of FielDes. The two are one code base: the core is
+> developed here and merged into FielDev, so a fix made here reaches both ([how](CONTRIBUTING.md#one-code-base-where-a-change-goes)).
+
 <p align="center">
   <img src="docs/images/overview.png" width="900" alt="FielDes: the script on the left; the viewport on the right with the model tree, whose rows are typed and nested: a plate grown by a field, a blend whose radius varies, a lattice of graded cells">
 </p>
@@ -72,7 +75,7 @@ program itself that point at what they talk about and let you try it. The [tutor
 | **Drive design with results** | `colored(part, field)`, `ramp(result.von_mises, …)`, `fit(data)(depth_below(part))` — results and data are fields that feed lattices, offsets and thicknesses. |
 | **Lattices** | Nine TPMS families (sheet or network), a dozen strut lattices, planar patterns, Voronoi foams, **`surface_lattice`** (a random net of beams over the whole surface of any body, in hexagons or triangles) and graph lattices, custom unit cells and equations, conformal cell maps (struts or a periodic surface that follows the part); any size, thickness or density — and the cell size — can be a field. Lattices have **two categories of their own in the right-click menus**, *Periodic lattices* (with every cell to choose from) and *Non-periodic lattices*, and `random_points` gives a foam **full say over how random it is** (average spacing, regular to random, the nearest and the farthest two points may be) and, with `surface=True`, **a clean surface**: points on the surface of the body, so that the foam is not cut off there. [Lattices](docs/lattices.md) |
 | **Inspect** | A section card that cuts the model and paints the field on the plane (distance, or an analysis result with its elements); wall thickness, overhang, curvature and depth fields; hover probing; legends. |
-| **Bring meshes in** | STL, OBJ, PLY, 3MF and glTF as exact distance fields (`import_model()` reads them like a STEP file). A **surface model** (open shells, as a CAD program exports a skin or a shoe) imports too: each shell a part, a sheet when it does not close. |
+| **Bring meshes in** | STL, OBJ, PLY, 3MF, glTF, FBX, OFF and DXF as exact distance fields (`import_model()` reads them like a STEP file). A **surface model** (open shells, as a CAD program exports a skin or a shoe) imports too: each shell a part, a sheet when it does not close. |
 | **Fast to work in** | Content-addressed caches (imports, exact distances, analyses, graphs), a render cache for the meshes you pick in the model tree, per-statement progress, breakpoints, go to definition into any library or module file (opened in a tab), hot reload of imported files and blocks, cancel for slow renders. |
 
 ## Simulation, optimisation and flow
@@ -300,7 +303,7 @@ python/       the Python library  (import fieldes)
 app/          the Qt application  (FielDes.exe)
 blocks/       the custom blocks folder: sample blocks, and where yours go
 examples/     example scripts and the STEP files they import
-tests/        what checks the work: tests/verification/00_START_HERE.py is the file to open (walkthroughs, four known answers, the manufacturing showcases and their judge)
+tests/        what checks the work: the cases in tests/internal, the manufacturing showcases in tests/verification and their judge in tests/kit
 docs/         documentation
 scripts/      build script, headless runner, reference generator
 ```

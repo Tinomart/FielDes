@@ -111,11 +111,9 @@ public:
     int sourceLine() const { return source_line; }
     void setSourceLine(int line) { source_line = line; }
 
-    /*
-     *  Highlights the shape as the model tree's selection
-     */
-    void setSelected(bool s);
-    bool isSelected() const { return selected; }
+    void setSelected(bool s, bool part=false);
+    bool isSelected() const { return selected && !partLit; }
+    bool isLit() const { return selected; }
 
     /*
      *  A point is not painted at all: the gizmo is what shows where it is.  It is still a shape (it has its place, its numbers and its
@@ -219,6 +217,8 @@ public:
     /*  The profile of the sweep is the outline of a primitive (a circle, a rectangle, ...) rather than a profile: its corners are in the plane z = 0, its axes x and y (no plane is
      *  worked out of them).  In every other way it is a profile to the sweep: the sweep starts at it  */
     void setSweepFree(bool free) { m_sweep_free = free; }
+    void setSweepOffset(bool offset) { m_sweep_offset = offset; }          // (a thickness offsets the outline, not scales it: `sizing='offset'` of the section)
+    void setSweepRound(bool atStart, bool atEnd) { m_sweep_round_start = atStart; m_sweep_round_end = atEnd; }          // (`ends=` of path_extrude: a dome in place of the flat face)
     // The mesh that a sweep or a prism is drawn from, as the vertices and triangles that libfive_mesh_from_arrays makes the native distance field of its triangles from (false when this is neither): see Shape::nativeMeshArrays
     bool nativeMeshArrays(const std::map<libfive::Tree::Id, float>& v, std::vector<float>& xyz, std::vector<uint32_t>& tri) const;
     /*  Numbers of the script that must still be what they were for the sweep to be drawn from its outline (a gizmo's turn about x or y of the profile, its move along z: a profile
@@ -231,10 +231,11 @@ public:
      *  (`recipeStart[v]` to `recipeStart[v + 1]` of `recipeControl` and `recipeWeight`), with the triangles between the vertices.  The control points are evaluated once each at every step of a
      *  drag, so the number of vertices costs a sum of a few numbers each and no evaluation: nothing is meshed from the field, which is only made when something else needs it (a union with the body)
      */
-    // (H164: `controls` are the three trees to a control point, or -- when a tape is given -- the INPUTS of the tape, one tree each: the numbers of the points; the tape makes the control points from them, see morphDirect)
     void setMorph(std::vector<libfive::Tree> controls, std::vector<uint32_t> recipeStart, std::vector<uint32_t> recipeControl, std::vector<double> recipeWeight, std::vector<uint32_t> triangles,
                   std::vector<int32_t> tapeOp = {}, std::vector<int32_t> tapeA = {}, std::vector<int32_t> tapeB = {}, std::vector<double> tapeConst = {}, std::vector<uint32_t> tapeOut = {});
     bool hasMorph() const { return (m_morph_controls.size() >= 9 || !m_morph_tape_out.empty()) && m_morph_recipe_start.size() >= 4 && !m_morph_triangles.empty(); }
+    void setMorphPlaced(bool on) { m_morphPlaced = on; }
+    bool morphPlaced() const { return m_morphPlaced; }
     /*  The vertices of the surface as the numbers of the script are now (false when one of them is not a number)  */
     bool morphNow(const std::map<libfive::Tree::Id, float>& v, std::vector<Eigen::Vector3f>& out) const;
     bool morphDirect(const std::map<libfive::Tree::Id, float>& v, std::vector<Eigen::Vector3d>& at) const;
@@ -247,6 +248,8 @@ public:
     bool is2D() const { return m_flat || isFace(); }
     const std::vector<ControlPoint>& controlPoints() const { return m_controls; }
     bool smoothDefault() const { return m_controls_default; }
+    void setTypeFixed(bool on) { m_typeFixed = on; }
+    bool typeFixed() const { return m_typeFixed; }
     bool closedLine() const { return m_controls_closed; }
     /*  Their numbers now (all of them, or false when one cannot be read)  */
     bool controlsNow(std::vector<libfive::pointshapes::Control>& out) const;
@@ -298,6 +301,41 @@ public:
     /*  A body made of points (morph_polyhedron, morph_body): a press on its surface and a drag puts a point there and goes on dragging it, as a press on the outline of a profile does  */
     void setPointBody(bool on) { m_pointBody = on; }
     bool isPointBody() const { return m_pointBody; }
+
+    /*  The corners of an imported mesh that is edited by them (python: `_mesh_dots`, `_mesh_frame`; fieldes.stdlib.mesh_import).  They are not points of the script: the file holds the mesh and the
+     *  import_model call holds only the corners that were touched.  The viewport draws their dots while the model is selected  */
+    struct MeshCorner
+    {
+        QVector3D at;                           // in the frame of the file, which is the frame of the script's numbers
+        libfive::Tree::Id var[3] = {};          // the var() numbers of a corner the script has written
+        int style = 1;                          // 1 corner, 2 spline point, 3 round corner
+        bool shown = true;                      // false: the corner is a point() of the script, which has its own dot
+        float made[3] = {};
+    };
+    void setMeshCorners(std::vector<MeshCorner> corners, const QMatrix4x4& frame)
+    {
+        m_meshCorners = std::move(corners);
+        m_meshFrame = frame;
+        m_cornerHeld.clear();
+        for (int k = 0; k < int(m_meshCorners.size()); ++k)
+        {
+            const QVector3D at = meshCornerFile(k);
+            for (int a = 0; a < 3; ++a) m_meshCorners[size_t(k)].made[a] = at[a];
+        }
+    }
+    const std::vector<MeshCorner>& meshCorners() const { return m_meshCorners; }
+    const QMatrix4x4& meshFrame() const { return m_meshFrame; }          // file -> scene (the part may be placed)
+    QVector3D meshCornerFile(int k, bool run = false) const;            // where corner k is by the numbers the script has now, in the frame of the file (`run`: as the level that is made now started with it)
+    QVector3D meshCornerAt(int k) const;
+    bool meshCornersMoved() const;
+    void holdCorners(const std::map<int, QVector3D>& moved);
+    void releaseHeldCorners() { m_cornerHeld.clear(); }
+    bool holdsCornersOneToOne() const;                                  // (the morph has one control point for each corner, so a held corner is one control point)
+    bool holdsCornerPlace(int k) const { return m_cornerHeld.find(k) != m_cornerHeld.end(); }          // (corner k is held by the hand: see holdCorners)
+    bool canHoldCorners() const;
+    void setMeshFaces(std::vector<uint32_t> triangles);
+    bool cornerPreviewOk() const { return m_previewFacesOk && !hasMorph() && !has_result && m_channels.empty(); }
+    QString cornerHoldWhy() const;                                      // (why canHoldCorners is what it is, in words, for the log of a drag that did not begin)
     // A line that stands for an edge that was not found (python: `_lost`, see features._lost_line): it is drawn in the warning colour
     void setLost(bool on) { m_lost = on; }
     bool isLost() const { return m_lost; }
@@ -328,8 +366,6 @@ public:
     };
     void setLiveTerms(std::vector<LiveTerm> terms) { m_liveTerms = std::move(terms); m_liveNow.clear(); }
     size_t liveTermCount() const { return m_liveTerms.size(); }
-    // The numbers a pulled surface has now, for the terms: kept by the point itself -- the list of numbers the shape holds is the one of the run that made it, and does not have the ones that a later run
-    // made, which a model that was selected and written has (the user, 2026-10-28: his pyramid's corner stayed behind while the plain one followed)
     void giveLiveNumbers(const std::map<libfive::Tree::Id, float>& numbers)
     {
         for (const LiveTerm& t : m_liveTerms)
@@ -432,15 +468,7 @@ public:
     /*  Identifies the colouring (shapes are only reused when it matches)  */
     QString colorKey() const;
 
-    /*  A part meshed on its own (an imported part, fieldes.stdlib.cad_import.
-     *  roi_resolution): over a cube of `side` around its box, at its own
-     *  resolution `res` -- set by its own features and size, so a very thin
-     *  part is fine without the whole scene being fine, and a big simple one is
-     *  not finer than it needs.  `res` was chosen for the scene resolution
-     *  `scene_res`; when the scene's resolution is changed (studio.
-     *  set_resolution) the part's changes with it, in proportion.  A part whose
-     *  box is not inside the render region uses the scene's resolution.  */
-    void setRenderHint(QVector3D lo, QVector3D hi, float res, float side, float scene_res);
+    void setRenderHint(QVector3D lo, QVector3D hi, float res, float side, float scene_res, bool own = false);
 
     /*  A resolution of its own for this body (fieldes.stdlib.custom_resolution(x, r)): the number the scene's resolution is, for this body alone.  It takes the scene's place in
      *  autoResolution, so it is made finer for a small body in a big region as the scene's is -- there is nothing absolute about it.  0: none, the scene's is used  */
@@ -465,8 +493,6 @@ public:
     // The field a surface was made from, signed (negative on one side of the sheet and positive on the other): it says which layer of the thin shell a vertex is on (unsignedMesh)
     void setFacing(const libfive::Tree& t) { m_facing = t; }
     libfive::Tree m_facing = libfive::Tree::invalid();
-    // The signed distance past the end of a finite sheet (negative on it, zero at its edge): a pull of the edge is made of it, a pull of the inside of the sheet of `m_facing`; the field of a
-    // surface itself is never negative, and has no direction to pull in (the user, 2026-11-04: "its drag handles dont work")
     void setLimit(const libfive::Tree& t) { m_limit = t; }
     void setPullBand(float b) { m_pullBand = b; }
     const libfive::Tree& pullField() const { return (m_unsigned && m_pullEdge && m_limit.is_valid()) ? m_limit : ((m_unsigned && m_facing.is_valid()) ? m_facing : tree); }
@@ -541,6 +567,9 @@ public:
         libfive::Tree::Id move[3] = {nullptr, nullptr, nullptr};
         libfive::Tree::Id rotate[3] = {nullptr, nullptr, nullptr};
         libfive::Tree::Id scale[3] = {nullptr, nullptr, nullptr};
+        float moveAt[3] = {0.0f, 0.0f, 0.0f};
+        float rotateAt[3] = {0.0f, 0.0f, 0.0f};
+        float scaleAt[3] = {1.0f, 1.0f, 1.0f};
         // A point's influence (`point(..., influence=r)`, a var()): the number the ring of its gizmo drags -- or, on a spline point, where the ring is its scale (how thick a sweep is there), the number
         // that Shift and the ring drag.  Null where the point says none
         libfive::Tree::Id influence = nullptr;
@@ -556,13 +585,8 @@ public:
         // A dot that is the image of a point of a path, drawn with the images of the sweep along it (symmetry_images): its dot is pressed and dragged -- the numbers it moves are the
         // original point's -- but it has no gizmo of its own to show, whatever is selected
         bool dotOnly = false;
-        // H165 (the user, 2026-11-09, "THE GIZMO SHOULD ALWAYS RECALCULATE AT ALL TIMES"): the middle of the part as it is now, in the frame it is made in -- BEFORE this gizmo places it -- for a part whose surfaces were dragged (handles).
-        // `about` stays the pivot the placement turns and scales about (gizmoMatrix, symmetryNow ... read it directly); the gizmo is DRAWN, picked and dragged at this point taken through the same placement, so it is on the middle
-        // of the part live, while it is moved, turned and scaled, and the pivot of the preview is not touched.  Not set: the gizmo is where it always was (about + the move)
         bool hasCentre = false;
         QVector3D centre;
-        // H165 (the user, 2026-11-09: "The real time drag desync is still not fixed"): while a surface is pulled the script is not run again, so `centre` is the middle of the last run.  For each number of the handles that was
-        // pulled: its id, its value at that run, and how far the middle moves for one unit of it -- the middle now is the one of the run plus slope x (the number now - the number at the run), see gizmoCentreNow
         struct CentreSlope { libfive::Tree::Id id = nullptr; double v0 = 0.0; double d[3] = {0.0, 0.0, 0.0}; };
         std::vector<CentreSlope> centreLive;
     };
@@ -572,7 +596,7 @@ public:
     /*  When the gizmo of a profile, a polyline or a spline is shown (the mode of its gizmo button, which has no numbers: the outline's gizmo is the shared one of its points,
         see View::groupGizmo).  NEVER until the button says otherwise  */
     void setOutlineMode(Gizmo::Mode m) { m_outlineMode = m; m_outlineModeSet = true; }
-    Gizmo::Mode outlineMode() const { return (!m_outlineModeSet && hasMorph()) ? Gizmo::CLICK : m_outlineMode; }      // (a body of points has the shared gizmo of its points while it is selected, like any shape, until the button says otherwise: the user, 2026-11-02, "THE MORPH BODY ALSO DOES STILL NOT PROVIDE A GIZMO")
+    Gizmo::Mode outlineMode() const { return (!m_outlineModeSet && (hasMorph() || hasControls())) ? Gizmo::CLICK : m_outlineMode; }
     /*  An outline that is an IMAGE of another -- a placed copy (`instance(x)`, then its own gizmo), an image in a symmetry: the line of the outline it is an image of, which is what editing it
         edits (-1: it is not an image, or its original is not shown), where a place of the original is taken to the image (`editMap`: original -> this), and whether the image runs the
         other way round (a mirror image: its points are in the opposite order).  A point put on the outline of an image is put on the original -- at the place the press has there --, and
@@ -613,18 +637,16 @@ public:
     /*  Has a number that moves it (`position=(var, ...)`), in whatever mode, and is not locked: the shared
      *  gizmo of a multi-selection can move it, whatever its own gizmo mode is  */
     bool hasMoveVars() const;
-    /*  The parts an operation is made of that are placed by numbers of a gizmo (fieldes.made_from, `_carried`; the user, 2026-11-03, H93: "the operation and the underlying parts should always
-        stay on top of each other ... only a one way link is necessary"): an operation has no position that is only its own -- it is where its parts put it -- so its gizmo is theirs, shown or hidden:
-        what moves, turns or scales the operation changes their numbers.  The gizmo of each part (about, move, rotate, scale), the operation carrying them (it has no numbers of its own to be
-        placed by, and some of the numbers of the parts are in its field), and where the parts stand  */
     void setCarried(const std::vector<Gizmo>& c) { m_carried = c; }
     const std::vector<Gizmo>& carried() const { return m_carried; }
     bool carriesParts() const;
     QVector3D carriedPivot() const;
     QVector3D carriedPivotOf(const Gizmo& g) const;
+    QVector3D ownPivot() const;
+    QVector3D carriedPivotIn(const std::map<libfive::Tree::Id, float>& values) const;
     /*  The numbers now (constants and unknown ones as 0; a scale as 1)  */
     QVector3D gizmoMove() const;
-    QVector3D gizmoCentreNow() const;       // (H165: the middle of the part as the numbers are now: Gizmo::centre plus the slopes of the numbers that were pulled)
+    QVector3D gizmoCentreNow() const;
     QVector3D gizmoRotate() const;
     QVector3D gizmoScale() const;
     /*
@@ -636,6 +658,7 @@ public:
     /*  The direction the curve this shape is made of faces at its point number `index` (the line through its vertices there, from the numbers the points have now); false for
         what is not a curve of three or more... of two or more points  */
     bool curveTangentAt(int index, QVector3D& t) const;
+    bool sweepPathTangent(const Shape* point, QVector3D& t) const;
     /*  The box of the vertices the triangles of the mesh use (false: not meshed)  */
     bool meshBox(QVector3D& lo, QVector3D& hi) const;
     /*  The variables of the gizmo: dragging a surface leaves them where they are  */
@@ -667,16 +690,24 @@ public:
     enum Follow { FOLLOW_NONE = 0, FOLLOW_IMAGE = 1, FOLLOW_COPY = 2 };
     void setFollows(int kind, libfive::Tree::Id of) { m_followKind = kind; m_followId = of; }
     libfive::Tree::Id sourceId() const { return m_sourceId; }
+    libfive::Tree::Id givenId() const { return m_given.id(); }
     libfive::Tree::Id followId() const { return m_followKind != FOLLOW_NONE ? m_followId : libfive::Tree::Id(); }
     void linkSource(Shape* source);
     /*  The shape of the scene this one is the image of (null when it is none, or is not shown)  */
     Shape* followedShape() const { return m_followKind != FOLLOW_NONE ? m_follows.data() : nullptr; }
+    void setCarriedCopy(bool v) { m_carriedCopy = v; }
+    bool offScreen() const { return m_carriedCopy && !m_originalShown; }
+    /*  What View::linkFollowers finds out: whether what a carried copy is the copy of is on screen  */
+    void setOriginalShown(bool v) { m_originalShown = v; }
+    /*  The tree of the script's own object where the shape is drawn from another one (the face of a profile): the copies of that object name it  */
+    void setObjectTreeId(libfive::Tree::Id id) { m_objectTreeId = id; }
+    libfive::Tree::Id objectTreeId() const { return m_objectTreeId; }
     /*  The numbers a pull of a surface of this shape leaves where they are: every gizmo's (its own and those of the shapes it is made of), and the symmetry's of an image  */
     std::set<libfive::Tree::Id> pullMask() const;
     /*  How much each number of the shape resists a drag of one of its surfaces (see libfive::dragWeights): the centre of a round feature stays  */
     std::map<libfive::Tree::Id, float> dragWeights() const;
     /*  Where the part turns after the move: the pivot the gizmo sits at  */
-    QVector3D gizmoPivot() const { if (!m_gizmo.present && !m_carried.empty()) return carriedPivot(); const QVector3D p = (m_gizmo.present && m_gizmo.hasCentre && !m_gizmo.mapped) ? gizmoMatrix(gizmoMove(), gizmoRotate(), gizmoScale()).map(gizmoCentreNow()) : m_gizmo.about + gizmoMove(); return m_gizmo.present && m_gizmo.mapped ? m_gizmo.map.map(p) : p; }
+    QVector3D gizmoPivot() const { if (!m_gizmo.present) return ownPivot();const QVector3D p = (m_gizmo.present && m_gizmo.hasCentre && !m_gizmo.mapped) ? gizmoMatrix(gizmoMove(), gizmoRotate(), gizmoScale()).map(gizmoCentreNow()) : m_gizmo.about + gizmoMove(); return m_gizmo.present && m_gizmo.mapped ? m_gizmo.map.map(p) : p; }
     /*  The gizmo is an image's (the numbers of the original); the turns and mirror images of the way it was made (without the shift), whether it turns the way round (+1, -1),
         and the part's own axes as the image has them (the original's, taken through the symmetry)  */
     bool gizmoMapped() const { return m_gizmo.present && m_gizmo.mapped; }
@@ -685,12 +716,13 @@ public:
     QMatrix4x4 gizmoOrientation() const;
     /*  The rotation the angles make (the library's rotate_x/y/z, x first)  */
     static QMatrix4x4 gizmoRotation(const QVector3D& degrees);
+    QMatrix4x4 rotationOf(const QVector3D& degrees) const;
 
     /*
      *  A DRAG OF THE GIZMO does not change what a shape IS, only where it is: its gizmo's numbers (move, rotate, scale) place the same mesh.  While they are
      *  dragged the mesh that is drawn already is drawn again with the matrix that takes it from where it was made to where the numbers say now, and nothing is
      *  meshed again; the real render is done once, when the drag ends (endGizmoPreview).  `changed` are the numbers dragged: when they are all this shape's own
-     *  gizmo numbers, and it is a plain mesh (no colours, no result, nothing cut by the section), this takes them and returns true -- the caller does not
+     *  gizmo numbers, and it is its own mesh (no result, nothing cut by the section; colours and materials move with it), this takes them and returns true -- the caller does not
      *  update the shape.  False: the shape is another shape for these numbers (it is made of something that moves, or its surfaces are dragged) and renders again
      */
     bool previewGizmoVars(const std::map<libfive::Tree::Id, float>& changed, bool allowed);
@@ -744,8 +776,6 @@ public:
         // A body-fitted tetrahedral mesh instead of a grid of cells: exactly what the
         // solver used
         bool isMesh = false;
-        // H219 (the user, 2026-11-14: "WHY IS EVERYTHING THE LOWEST VALUE???"): a displayed mesh (a meshing result: its cells and nothing else) is coloured between the lowest and the highest value of the cells
-        // that are DRAWN, the tetrahedra of its boundary faces; the cells inside it cannot be seen, and a range taken over all cells put every visible cell at the dark end of the map.  The result of an analysis keeps the range over all its cells
         bool visibleRange = false;
         std::vector<float> mverts;          // 3 per vertex
         std::vector<int32_t> mtets;         // 4 per tetrahedron
@@ -753,8 +783,6 @@ public:
         std::vector<int32_t> mfaceTet;      // the tetrahedron of each
         std::vector<float> mdisp;           // the solved displacement at every vertex (3 each)
         std::vector<int32_t> madj;          // per tetrahedron and face (opposite each vertex): the one across it, or -1
-        // The elements of a mesh that are not tetrahedra (hexahedra, prisms, pyramids, polyhedra) are handed over as tetrahedra, to colour and to cut: they are DRAWN as the elements they are
-        // (H203, the user, 2026-11-14: "THAT IS NOT A HEX ELEMENT. Those are Tets."):
         std::vector<int32_t> mhidden;       // pairs of vertices (a < b): an edge of a tetrahedron that is not an edge of its element -- a diagonal -- which is not drawn
         std::vector<int32_t> mowner;        // the element each tetrahedron is part of (empty: each is an element); a section keeps or cuts away an element whole
     };
@@ -774,9 +802,6 @@ public:
      *  (the tester of version 1.2.0: "residual plot missing")  */
     void setResidualHistory(std::vector<float> history) { m_residualHistory = std::move(history); }
     const std::vector<float>& residualHistory() const { return m_residualHistory; }
-    /*  An optimisation (of a structure, of a heat conduction, of a flow): what it made best at every iteration (`_objective_history`) and what that is (`_objective_label`: "drag", "compliance" ...).
-     *  The card keeps the curve after the run has ended, as it keeps the residual of a static analysis (the user, 2026-11-15: "Once the optimization is over the optimization curve disappears.
-     *  That should be shows in the legend, just like the convergence is shown for the static analysis")  */
     void setObjectiveHistory(std::vector<float> history, const QString& label) { m_objectiveHistory = std::move(history); m_objectiveLabel = label; }
     const std::vector<float>& objectiveHistory() const { return m_objectiveHistory; }
     const QString& objectiveLabel() const { return m_objectiveLabel; }
@@ -787,8 +812,6 @@ public:
     const std::vector<FieldChannel>& channels() const { return m_channels; }
     int channel() const { return m_channel; }
     void setChannel(int c);
-    /*  H191 (the user, 2026-11-13: "Legend bounds should be adjustable in the legend"): the ends of the colour scale of what is shown -- the channel of a result, or a field that colours a
-     *  shape -- typed in its legend instead of the ends the values have.  Kept per channel (a coloured field has one), in the units the program keeps; clearUserRange goes back to the values' own  */
     bool hasUserRange() const { return m_user_range.count(rangeKey()) != 0; }
     void setUserRange(float lo, float hi);
     void setUserRangeOf(int channel, float lo, float hi);       // (a channel that is not the one shown: kept for when it is)
@@ -924,12 +947,12 @@ public:
     std::pair<libfive::JacobianEvaluator*, std::shared_ptr<libfive::Tape>>
     dragFrom(const QVector3D& pt);
 
+    const std::map<libfive::Tree::Id, float>& pullIdle() const { return m_pullIdle; }
+    std::map<libfive::Tree::Id, float> m_pullIdle;
+
     /*
      *  Returns another pointer to the solution map
      */
-    /*  A shape that is not going to be used -- a new one that an old one stands for -- gives up the maps of the numbers of the script that it holds (all 3321 of them, in three maps, for each of the 1107 points
-     *  of a mesh), to be freed on another thread: freed by its destructor on the window's thread they were 1.3 ms a shape, 1.4 s of every release of a dragged point (H90, the event statistics of the stall
-     *  test of 2026-11-03: 1107 deferred deletes of Shapes in one stall)  */
     void giveUpNumbers(std::vector<std::map<libfive::Tree::Id, float>>& into)
     {
         into.push_back(std::move(vars));
@@ -984,7 +1007,10 @@ public:
      *  that says nothing of them -- the points: how many, what each says of itself (corner or spline point) and the numbers its place, rotation and scale are
      *  made of (their VALUES are not part of it: a drag changes those, and the shape goes on).  A profile whose point was added, or toggled, is another
      *  shape: it is made again from its points, not kept with the points it had.  */
-    QString identityKey(std::unordered_map<libfive::TreeDataKey, libfive::Tree>& canonical);
+    QString identityKey(std::unordered_map<libfive::TreeDataKey, libfive::Tree>& canonical, bool byContent = false);
+
+    bool matchableByContent() const;
+    QString geometryKey() { return contentKeyOf(built_tree); }
 
 signals:
     void gotMesh();
@@ -1022,6 +1048,7 @@ protected:
     bool grabbed=false;
     bool hover=false;
     bool selected=false;
+    bool partLit=false;
     bool no_paint=false;
     bool m_flat=false;
     std::map<libfive::Tree::Id, float> run_flat_vars;     // (the numbers a flat face is meshed with: those of the moment the render started)
@@ -1032,10 +1059,20 @@ protected:
     bool run_has_frame = false;
     bool m_editable = false;
     bool m_pointBody = false;
+    std::vector<MeshCorner> m_meshCorners;
+    mutable std::vector<QVector3D> m_morph_at;
+    std::map<int, QVector3D> m_cornerHeld;
+    std::map<int, QVector3D> m_runCornerHeld;
+    std::vector<uint32_t> m_meshFaceTris;
+    bool m_previewFacesOk = false;
+    std::vector<Eigen::Vector3f> m_runPreviewPos;
+    std::vector<uint32_t> m_runPreviewTris;
+    QMatrix4x4 m_meshFrame;
     bool m_lost = false;
     int m_point_style = 0;
     std::vector<ControlPoint> m_controls;
     bool m_controls_default = false, m_controls_closed = false, m_controls_face = false;
+    bool m_typeFixed = false;
     Gizmo::Mode m_outlineMode = Gizmo::NEVER;
     bool m_outlineModeSet = false;
     int m_editLine = -1;
@@ -1050,7 +1087,7 @@ protected:
                                  const Shape* owner);
     struct SweepNumbers;
     std::vector<ControlPoint> m_sweep_profile, m_sweep_path;
-    bool m_sweep_profile_default = false, m_sweep_path_default = false, m_sweep_closed = false, m_sweep_placed = false, m_sweep_free = false;
+    bool m_sweep_profile_default = false, m_sweep_path_default = false, m_sweep_closed = false, m_sweep_placed = false, m_sweep_free = false, m_sweep_offset = false, m_sweep_round_start = false, m_sweep_round_end = false;
     std::vector<std::pair<libfive::Tree::Id, float>> m_sweep_guard;
     libfive::Tree m_sweep_twist = libfive::Tree::invalid();
     double m_sweep_about[3] = {0, 0, 0};
@@ -1060,18 +1097,14 @@ protected:
     bool sweepNow(const std::map<libfive::Tree::Id, float>& v, SweepNumbers& out) const;
     static std::unique_ptr<libfive::Mesh> sweepMesh(const SweepNumbers& in);
     std::vector<libfive::Tree> m_morph_controls;          // (three trees to a control point: x, y, z)
-    std::vector<int32_t> m_morph_tape_op, m_morph_tape_a, m_morph_tape_b;   // (H164: the tape of plain operations that makes the control points from the inputs, one entry for each operation; an input is OP 0, a constant OP 1: see morph_num.py)
+    std::vector<int32_t> m_morph_tape_op, m_morph_tape_a, m_morph_tape_b;
     std::vector<double> m_morph_tape_const;
     std::vector<uint32_t> m_morph_tape_out;               // (the tape entry of each number of the control points: three to a control point)
     std::vector<uint32_t> m_morph_recipe_start;           // (vertex v is the sum over [start[v], start[v + 1]) of weight x control point; one more than there are vertices)
     std::vector<uint32_t> m_morph_recipe_control;
     std::vector<double> m_morph_recipe_weight;
     std::vector<uint32_t> m_morph_triangles;              // (three vertex numbers to a triangle)
-    // H164 (the user, 2026-11-11, the sharp edges of a body of points: "I can literally run a smooth operation on the current body and it is the output that I want, just way too slow"): the surface that is drawn is SMOOTHED by a
-    // few passes of an average with the vertices next to each vertex (Taubin: a step in and a slightly longer step out, so that nothing shrinks), the vertices that are at the points held, see morphNow.  It reaches a few cells
-    // and no further, so that a point that is moved still changes the body only near it.  Python says whether it is done: not for a body that has a sharp corner point
-    // The numbers of the control points are read with ONE evaluator that is kept between the steps of a drag (see morphNow): a tree of its own for each of them was built and zeroed again at every step,
-    // 425 to 620 ms for a body of eight spline points (the user, 2026-11-02: "Dragging points still just lags everything and does not work in real time")
+    bool m_morphPlaced = false;                           // (a placed copy of a part drawn from its corners: see setMorphPlaced)
     mutable std::mutex m_morph_mutex;
     mutable std::shared_ptr<void> m_morph_eval;           // (a libfive::ArrayEvaluator, made on the first read after the controls were set)
     mutable std::map<libfive::Tree::Id, float> m_morph_last;
@@ -1113,6 +1146,8 @@ protected:
     // (the tree as the script built it: the render cache's key is made of it -- the optimizer's output differs
     // from run to run in the order of operands)
     libfive::Tree built_tree;
+    QString contentKeyOf(const libfive::Tree& t);
+    std::vector<std::pair<libfive::Tree, QString>> m_contentKeys;
     // (whether `tree` is the optimised one, `base_tree` is made and the evaluators `es` are: see ensureField)
     std::atomic<bool> m_field_ready{false};
     mutable std::mutex m_field_mutex;
@@ -1137,9 +1172,6 @@ protected:
     QOpenGLVertexArrayObject vao;
     QOpenGLBuffer vert_vbo;
     QOpenGLBuffer tri_vbo;
-    // The colours of a field on the surface (H199, the user, 2026-11-13: "how it interpolates and smears"): the vertices carry the VALUE (0..1 of the colour map's range) and the fragment shader makes the
-    // colour of the value it has between them from a table of the map (lut_tex), as the legend's bar does.  Until then every vertex was given the map's colour, and the colours were interpolated: between
-    // a red vertex and a blue one the surface went through grey, not through the green and yellow of the values between, and a sharp change of value was a blur of two colours
     bool lut_in_use=false;
     GLuint lut_tex=0;
     QString lut_map;
@@ -1210,13 +1242,15 @@ protected:
     bool has_hint=false;
     QVector3D hint_lo, hint_hi;
     float hint_res=0, hint_side=0, hint_scene_res=0;
+    bool hint_own = false;
+    mutable bool hint_run_known = false;
+    mutable QVector3D hint_run_move, hint_run_turn, hint_run_grow{1, 1, 1};
     float m_res_override = 0;                   // (see setResolutionOverride)
     float m_feature = 0;                        // (see setFeatureSize)
     // ...where the part is now (its gizmo moves and turns it): what the
     // render in progress uses
     QVector3D run_hint_lo, run_hint_hi;
     float run_hint_side=0;
-    // ...and the box of the body the render in progress is of, when it is known and the script's region follows the models (H189: the key of the render cache says it in the place of the scene's region)
     QVector3D run_ext_lo, run_ext_hi;
     bool run_ext_known = false;
     void placeHint();
@@ -1258,6 +1292,8 @@ protected:
     int defaultDivFor(const Settings& s);
     /*  The level defaultDivFor chooses from the size of the shape, before the size of its smallest feature caps it  */
     int sizedDivFor(const Settings& s);
+    /*  The coarsest level a drag may bring a render down to: the levels after it would have cells as large as the shape itself  */
+    int coarsestDivFor(const Settings& s);
     /*  The box of the mesh the shape has (what it looked like a moment ago): false before it has one, or before it has been drawn once (the box is read when it is)  */
     bool meshSize(QVector3D& lo, QVector3D& hi) const;
     /*  The level a render starts at is chosen by the first render of a shape, before its size is known (and the search for it may never find it: a shape made with var()s is
@@ -1266,9 +1302,19 @@ protected:
     bool m_div_sized = false;
     // Following another shape's mesh (see setFollows)
     libfive::Tree::Id m_sourceId = libfive::Tree::Id();         // (the tree the script made this shape from: what the shapes that follow it name)
+    libfive::Tree m_given;
+    mutable bool m_asked_known = false;
+    mutable Settings m_asked;
+    /*  The mesh reaches a wall of the region it was made in: the wall cut it off  */
+    bool cutByRegion() const;
+    /*  The body's own triangles all lie in this box: none is left out when it is drawn over it (exactMeshOf)  */
+    bool exactWithin(const QVector3D& lo, const QVector3D& hi) const;
     libfive::Tree::Id m_followId = libfive::Tree::Id();
     int m_followKind = FOLLOW_NONE;
     QPointer<Shape> m_follows;
+    bool m_carriedCopy = false;                 // (see offScreen)
+    bool m_originalShown = false;               // (see setOriginalShown)
+    libfive::Tree::Id m_objectTreeId = libfive::Tree::Id();         // (see setObjectTreeId)
     QMetaObject::Connection m_followConnection;
     bool m_followPending = false;               // (numbers of the model's own shape changed: its mesh, when it comes, is this one's)
     bool plainMesh() const;                     // (a mesh that can be moved as it is: see previewGizmoVars)
@@ -1344,9 +1390,10 @@ private:
     // the mesh from the first to the numbers now
     struct GizmoNumbers { QVector3D move, rotate, scale{1, 1, 1}; };
     GizmoNumbers m_meshGizmo, m_runGizmo;
+    QVector3D m_meshCarried, m_runCarried;         // (where the parts stood when the mesh that is shown, and the one being made, were made: see ownPivot)
     QMatrix4x4 m_previewXform;
     bool m_previewShown = false;                 // the mesh is shown moved (m_previewXform is not the identity)
-    bool m_gizmoHeld = false;                    // a gizmo of this shape is held down and the mesh is drawn moved by it (H165): a mesh that a render finishes meanwhile is not taken in, see Shape::previewGizmoVars
+    bool m_gizmoHeld = false;
     GizmoNumbers gizmoNumbersIn(const std::map<libfive::Tree::Id, float>& v) const;
     void refreshPreview();                       // the matrix from what the mesh was made with to the numbers now
     QMatrix4x4 previewed(const QMatrix4x4& M) const { return m_previewShown ? M * m_previewXform : M; }
@@ -1398,14 +1445,12 @@ private:
     float color_detail = 0;                                // (see setColorDetail)
     std::vector<Eigen::Vector3f> disp;                     // displacement at the vertices
     std::vector<std::unique_ptr<libfive::ArrayEvaluator>> result_evals;   // render thread
-    std::vector<std::vector<std::unique_ptr<libfive::ArrayEvaluator>>> result_pools;   // render thread: for each of the result's fields (and the three displacements) the evaluators of the OTHER threads that read it at the vertices (H217: a field was read on one thread, one after the other: 20 fields at 30,000 vertices took 25 s at a preview level)
+    std::vector<std::vector<std::unique_ptr<libfive::ArrayEvaluator>>> result_pools;
     std::vector<std::unique_ptr<libfive::ArrayEvaluator>> result_pool;    // render thread:the evaluators of the other threads that read the change colour (evalRangeThreaded); an evaluator of a result's formula is built from its tree once, not at every level of the drawing
     std::unique_ptr<libfive::ArrayEvaluator> probe_disp[3];              // GUI thread
     std::unique_ptr<libfive::ArrayEvaluator> probe_channel;              // GUI thread
     int probe_channel_index=-1;
     void applyChannel();
-    // The ends typed in a legend (H191): per channel (-1: the one colouring of a shape that is no result).  They stand over the values' own ends wherever a colour is made from a value
-    // (the vertices, the elements, the legend's numbers), and are put back after every place that sets the range
     std::map<int, std::pair<float, float>> m_user_range;
     std::pair<float, float> m_range_before = {0.f, 1.f};          // (a coloured field's range before the first end was typed: what Auto goes back to when the range is not the values' own)
     int rangeKey() const { return has_result ? m_channel : -1; }
@@ -1422,7 +1467,7 @@ private:
     QVector4D m_sec_plane;
     bool elem_dirty=true;
     int elem_tris=0, elem_lines=0;
-    float elem_edge=0;                                     // the mean length of an outline segment drawn, and the middle of the outlines: how many pixels the elements are across (see drawElements, H193)
+    float elem_edge=0;
     QVector3D elem_centre;
     void measureElementEdges(const std::vector<float>& line);
     std::vector<float> m_elem_lo, m_elem_hi;               // per channel: the range of the elements' values
@@ -1442,7 +1487,8 @@ private:
     int m_step = -1;
     const Step* currentStep() const
     { return (m_step >= 0 && size_t(m_step) < m_steps.size()) ? &m_steps[size_t(m_step)] : nullptr; }
-    int geometryKey() const
+    // (which geometry step is shown, -1: the result's own.  Not named geometryKey: that is the content key of the shape, and a call on a shape that was not const took that one)
+    int shownStepKey() const
     { const Step* st = currentStep(); return (st && st->tree.is_valid()) ? m_step : -1; }
     std::vector<FieldChannel> base_channels;
     libfive::Tree base_deform[3] = {libfive::Tree::invalid(), libfive::Tree::invalid(), libfive::Tree::invalid()};

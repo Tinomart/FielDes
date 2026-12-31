@@ -1,6 +1,5 @@
 '''
-Checks that a model made of a threaded rod is meshed finely enough to show the thread (the user, 2026-10-28: a difference of a threaded rod and a cylinder had a torn, lumpy rim -- the mesher
-took the resolution the cylinder asks for, not the one the turns of the thread need).  The smallest feature of the rod (`_feature_size`, one pitch) is noted on what is made of it (made_from.note),
+Checks that a model made of a threaded rod is meshed finely enough to show the thread.  The smallest feature of the rod (`_feature_size`, one pitch) is noted on what is made of it (made_from.note),
 and the viewport meshes at ten samples to it (Shape::autoResolution).  Library checks, no window.
 Run with FIELDES_DIR set to the folder of the program and PYTHONPATH to python/.
 '''

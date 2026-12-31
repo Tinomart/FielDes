@@ -61,6 +61,8 @@ public:
      *  neither.  The shape that was made for it is not kept  */
     PyObject* nativeField(PyObject* obj);
 
+    void runEnding();
+
 public slots:
     void eval(QString s) override;
     void resume() override;
@@ -93,6 +95,7 @@ protected:
     PyThreadState* m_threadState=NULL;
     unsigned long m_workerThreadId=0;
     std::atomic<bool> m_evaluating{false};  // a script is running in the worker (set and cleared with the GIL held)
+    std::atomic<bool> m_runEnding{false};
     std::atomic<int> m_requests{0};         // the runs of the script that have been asked for and not begun
     QMutex m_queueMutex;                    // (m_requests and m_stale change together)
     int m_stale = 0;                        // of those, the first ones that are of an older text than the run that is going: dropped

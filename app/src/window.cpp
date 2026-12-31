@@ -30,6 +30,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QApplication>
+#include <QScreen>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -86,7 +87,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <QFrame>
 #include <QToolButton>
 #include <QDateTime>
-#include <QDesktopServices>
+#include "fieldes/filememory.hpp"
+#include "fieldes/outside.hpp"
 #include <QUrl>
 #include <chrono>
 #include <cstdlib>
@@ -108,6 +110,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "fieldes/theme.hpp"
 #include "fieldes/tutorial.hpp"
 #include "fieldes/focuscue.hpp"
+#include "fieldes/modelling_suite.hpp"
 #include "fieldes/scenetree.hpp"
 #include "fieldes/script.hpp"
 #include "fieldes/section.hpp"
@@ -293,7 +296,7 @@ static QString guideHtml()
     h += li(T("<b>STEP</b>: every solid becomes a field, one part each; assemblies arrive assembled. Free-form faces "
               "are fitted and shaded by their deviation."));
     h += li(T("<code>exclude()</code> or <code>auto_exclude=True</code> locks the file's own exact surface (made a field) where the fit is poor."));
-    h += li(T("<b>STL, OBJ, PLY, 3MF, GLB</b>: an exact distance field. Pass <code>file_units=</code> if the file is not in mm."));
+    h += li(T("<b>STL, OBJ, PLY, 3MF, GLB, glTF, FBX, OFF, DXF</b>: an exact distance field. Pass <code>file_units=</code> if the file is not in mm."));
     h += "</ul>";
 
     h += "<h2>" + T("Analysis") + "</h2><ul>";
@@ -302,12 +305,12 @@ static QString guideHtml()
     h += li(T("Supports and loads are shapes: <code>fixed(region)</code>, <code>force(region, (fx, fy, fz))</code>, "
               "<code>gravity()</code> -- and every kind of condition is an input of its own: "
               "<code>static_analysis(part, supports=[...], loads=[...])</code>."));
-    h += li(T("Results are fields: <code>result.show('von_mises')</code>, or <code>part - 0.02 * result.von_mises</code>."));
+    h += li(T("Results are fields: write <code>result</code> on a line of its own to see it, or compute with it, as in <code>part - 0.02 * result.von_mises</code>."));
     h += li(T("An unchanged analysis is not solved again, in this session or the next: the result is kept and read back."));
     h += "</ul>";
 
     h += "<h2>" + T("Custom blocks") + "</h2><ul>";
-    h += li(T("Put a <code>.py</code> file in the <b>blocks folder</b> (<i>Show the blocks folder</i> in the Settings menu "
+    h += li(T("Put a <code>.py</code> file in the <b>blocks folder</b> (<i>Blocks folder</i> in the Settings menu "
               "opens it) and every function in it is there in every script, with its call tip "
               "and completion: <code>def perforate(body, hole_radius=2.0): ...</code>. Save the file and the scripts that "
               "use it run again. A block whose first argument is a model is in <b>Operations &rarr; Custom blocks</b>."));
@@ -365,8 +368,12 @@ static QWidget* closeButtonOf(QWidget* card)
     return nullptr;
 }
 
+namespace Python { void forgetKeptMeshes(); }          // (python/interpreter.cpp: the triangle sets it keeps in memory)
+
 void Window::clearCaches(bool announce)
 {
+    Python::forgetKeptMeshes();
+    libfive_forget_kept_meshes();
     qint64 bytes = 0;
     for (const auto& f : QDir(Shape::renderCacheDir()).entryInfoList({"*.fdmesh"}, QDir::Files))
         bytes += f.size();
@@ -380,8 +387,6 @@ void Window::clearCaches(bool announce)
         if (f.suffix() == "fdfield") ++fields;
         QFile::remove(f.absoluteFilePath());
     }
-    // the result cache (result_cache.py: the solved problems, a file or two to each; the manufacturing results of manufacturing_store.py in folders of their own inside it) sits
-    // there as well.  What comes with the program is in the program's own folder (seed-cache) and stays
     const QByteArray resultEnv = qgetenv("FIELDES_RESULT_CACHE_DIR");
     const QDir resultDir(!resultEnv.isEmpty() ? QString::fromLocal8Bit(resultEnv) : QFileInfo(Shape::renderCacheDir()).absolutePath() + "/result-cache");
     for (const auto& f : resultDir.entryInfoList({"*.fdresult", "*.json", "*.part"}, QDir::Files))
@@ -404,10 +409,122 @@ void Window::clearCaches(bool announce)
                                      .arg(n).arg(fields).arg(double(bytes) / (1024.0 * 1024.0), 0, 'f', 1), 8000);
 }
 
+namespace {
+// (the window that Run again leaves behind takes no input while the new program starts)
+class NoInput : public QObject
+{
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject*, QEvent* e) override
+    {
+        switch (e->type())
+        {
+            case QEvent::KeyPress: case QEvent::ShortcutOverride: case QEvent::Shortcut: case QEvent::MouseButtonPress:
+            case QEvent::MouseButtonDblClick: case QEvent::Wheel: case QEvent::Drop: e->accept(); return true;
+            case QEvent::Close: e->ignore(); return true;
+            default: return false;
+        }
+    }
+};
+}
+
+void Window::runAgainAfresh()
+{
+    if (m_restarting) return;
+    const QString root = QDir::tempPath() + "/fieldes-fresh/" + QString::number(QDateTime::currentMSecsSinceEpoch());
+    QJsonObject o;
+    o["file"] = filename;
+    PopOut::dockAll(!automated);          // (as at closing: what is pulled out is remembered, and the new program pulls it out again)
+    o["editor"] = editor->sessionState();
+    o["camera"] = view->cameraSaved();
+    o["geometry"] = QString::fromLatin1(saveGeometry().toBase64());
+    o["state"] = QString::fromLatin1(saveState().toBase64());
+    if (auto sp = qobject_cast<QSplitter*>(centralWidget())) o["splitter"] = QString::fromLatin1(sp->saveState().toBase64());
+    QFile out(root + "/handoff.json");
+    if (!QDir().mkpath(root + "/temp") || !out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(o).toJson()) < 0)
+    {
+        statusBar()->showMessage(T("Run again: the new program did not start"), 8000);
+        return;
+    }
+    out.close();
+    clearCaches(false);          // (nor does a later start of the program read what was kept so far)
+    settings.sync();
+
+    // The new program gets its folders through its environment, which it takes from this one
+    const std::vector<std::pair<QByteArray, QString>> given = {
+        {"FIELDES_FRESH", out.fileName()},
+        {"TEMP", QDir::toNativeSeparators(root + "/temp")},
+        {"TMP", QDir::toNativeSeparators(root + "/temp")},
+        {"TMPDIR", QDir::toNativeSeparators(root + "/temp")},
+        {"FIELDES_RENDER_CACHE_DIR", QDir::toNativeSeparators(root + "/render-cache")},
+        {"FIELDES_FIELD_CACHE_DIR", QDir::toNativeSeparators(root + "/field-cache")},
+        {"FIELDES_RESULT_CACHE_DIR", QDir::toNativeSeparators(root + "/result-cache")},
+        {"FIELDES_SCENE_CACHE_DIR", QDir::toNativeSeparators(root + "/scene-cache")},
+        {"FIELDES_AUTOMATION", qEnvironmentVariable("FIELDES_AUTOMATION_AFTER_RESTART")},          // (a scripted test: what the new window does; none otherwise)
+        {"FIELDES_AUTOMATION_AFTER_RESTART", QString()},
+        {"FIELDES_LOG_FILE", qEnvironmentVariable("FIELDES_RESTART_LOG")},
+    };
+    std::vector<std::pair<QByteArray, QByteArray>> before;
+    for (const auto& g : given)
+    {
+        before.push_back({g.first, qgetenv(g.first.constData())});
+        if (g.second.isEmpty()) qunsetenv(g.first.constData()); else qputenv(g.first.constData(), g.second.toLocal8Bit());
+    }
+    const bool started = QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList());
+    for (const auto& b : before)
+    {
+        if (b.second.isEmpty()) qunsetenv(b.first.constData()); else qputenv(b.first.constData(), b.second);
+    }
+    if (!started)
+    {
+        statusBar()->showMessage(T("Run again: the new program did not start"), 8000);
+        return;
+    }
+    m_restarting = true;
+    // (until the new window is there this one says that it is starting, and takes no input: what was typed now would not be in the new one)
+    editor->showStarting(true);
+    auto block = new NoInput(this);
+    qApp->installEventFilter(block);
+    const QString ready = root + "/ready";
+    auto look = new QTimer(this);
+    auto since = std::make_shared<QElapsedTimer>();
+    since->start();
+    connect(look, &QTimer::timeout, this, [this, look, block, ready, since] {
+        if (QFile::exists(ready)) std::_Exit(0);          // (the new window has the text: this one is gone, with everything it held)
+        if (since->elapsed() > 60000)
+        {
+            look->deleteLater();
+            delete block;
+            editor->showStarting(false);
+            m_restarting = false;
+            statusBar()->showMessage(T("Run again: the new program did not start"), 8000);
+        }
+    });
+    look->start(100);
+}
+
+void Window::takeOver(const QString& handoff)
+{
+    QFile in(handoff);
+    if (!in.open(QIODevice::ReadOnly)) return;
+    const QJsonObject o = QJsonDocument::fromJson(in.readAll()).object();
+    editor->wipeCaches();          // (the meshes and solved problems that come with the program are saved calculations: they stay unread)
+    statusBar()->clearMessage();          // (the folders of this program are empty: "0 deleted" read as if nothing had been wiped)
+    const QString file = o["file"].toString();
+    if (!file.isEmpty() && loadFile(file)) setFilename(file);
+    editor->restoreSession(o["editor"].toObject(), file);          // (every tab as it was, saved or not, with its history; a reload leaves the view where it is)
+    restoreGeometry(QByteArray::fromBase64(o["geometry"].toString().toLatin1()));
+    restoreState(QByteArray::fromBase64(o["state"].toString().toLatin1()));
+    if (auto sp = qobject_cast<QSplitter*>(centralWidget())) sp->restoreState(QByteArray::fromBase64(o["splitter"].toString().toLatin1()));
+    view->restoreCamera(o["camera"].toString());
+    const QString ready = QFileInfo(handoff).absolutePath() + "/ready";
+    QTimer::singleShot(200, this, [ready] { QFile f(ready); f.open(QIODevice::WriteOnly); });
+}
+
 Window::Window(Arguments args)
     : QMainWindow()
     , view(new View)
-    , settings("FielDes", "FielDes")
+    , settings(QSettings::defaultFormat(), QSettings::UserScope, "FielDes", "FielDes")
 {
     automated = !qEnvironmentVariable("FIELDES_AUTOMATION").isEmpty();
     qApp->installEventFilter(new SelectAllOnFocus(this));
@@ -515,7 +632,7 @@ Window::Window(Arguments args)
     // shape that's too expensive to mesh at the current resolution/bounds
     // (previously the only way out of a long render was to kill the application
     // entirely, losing unsaved work).
-    auto cancel_render = new QAction(T("Leave the mode / cancel render"), this);
+    auto cancel_render = new QAction(T("Leave mode"), this);
     Shortcuts::add(cancel_render, "view.cancel-render", {QKeySequence(Qt::Key_Escape)});
     addAction(cancel_render);
     // Escape leaves the innermost special mode first -- a line being drawn on the work plane, its drawing mode, its view, then the section view --, one step at a time; with none
@@ -526,6 +643,11 @@ Window::Window(Arguments args)
         {
             m_sectionToggle->setChecked(false);
             return;
+        }
+        if (!view->isRendering())
+        {
+            auto panel = view->scenePanel();
+            if (panel && panel->selectUp()) return;
         }
         onCancelRender();
     });
@@ -566,7 +688,8 @@ Window::Window(Arguments args)
 
     // Add a "Revert to saved" item, which is only enabled if there are
     // unsaved changes and there's an existing filename to load from.
-    auto default_action = file_menu->addAction(T("Load the default script"));
+    auto default_action = file_menu->addAction(T("Load default script"));
+    default_action->setToolTip(T("Load the default script"));
     connect(default_action, &QAction::triggered, this, &Window::onLoadDefault);
 
     auto revert_action = file_menu->addAction(T("Revert to saved"));
@@ -584,13 +707,13 @@ Window::Window(Arguments args)
     Shortcuts::add(save_action, "file.save", QKeySequence::keyBindings(QKeySequence::Save));
     connect(save_action, &QAction::triggered, this, &Window::onSave);
 
-    auto save_as_action = file_menu->addAction(T("Save As..."));
-    // (Ctrl+Shift+S makes a new symmetry at the cursor now -- View > New symmetry at the cursor --; Save As is in the menu, and its shortcut can be set in Settings > Shortcuts)
+    auto save_as_action = file_menu->addAction(T("Save as..."));
+    // (Ctrl+Shift+S makes a new symmetry at the cursor now -- View > New symmetry --; Save As is in the menu, and its shortcut can be set in Settings > Shortcuts)
     Shortcuts::add(save_as_action, "file.save-as", {});
     connect(save_as_action, &QAction::triggered, this, &Window::onSaveAs);
 
     // The script as a block of one's own: a function in a file of the blocks folder, so that the whole model is one call in any script and an entry of the right-click menus
-    auto save_block_action = file_menu->addAction(T("Save as custom block"));
+    auto save_block_action = file_menu->addAction(T("Save as block"));
     save_block_action->setToolTip(T("Save this script as a custom block: a function in a file of the blocks folder, so that the whole model is one call in any script and an entry of the right-click menus"));
     connect(save_block_action, &QAction::triggered, this, [this]{ saveAsCustomBlock(false); });
 
@@ -631,9 +754,10 @@ Window::Window(Arguments args)
     connect(shot_action, &QAction::triggered, this, [this]{
         const QImage img = view->grabFramebuffer();
         QString f = QFileDialog::getSaveFileName(this, T("Export screenshot"),
-                workingDirectory(), T("PNG image (*.png);;JPEG image (*.jpg)"));
+                FileMemory::start("screenshot", workingDirectory()), T("PNG image (*.png);;JPEG image (*.jpg)"));
         if (f.isEmpty()) return;
         if (QFileInfo(f).suffix().isEmpty()) f += ".png";
+        FileMemory::remember("screenshot", f);
         if (img.save(f))
         {
             statusBar()->showMessage(T("Screenshot saved to %1").arg(QDir::toNativeSeparators(f)), 6000);
@@ -643,7 +767,8 @@ Window::Window(Arguments args)
             QMessageBox::warning(this, "FielDes", T("Could not save the screenshot to\n%1").arg(f));
         }
     });
-    auto copy_shot = file_menu->addAction(T("Copy screenshot to clipboard"));
+    auto copy_shot = file_menu->addAction(T("Copy screenshot"));
+    copy_shot->setToolTip(T("Copy screenshot to clipboard"));
     Shortcuts::add(copy_shot, "file.copy-screenshot", {QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C)});
     connect(copy_shot, &QAction::triggered, this, [this]{
         QGuiApplication::clipboard()->setImage(view->grabFramebuffer());
@@ -667,25 +792,43 @@ Window::Window(Arguments args)
             d.exec();
         });
         settings_menu->addSeparator();
-        // The custom blocks: the files of one folder become functions in every script.  ONE entry for that folder: it opens it (the user, 2026-10-27 and 28: "What the hell is block folder and show block folder.
-        // What is the difference?" and "it makes no sense that there is a blocks and a custom blocks folder. One of those serves no purpose and should be removed" -- the entry that chose another folder
-        // is gone; FIELDES_BLOCKS names another one)
-        auto show_blocks = settings_menu->addAction(T("Show the blocks folder"));
+        auto show_blocks = settings_menu->addAction(T("Blocks folder"));
         show_blocks->setToolTip(T("Open the folder whose Python files are your custom blocks: every function in them is there in every script"));
         connect(show_blocks, &QAction::triggered, this, [this]{
             if (m_blocksFolder.isEmpty()) watchBlocks();
             QDir().mkpath(m_blocksFolder);
-            QDesktopServices::openUrl(QUrl::fromLocalFile(m_blocksFolder));
+            openOutsideProgram(QUrl::fromLocalFile(m_blocksFolder));
         });
         settings_menu->addSeparator();
         // A double click on a .fieldesapp file opens FielDes's app window (the installers do this too; a downloaded folder does not)
         // The message that says an edge was removed (ScenePanel::removeLostEdges) has "Don't show this again" in it: this entry turns it on again
-        auto lost_notice = settings_menu->addAction(T("Tell me when an edge is removed"));
+        auto lost_notice = settings_menu->addAction(T("Edge removal notice"));
         lost_notice->setToolTip(T("An edge that can no longer follow its object is removed from the script, and a message says so"));
         lost_notice->setCheckable(true);
         lost_notice->setChecked(settings.value("notify/lostEdges", true).toBool());
         connect(lost_notice, &QAction::toggled, this, [this](bool on){ settings.setValue("notify/lostEdges", on); });
-        auto assoc_action = settings_menu->addAction(T("Open .fieldesapp files with FielDes"));
+        {
+            auto* suite_menu = settings_menu->addMenu(T("Modelling suite"));
+            suite_menu->setToolTip(T("Which modelling style the menus offer: the smooth bodies, the low poly bodies (every point an edge point), or both"));
+            auto* suite_group = new QActionGroup(suite_menu);
+            const QString suite_now = settings.value("modelling/suite", "both").toString();
+            auto add_suite = [this, suite_menu, suite_group, suite_now](const QString& label, const QString& tip, const QString& key) {
+                auto* a = suite_menu->addAction(label);
+                a->setToolTip(tip);
+                a->setCheckable(true);
+                a->setActionGroup(suite_group);
+                a->setChecked(suite_now == key || (key == "both" && suite_now != "smooth" && suite_now != "low poly"));
+                connect(a, &QAction::triggered, this, [this, key]{
+                    settings.setValue("modelling/suite", key);
+                    qunsetenv("FIELDES_MODELLING_SUITE");
+                    view->reloadMenuCatalog();
+                });
+            };
+            add_suite(T("Smooth"), T("The menus offer the smooth bodies only: spline points and rounded surfaces"), "smooth");
+            add_suite(T("Low poly"), T("The menus offer the low poly bodies only: every point an edge point, flat faces and sharp corners"), "low poly");
+            add_suite(T("Both"), T("The menus offer both styles (the default)"), "both");
+        }
+        auto assoc_action = settings_menu->addAction(T("Open app files"));
         assoc_action->setToolTip(T("Make a double click on an app file (.fieldesapp) open it in FielDes"));
         assoc_action->setCheckable(true);
         assoc_action->setChecked(FileAssociation::isRegistered());
@@ -721,9 +864,24 @@ Window::Window(Arguments args)
         // (the tab being edited: the script, or a file opened from it; looked up when the command runs)
         auto script = [this]{ return editor->scriptWidget(); };
         auto find_bar = [this]{ return editor->findBar(); };
+        const QHash<QString, QString> longer = {
+            {T("Add next occurrence"), T("Add next occurrence to selection (multi-cursor); link the selected models")},
+            {T("Back to script"), T("Back to the rendered script")},
+            {T("Split call"), T("Split the call over lines")},
+            {T("Join call"), T("Join the call onto one line")},
+            {T("Pause or resume"), T("Pause / continue the script")},
+            {T("Run again"), T("Run the script again")},
+            {T("Terminate script"), T("Terminate the script")},
+            {T("Toggle breakpoint"), T("Toggle breakpoint on this line")},
+            {T("Continue"), T("Continue from the breakpoint")},
+            {T("Toggle fold"), T("Fold / unfold at cursor")},
+            {T("Enlarge text"), T("Enlarge the editor text")},
+            {T("Shrink text"), T("Shrink the editor text")},
+        };
         auto cmd = [&](QMenu* m, const QString& id, const QString& text,
                        QList<QKeySequence> keys, auto&& fn) {
             auto a = m->addAction(text);
+            if (longer.contains(text)) a->setToolTip(longer.value(text));
             Shortcuts::add(a, id, keys);
             connect(a, &QAction::triggered, this, fn);
             return a;
@@ -737,7 +895,7 @@ Window::Window(Arguments args)
             [=]{ find_bar()->findNext(); });
         cmd(find_menu, "edit.find-previous", T("Find previous"), {QKeySequence(Qt::SHIFT | Qt::Key_F3)},
             [=]{ find_bar()->findPrevious(); });
-        cmd(find_menu, "edit.select-next-occurrence", T("Add next occurrence to selection (multi-cursor); link the selected models"),
+        cmd(find_menu, "edit.select-next-occurrence", T("Add next occurrence"),
             {QKeySequence(Qt::CTRL | Qt::Key_D)}, [=]{
                 // (the same key in the viewport and the model tree: a linked copy of every selected model, under it -- Shift+D is the plain copy)
                 QWidget* f = QApplication::focusWidget();
@@ -753,7 +911,7 @@ Window::Window(Arguments args)
         cmd(nav_menu, "edit.go-to-line", T("Go to line..."), {QKeySequence(Qt::CTRL | Qt::Key_G)},
             [=]{ script()->promptGoToLine(); });
         nav_menu->addSeparator();
-        cmd(nav_menu, "edit.back-to-script", T("Back to the rendered script"), {QKeySequence(Qt::ALT | Qt::Key_Left)},
+        cmd(nav_menu, "edit.back-to-script", T("Back to script"), {QKeySequence(Qt::ALT | Qt::Key_Left)},
             [=]{ editor->showScriptTab(); editor->scriptWidget()->setFocus(); });
         cmd(nav_menu, "edit.next-tab", T("Next tab"), {QKeySequence(Qt::CTRL | Qt::Key_PageDown)},
             [=]{ editor->nextTab(); });
@@ -769,32 +927,32 @@ Window::Window(Arguments args)
             {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D)}, [=]{ script()->duplicateLines(); });
         cmd(lines_menu, "edit.delete-lines", T("Delete line(s)"),
             {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K)}, [=]{ script()->deleteLines(); });
-        cmd(lines_menu, "edit.split-call", T("Split the call over lines"), {QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Return)},
+        cmd(lines_menu, "edit.split-call", T("Split call"), {QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Return)},
             [=]{ script()->reformatCall(false); });
-        cmd(lines_menu, "edit.join-call", T("Join the call onto one line"), {QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_J)},
+        cmd(lines_menu, "edit.join-call", T("Join call"), {QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_J)},
             [=]{ script()->reformatCall(true); });
         cmd(lines_menu, "edit.move-lines-up", T("Move line(s) up"), {QKeySequence(Qt::ALT | Qt::Key_Up)},
             [=]{ script()->moveLinesUp(); });
         cmd(lines_menu, "edit.move-lines-down", T("Move line(s) down"), {QKeySequence(Qt::ALT | Qt::Key_Down)},
             [=]{ script()->moveLinesDown(); });
 
-        cmd(edit_menu, "edit.pause-script", T("Pause / continue the script"), {QKeySequence(Qt::Key_F6)},
+        cmd(edit_menu, "edit.pause-script", T("Pause or resume"), {QKeySequence(Qt::Key_F6)},
             [=]{ editor->togglePause(); });
-        cmd(edit_menu, "edit.retry-script", T("Run the script again"), {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F5)},
+        cmd(edit_menu, "edit.retry-script", T("Run again"), {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F5)},
             [=]{ editor->retryRun(); });
-        cmd(edit_menu, "edit.terminate-script", T("Terminate the script"), {QKeySequence(Qt::SHIFT | Qt::Key_F5)},
+        cmd(edit_menu, "edit.terminate-script", T("Terminate script"), {QKeySequence(Qt::SHIFT | Qt::Key_F5)},
             [=]{ editor->terminateRun(); });
 
         auto break_menu = edit_menu->addMenu(T("Breakpoints"));
-        cmd(break_menu, "edit.toggle-breakpoint", T("Toggle breakpoint on this line"),
+        cmd(break_menu, "edit.toggle-breakpoint", T("Toggle breakpoint"),
             {QKeySequence(Qt::Key_F9)}, [=]{ script()->toggleBreakpointAtCursor(); });
-        cmd(break_menu, "edit.continue", T("Continue from the breakpoint"),
+        cmd(break_menu, "edit.continue", T("Continue"),
             {QKeySequence(Qt::Key_F8)}, [=]{ editor->continueRun(); });
         cmd(break_menu, "edit.clear-breakpoints", T("Remove all breakpoints"), {},
             [=]{ script()->clearBreakpoints(); });
 
         auto fold_menu = edit_menu->addMenu(T("Folding"));
-        cmd(fold_menu, "edit.fold-toggle", T("Fold / unfold at cursor"),
+        cmd(fold_menu, "edit.fold-toggle", T("Toggle fold"),
             {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_BracketLeft)}, [=]{ script()->toggleFoldAtCursor(); });
         cmd(fold_menu, "edit.fold-all", T("Fold all"),
             {QKeySequence(Qt::CTRL | Qt::Key_K, Qt::CTRL | Qt::Key_0)}, [=]{ script()->foldAll(); });
@@ -804,10 +962,10 @@ Window::Window(Arguments args)
         cmd(edit_menu, "edit.complete", T("Autocomplete"), {QKeySequence(Qt::CTRL | Qt::Key_Space)},
             [=]{ script()->setFocus(); script()->triggerCompletion(); });
         // (the text size is a setting: Ctrl++ and Ctrl+-, also on the numeric keypad)
-        cmd(settings_menu, "settings.font-bigger", T("Editor text bigger"),
+        cmd(settings_menu, "settings.font-bigger", T("Enlarge text"),
             {QKeySequence(Qt::CTRL | Qt::Key_Plus), QKeySequence(Qt::CTRL | Qt::KeypadModifier | Qt::Key_Plus)},
             [=]{ script()->zoomInFont(); });
-        cmd(settings_menu, "settings.font-smaller", T("Editor text smaller"),
+        cmd(settings_menu, "settings.font-smaller", T("Shrink text"),
             {QKeySequence(Qt::CTRL | Qt::Key_Minus), QKeySequence(Qt::CTRL | Qt::KeypadModifier | Qt::Key_Minus)},
             [=]{ script()->zoomOutFont(); });
         // (light or dark, and the colours of the window and the editor by hand: a setting, with the text size beside it)
@@ -840,7 +998,13 @@ Window::Window(Arguments args)
 
     // View menu
     auto view_menu = menuBar()->addMenu(T("&View"));
-    auto show_axes_action = view_menu->addAction(T("Show origin axes"));
+    auto view_shown = view_menu->addMenu(T("Display"));
+    auto view_cards = view_menu->addMenu(T("Cards"));
+    auto view_plane = view_menu->addMenu(T("Drawing aids"));
+    auto view_camera = view_menu->addMenu(T("Camera"));
+    auto view_selected = view_menu->addMenu(T("Selection"));
+    for (QMenu* group : {view_shown, view_cards, view_plane, view_camera, view_selected}) group->setToolTipsVisible(true);
+    auto show_axes_action = view_shown->addAction(T("Origin axes"));
     show_axes_action->setCheckable(true);
     connect(show_axes_action, &QAction::toggled, [this](bool b){
         view->showAxes(b);
@@ -848,7 +1012,7 @@ Window::Window(Arguments args)
     });
     show_axes_action->setChecked(settings.value("show-axes", true).toBool());
 
-    auto show_triad_action = view_menu->addAction(T("Show orientation triad"));
+    auto show_triad_action = view_shown->addAction(T("Orientation triad"));
     show_triad_action->setCheckable(true);
     connect(show_triad_action, &QAction::toggled, [this](bool b){
         view->showTriad(b);
@@ -856,7 +1020,7 @@ Window::Window(Arguments args)
     });
     show_triad_action->setChecked(settings.value("show-triad", true).toBool());
 
-    auto show_legends_action = view_menu->addAction(T("Show legends"));
+    auto show_legends_action = view_shown->addAction(T("Legends"));
     show_legends_action->setCheckable(true);
     connect(show_legends_action, &QAction::toggled, [this](bool b){
         view->showLegends(b);
@@ -864,7 +1028,7 @@ Window::Window(Arguments args)
     });
     show_legends_action->setChecked(settings.value("show-legends", true).toBool());
 
-    auto show_bbox_action = view_menu->addAction(T("Show bounding box(es)"));
+    auto show_bbox_action = view_shown->addAction(T("Bounding boxes"));
     show_bbox_action->setCheckable(true);
     connect(show_bbox_action, &QAction::toggled, [this](bool b) {
         view->showBBox(b);
@@ -892,9 +1056,9 @@ Window::Window(Arguments args)
         view->toOrthographic();
         settings.setValue("projection", "orthographic");
     });
-    view_menu->addMenu(proj_menu);
+    view_camera->addMenu(proj_menu);
     {   // The terminal under the editor is always there (Python typed in, run among the names of the script): this puts the cursor in the line it is typed in
-        auto console_action = view_menu->addAction(T("Console"));
+        auto console_action = view_cards->addAction(T("Console"));
         console_action->setToolTip(T("A console under the editor: type Python and run it among the names of the script that ran last and of the library"));
         Shortcuts::add(console_action, "view.console", {QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft)});
         connect(console_action, &QAction::triggered, this, [this] { editor->focusConsole(); });
@@ -1079,8 +1243,7 @@ Window::Window(Arguments args)
         (chosen == "blender" ? nav_blender : chosen == "touchpad" ? nav_touchpad : chosen == "leftturn" ? nav_left : chosen == "custom" ? nav_custom : nav_default)->setChecked(true);
     }
 
-    view_menu->addSeparator();
-    auto tree_action = view_menu->addAction(T("Model tree"));
+    auto tree_action = view_cards->addAction(T("Model tree"));
     tree_action->setCheckable(true);
     Shortcuts::add(tree_action, "view.model-tree", {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T)});
     connect(tree_action, &QAction::toggled, this, [this](bool b) {
@@ -1092,6 +1255,7 @@ Window::Window(Arguments args)
 
     {   // Section view / field viewer: a card floating in the viewport
         auto panel = new SectionPanel(view);
+        connect(this, &Window::unitsChanged, panel, &SectionPanel::refreshUnits);
         PopOut::attach(panel, T("Section"), "section", closeButtonOf(panel));
         panel->hide();
 
@@ -1104,10 +1268,10 @@ Window::Window(Arguments args)
         // views are separate: the section view is switched on by the user and cuts models, the field viewer is there while a
         // field is selected; each has its own plane in the viewport, and each card hears only its own plane
         auto fieldPanel = new FieldPanel(view);
+        connect(this, &Window::unitsChanged, fieldPanel, &FieldPanel::refreshUnits);
         PopOut::attach(fieldPanel, T("Field viewer"), "field-viewer", closeButtonOf(fieldPanel));
         fieldPanel->hide();
         connect(fieldPanel, &FieldPanel::settingsChanged, view, &View::setFieldView);
-        // H191: the ends typed in the legends of the two cards (and Auto) are the viewport's to keep
         connect(fieldPanel, &FieldPanel::rangeSet, view, [this](QString key, float lo, float hi) { view->setFieldRange(key, lo, hi, false); });
         connect(fieldPanel, &FieldPanel::rangeAuto, view, [this](QString key) { view->setFieldRange(key, 0, 0, true); });
         connect(panel, &SectionPanel::colourRangeSet, view, [this](float lo, float hi) { view->setSliceColourRange(lo, hi, false); });
@@ -1130,7 +1294,7 @@ Window::Window(Arguments args)
             });
         }
 
-        auto section_action = view_menu->addAction(T("Section view"));
+        auto section_action = view_shown->addAction(T("Section view"));
         section_action->setCheckable(true);
         m_sectionToggle = section_action;
         // (Shift+X, like the work plane's keys: a single key with Shift, so it acts while the viewport -- or the model tree on it -- has the keyboard, and
@@ -1160,8 +1324,6 @@ Window::Window(Arguments args)
             fieldPanel->raise();
         };
         connect(view, &View::fieldViewersChanged, this, syncCard);
-        // (selecting a field opens its viewer -- and letting it go does not close it: a viewer is closed by a click on its icon, and by nothing else: not by a click on empty space, not by selecting
-        // another model, the point of the field for one -- the user, 2026-10-28: "I want a field to only close when you click its field icon, not just when you click anything at all")
         connect(view->scenePanel(), &ScenePanel::fieldsSelected, view, &View::openFieldsAlso);
         connect(view, &View::fieldIconClicked, this, [=](QString key, bool ctrl) {
             // (the icon of a field that is open closes its viewer; the icon of one that is not selects the field in the tree and opens it -- Ctrl+click adds it to the selection)
@@ -1195,19 +1357,19 @@ Window::Window(Arguments args)
         auto panel = new WorkPlanePanel(view);
         PopOut::attach(panel, T("Work plane"), "work-plane", closeButtonOf(panel));
         panel->hide();
-        auto openAction = view_menu->addAction(T("Work plane"));
+        auto openAction = view_plane->addAction(T("Work plane"));
         openAction->setCheckable(true);
         openAction->setToolTip(T("Open the work plane view: a plane with a grid, that new points and the points you drag go on"));
-        auto newAction = view_menu->addAction(T("New work plane"));
+        auto newAction = view_plane->addAction(T("New work plane"));
         newAction->setToolTip(T("A new plane: the plane of the selected 2D shape or surface (of a bent surface: the plane most of it faces), or parallel to the view through the origin; its view is opened"));
-        auto faceAction = view_menu->addAction(T("Set view to work plane"));
+        auto faceAction = view_plane->addAction(T("Face work plane"));
         faceAction->setToolTip(T("Turn the camera to look straight at the work plane"));
         Shortcuts::add(openAction, "view.workplane", {QKeySequence(Qt::SHIFT | Qt::Key_W)});
         Shortcuts::add(newAction, "view.workplane-new", {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W)});
         Shortcuts::add(faceAction, "view.workplane-face", {QKeySequence(Qt::Key_W)});
         // The nothing mode of the work plane view -- things are selected, moved, turned and scaled as usual, nothing is put down -- is a right click in the viewport while
         // a kind of drawing is on (View::mouseReleaseEvent); this entry is the same by the menu.  It is there only while the view is open
-        auto selectAction = view_menu->addAction(T("Work plane: select, do not draw"));
+        auto selectAction = view_plane->addAction(T("Select only"));
         selectAction->setToolTip(T("Leave the drawing: clicks select, move, turn and scale things as usual (a right click in the viewport does it too)"));
         selectAction->setEnabled(false);
         Shortcuts::add(selectAction, "view.workplane-select", {});
@@ -1267,7 +1429,7 @@ Window::Window(Arguments args)
         auto panel = new GridPanel(view);
         PopOut::attach(panel, T("Snapping"), "snapping", closeButtonOf(panel));
         panel->hide();
-        auto snapAction = view_menu->addAction(T("Snapping mode"));
+        auto snapAction = view_plane->addAction(T("Snapping"));
         snapAction->setCheckable(true);
         snapAction->setToolTip(T("Snap everything you move to a grid and every turn to a step of angle; a card sets them (Tab with the viewport in front; hold Alt to move freely)"));
         Shortcuts::add(snapAction, "view.snapping", {QKeySequence(Qt::Key_Tab)});
@@ -1306,7 +1468,7 @@ Window::Window(Arguments args)
         auto panel = new SymmetryPanel(view);
         PopOut::attach(panel, T("Symmetry"), "symmetry", closeButtonOf(panel));
         panel->hide();
-        auto symAction = view_menu->addAction(T("Symmetry in use or not"));
+        auto symAction = view_plane->addAction(T("Symmetry"));
         symAction->setToolTip(T("Use the symmetry that is selected, or stop: what you make is made at its images across the planes too, and the images follow it.  With a shape made of points "
                                 "selected (a profile, a line, a morph body) the points that already have an exact mirror partner are linked to it; any other model that is selected is added to the symmetry (its images are made).  With no symmetry in the script one is made"));
         Shortcuts::add(symAction, "view.symmetry", {QKeySequence(Qt::SHIFT | Qt::Key_S)});
@@ -1318,7 +1480,7 @@ Window::Window(Arguments args)
             view->toggleSymmetry();
         });
         // (a new symmetry where the cursor is: the window's own shortcut, like the new work plane's -- it types nothing, so it needs no focus in the viewport)
-        auto newSymAction = view_menu->addAction(T("New symmetry at the cursor"));
+        auto newSymAction = view_plane->addAction(T("New symmetry"));
         newSymAction->setToolTip(T("Make a new symmetry at the cursor and use it: what you make is made at its images too"));
         Shortcuts::add(newSymAction, "view.symmetry-new", {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S)});
         newSymAction->setShortcutContext(Qt::WindowShortcut);
@@ -1344,7 +1506,7 @@ Window::Window(Arguments args)
 
     {   // Standard views; single keys, so they only act while the viewport
         // has keyboard focus (click it first) and never eat typing
-        auto std_menu = view_menu->addMenu(T("Standard views"));
+        auto std_menu = view_camera->addMenu(T("Standard views"));
         const int KP = int(Qt::KeypadModifier);
         struct V { const char* id; QString name; int which; QList<QKeySequence> keys; };
         const QList<V> views = {
@@ -1370,17 +1532,19 @@ Window::Window(Arguments args)
     {   // How the selected models are edited by dragging: single keys, active while the viewport (or the
         // model tree) has the keyboard focus, so they never eat typing.  E goes round when the gizmo is shown (click,
         // never, always); R locks or unlocks, a switch of its own that leaves the gizmo mode alone
-        auto mode_menu = view_menu->addMenu(T("Edit mode"));
-        struct E { const char* id; QString name; const char* mode; Qt::Key key; };
+        auto mode_menu = view_selected->addMenu(T("Edit mode"));
+        struct E { const char* id; QString name; const char* mode; Qt::Key key; QString tip; };
         const QList<E> modes = {
-            {"view.edit-toggle",  T("Gizmo: click / never / always"), "toggle", Qt::Key_E},
-            {"view.edit-lock",    T("Lock / unlock"),          "lock",    Qt::Key_R},
-            {"view.visible",      T("Show / hide"),            "visible", Qt::Key_V},
-            {"view.cache",        T("Render cache on / off"),  "cache",   Qt::Key_C},
+            {"view.edit-toggle",  T("Gizmo mode"), "toggle", Qt::Key_E, T("Gizmo: click / never / always")},
+            {"view.edit-lock",    T("Lock"),          "lock",    Qt::Key_R, T("Lock / unlock")},
+            {"view.visible",      T("Visibility"),            "visible", Qt::Key_V, T("Show / hide")},
+            {"view.cache",        T("Render cache"),  "cache",   Qt::Key_C, T("Render cache on / off")},
         };
         for (const auto& m : modes)
         {
             auto a = mode_menu->addAction(m.name);
+            a->setToolTip(m.tip);
+            mode_menu->setToolTipsVisible(true);
             Shortcuts::add(a, m.id, {QKeySequence(m.key)});
             a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
             view->addAction(a);
@@ -1398,7 +1562,8 @@ Window::Window(Arguments args)
     }
 
     {   // Isolation: a single key like the edit modes, so it never eats typing in the editor
-        auto isolate = view_menu->addAction(T("Isolate the selected model"));
+        auto isolate = view_selected->addAction(T("Isolate"));
+        isolate->setToolTip(T("Isolate the selected model"));
         Shortcuts::add(isolate, "view.isolate", {QKeySequence(Qt::Key_I)});
         isolate->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(isolate);
@@ -1407,7 +1572,7 @@ Window::Window(Arguments args)
     }
 
     {   // O: the point that is selected with a model becomes its origin, a single key like the others (the viewport or the model tree has the focus, so it never eats typing)
-        auto origin = view_menu->addAction(T("Set the origin of the selected model to the selected point"));
+        auto origin = view_selected->addAction(T("Set origin"));
         origin->setToolTip(T("Select a model and a point and press O: the point becomes the origin of the model -- the point it turns and scales about, where its gizmo is -- and the model stays where it is"));
         Shortcuts::add(origin, "view.origin", {QKeySequence(Qt::Key_O)});
         origin->setShortcutContext(Qt::WidgetWithChildrenShortcut);
@@ -1417,7 +1582,8 @@ Window::Window(Arguments args)
     }
 
     {   // Delete: D and the Delete key, single keys like the others (the viewport or the model tree has the focus, so they never eat typing)
-        auto del = view_menu->addAction(T("Delete the selected models"));
+        auto del = view_selected->addAction(T("Delete"));
+        del->setToolTip(T("Delete the selected models"));
         Shortcuts::add(del, "view.delete", {QKeySequence(Qt::Key_D), QKeySequence(Qt::Key_Delete)});
         del->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(del);
@@ -1426,7 +1592,8 @@ Window::Window(Arguments args)
     }
 
     {   // Ctrl+E: the selected 2D shape is pulled into a solid (the menus' Extruding > extrude).  A key of the viewport and the model tree only, so it never eats typing in the editor
-        auto extrude = view_menu->addAction(T("Extrude the selected 2D shape"));
+        auto extrude = view_selected->addAction(T("Extrude"));
+        extrude->setToolTip(T("Extrude the selected 2D shape"));
         Shortcuts::add(extrude, "view.extrude", {QKeySequence(Qt::CTRL | Qt::Key_E)});
         extrude->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(extrude);
@@ -1436,7 +1603,8 @@ Window::Window(Arguments args)
 
     {   // Shift+D: a copy of each selected model, its statements written again under it with free names (Ctrl+D is the LINKED copy, `instance`).  A key of the
         // viewport and the model tree only, so it never eats typing in the editor
-        auto dup = view_menu->addAction(T("Copy the selected models under themselves"));
+        auto dup = view_selected->addAction(T("Duplicate"));
+        dup->setToolTip(T("Copy the selected models under themselves"));
         Shortcuts::add(dup, "view.duplicate-models", {QKeySequence(Qt::SHIFT | Qt::Key_D)});
         dup->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(dup);
@@ -1445,7 +1613,8 @@ Window::Window(Arguments args)
     }
 
     {   // S: snaps the first body onto the second by the faces, edges and points that are selected on them.  A key of the viewport and the model tree only, so it never eats typing in the editor
-        auto snapAction = view_menu->addAction(T("Snap: put the first body onto the second by the selected faces, edges and points"));
+        auto snapAction = view_selected->addAction(T("Snap"));
+        snapAction->setToolTip(T("Snap: put the first body onto the second by the selected faces, edges and points"));
         Shortcuts::add(snapAction, "view.snap", {QKeySequence(Qt::Key_S)});
         snapAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(snapAction);
@@ -1456,7 +1625,8 @@ Window::Window(Arguments args)
     {   // Copy and paste of models: Ctrl+C and Ctrl+V with the viewport or the model tree focused (a text field of the
         // tree keeps its own copy and paste)
         auto scene = view->scenePanel();
-        auto copy = view_menu->addAction(T("Copy the selected models"));
+        auto copy = view_selected->addAction(T("Copy"));
+        copy->setToolTip(T("Copy the selected models"));
         Shortcuts::add(copy, "view.copy-models", {QKeySequence(Qt::CTRL | Qt::Key_C)});
         copy->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(copy);
@@ -1464,7 +1634,8 @@ Window::Window(Arguments args)
             if (auto field = qobject_cast<QLineEdit*>(QApplication::focusWidget())) field->copy();
             else scene->copySelected();
         });
-        auto paste = view_menu->addAction(T("Paste the copied models"));
+        auto paste = view_selected->addAction(T("Paste"));
+        paste->setToolTip(T("Paste the copied models"));
         Shortcuts::add(paste, "view.paste-models", {QKeySequence(Qt::CTRL | Qt::Key_V)});
         paste->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         view->addAction(paste);
@@ -1474,12 +1645,12 @@ Window::Window(Arguments args)
         });
     }
 
-    auto frame_all = view_menu->addAction(T("Frame all shapes"));
+    auto frame_all = view_camera->addAction(T("Frame all shapes"));
     Shortcuts::add(frame_all, "view.frame-all", {QKeySequence(Qt::Key_Home)});
     connect(frame_all, &QAction::triggered, view, &View::frameAll);
 
     auto zoom_to_action = new QAction(T("Zoom to bounds"), nullptr);
-    view_menu->addAction(zoom_to_action);
+    view_camera->addAction(zoom_to_action);
     Shortcuts::add(zoom_to_action, "view.zoom-to-bounds", {});
     connect(zoom_to_action, &QAction::triggered, view, &View::zoomTo);
 
@@ -1522,18 +1693,18 @@ Window::Window(Arguments args)
 
     // The render cache (the model tree's cache button keeps a shape's mesh): everything it kept
     settings_menu->addSeparator();
-    auto clear_cache = settings_menu->addAction(T("Clear the caches"));
+    auto clear_cache = settings_menu->addAction(T("Clear caches"));
     clear_cache->setToolTip(T("Delete every mesh the render cache kept, every field the field cache kept and every solved problem the result cache kept (they are made again "
                             "the next time they are needed, and kept again; the ones that come with the program stay)"));
     connect(clear_cache, &QAction::triggered, this, [this]{
         editor->wipeCaches();              // (the Python library's memory too: it asks the window for the disk by cachesWipeRequested)
     });
-    // H166: the restart button of the script wipes the same caches (Editor::retryRun)
     connect(editor, &Editor::cachesWipeRequested, this, [this]{ clearCaches(true); });
+    connect(editor, &Editor::restartRequested, this, &Window::runAgainAfresh);
 
     // The messages that were hidden with "Do not show this again" come back
     settings_menu->addSeparator();
-    auto show_messages = settings_menu->addAction(T("Show hidden messages again"));
+    auto show_messages = settings_menu->addAction(T("Reset messages"));
     show_messages->setToolTip(T("The messages you turned off with \"Do not show this message again\" are shown again"));
     connect(show_messages, &QAction::triggered, this, [this]{
         QSettings().remove("hidden-messages");
@@ -1567,7 +1738,7 @@ Window::Window(Arguments args)
                     QProcess::startDetached(QCoreApplication::applicationFilePath(), filename.isEmpty() ? QStringList() : QStringList{filename});
             });
         };
-        add("system", T("The language of the computer"));
+        add("system", T("System language"));
         language_menu->addSeparator();
         for (const auto& l : i18n::languages()) add(l.code, l.name);
     }
@@ -1584,7 +1755,7 @@ Window::Window(Arguments args)
 
     // Help menu
     auto help_menu = menuBar()->addMenu(T("Help"));
-    auto guide_action = help_menu->addAction(T("FielDes guide (features and shortcuts)"));
+    auto guide_action = help_menu->addAction(T("FielDes guide"));
     Shortcuts::add(guide_action, "help.guide", {QKeySequence(Qt::SHIFT | Qt::Key_F1)});
     connect(guide_action, &QAction::triggered, this, [this]{
         auto d = new QDialog(this);
@@ -1592,7 +1763,7 @@ Window::Window(Arguments args)
         d->setAttribute(Qt::WA_DeleteOnClose);
         d->setWindowTitle(T("FielDes guide"));
         auto text = new QTextBrowser;
-        text->setOpenExternalLinks(true);
+        text->setOpenExternalLinks(linksOpenOutside());
         text->setHtml(guideHtml());
         auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
         connect(buttons, &QDialogButtonBox::rejected, d, &QDialog::close);
@@ -1674,6 +1845,7 @@ Window::Window(Arguments args)
     // Link up the editor and the view
     connect(editor, &Editor::shapes, view, [this](QList<Shape*> shapes) { view->setShapes(shapes); });
     connect(editor, &Editor::partialShapes, view, &View::setShapes);
+    connect(editor, &Editor::linesHidden, view, &View::dropLines);
     connect(view, &View::varsDragged, editor, &Editor::setVarValues);
 
     // Model tree: every action is an edit of the script
@@ -1683,7 +1855,9 @@ Window::Window(Arguments args)
         connect(view, &View::regionGrown, scene, &ScenePanel::growRegionTo);
         // (a model was imported and its region grown into the script: the camera is framed on the grown region, not on the one the run of the import had)
         connect(scene, &ScenePanel::frameRegionNext, view, &View::zoomOnNextSettings);
+        connect(scene, &ScenePanel::regionFitted, view, &View::setFittedRegion);
         scene->setScriptSource([this]{ return editor->getScript(); });
+        scene->setDrawnMiddle([this](const std::function<bool(int)>& owns, QVector3D& out) { return view->drawnMiddle(owns, out); });
         // (the statement that makes a shape's surfaces draggable is written by the interpreter, which has the shape)
         scene->setHandlesSource([this](const QString& var, QString* error) {
             return editor->callSupport("handles_text", var, error);
@@ -1763,7 +1937,6 @@ Window::Window(Arguments args)
         connect(scene, &ScenePanel::editScript, editor, &Editor::applyEdits);
         connect(scene, &ScenePanel::editScriptLive, editor, &Editor::applyEditsLive);
         connect(scene, &ScenePanel::editScriptSilent, editor, &Editor::applyEditsSilent);
-        // (the eye of a drawn shape is a switch of the shape in the viewport, not a run of the script: H208)
         scene->setFastVisibility([this](int line0, bool show) { return show ? view->unparkShape(line0) : view->parkShape(line0); });
         connect(scene, &ScenePanel::rerunRequested, editor, &Editor::onTextChangedDebounce);
         connect(scene, &ScenePanel::highlightLines, view, &View::highlightLines);
@@ -1777,8 +1950,12 @@ Window::Window(Arguments args)
         // the selection (E, R, G, H, I) go on working, and never in the editor
         connect(view, &View::shapeClicked, this, [=](int line) {
             // (a click on a model selects it alone; a click on empty space, without Shift or Ctrl, deselects all)
-            if (line >= 0) scene->selectByLine(line);
+            if (line >= 0) scene->selectByClick(line, view->lastClickModelPos());
             else scene->clearSelection();
+            view->setFocus(Qt::MouseFocusReason);
+        });
+        connect(view, &View::dotClicked, this, [=](int line) {
+            if (line >= 0) scene->selectByLine(line);
             view->setFocus(Qt::MouseFocusReason);
         });
         connect(view, &View::shapeToggled, this, [=](int line) {
@@ -1792,6 +1969,11 @@ Window::Window(Arguments args)
         connect(view, &View::outlineInsertRequested, scene, [=](int line, QVector3D press, QVector3D at) { scene->editPoints("insert", line, press, at); });
         // (a press on the surface of a body made of points, moved: the point is put where it was pressed)
         connect(view, &View::surfaceInsertRequested, scene, [=](int line, QVector3D press) { scene->editPoints("insert", line, press, press); });
+        // (the corners of an imported mesh: written into its import_model call)
+        connect(view, &View::meshCornerEdit, scene, [=](QString op, int line, QList<int> corners) { scene->editPoints(op, line, QVector3D(), QVector3D(), corners.value(0, -1), corners); });
+        connect(view, &View::meshCornersSet, scene, [=](int line, QList<int> corners, QList<QVector3D> places) {
+            scene->editPoints("mesh_corners_set", line, QVector3D(), QVector3D(), corners.value(0, -1), corners, places);
+        });
         connect(view, &View::pointToggleRequested, scene, [=](int line) { scene->editPoints("toggle", line, QVector3D(), QVector3D()); });
         connect(view, &View::radiusVarRequested, scene, [=](int line, int control) { scene->editPoints("radius", line, QVector3D(), QVector3D(), control); });
         connect(scene, &ScenePanel::pointEditDone, view, &View::expectNewPoint);
@@ -1805,7 +1987,7 @@ Window::Window(Arguments args)
         scene->setSupport([this](const QString& function, const QString& arg, QString* error) {
             return editor->callSupport(function, arg, error);
         });
-        view->setMenuCatalogSource([this]{ return editor->callSupport("menu_catalog", QString(), nullptr); });
+        view->setMenuCatalogSource([this]{ return editor->callSupport("menu_catalog", modellingSuite(), nullptr); });
         view->setLiveSettings([this]{ return editor->callSupport("live_settings", QString(), nullptr); });
         view->setExactResolver([this](const QString& key) -> libfive::Tree {
             const QString text = editor->callSupport("exact_view_tree", key, nullptr);
@@ -1822,7 +2004,8 @@ Window::Window(Arguments args)
         connect(scene, &ScenePanel::menuRequested, view, &View::showMenuForLine);
         // (the list is asked for once, after a script has run, so that a right-click never waits for Python)
         connect(editor, &Editor::runFinished, view, [=]{
-        // (the catalog of the menus is asked of python on this thread after every run: with FIELDES_TIMING the log says how long the window waited for it, H90)
+        // (the number of script runs that have ended: the automation verb waitrender reads it, so that it knows a script has run before it decides that nothing is coming)
+        view->setProperty("scriptRunsFinished", view->property("scriptRunsFinished").toInt() + 1);
         QElapsedTimer clock;
         clock.start();
         view->loadMenuCatalog();
@@ -1890,7 +2073,8 @@ Window::Window(Arguments args)
             connect(cue, &FocusCue::focusedChanged, keys, say);
             say(cue->focused());
         }
-        connect(editor, &Editor::settingsChanged, region, [=](Settings s, bool) {
+        auto shown = std::make_shared<Settings>();
+        const auto regionText = [=](const Settings& s) {
             auto fmt = [](float v) { return regionNumber(double(v)); };       // (whole numbers: see regionNumber)
             auto fmtN = [](float v) { return QString::number(v, 'g', 4); };
             const QString dot = QString("   ") + QChar(0x00b7) + "   ";
@@ -1898,7 +2082,9 @@ Window::Window(Arguments args)
                 .arg(fmt(s.min.x())).arg(fmt(s.min.y())).arg(fmt(s.min.z()))
                 .arg(fmt(s.max.x())).arg(fmt(s.max.y())).arg(fmt(s.max.z()))
                 .arg(fmtN(s.res)).arg(fmtN(s.quality)) + dot + "build " + buildStamp);          // (the build of this window: a picture of it says which build it is from)
-        });
+        };
+        connect(editor, &Editor::settingsChanged, region, [=](Settings s, bool) { *shown = s; regionText(s); });
+        connect(view->scenePanel(), &ScenePanel::regionFitted, region, [=](QVector3D lo, QVector3D hi) { shown->min = lo; shown->max = hi; regionText(*shown); });
         auto timer = new QElapsedTimer;
         auto running = new bool(false);
         connect(view, &View::renderBusy, this, [=](bool busy) {
@@ -1930,10 +2116,39 @@ Window::Window(Arguments args)
             layout->restoreState(settings.value("splitter-state").toByteArray());
         }
     }
-    setWindowState(windowState() | Qt::WindowMaximized);
+    if (automated)
+    {
+        struct NeverActivates : public QObject
+        {
+            using QObject::QObject;
+            bool eventFilter(QObject* o, QEvent* e) override
+            {
+                if (e->type() == QEvent::Polish && o->isWidgetType() && static_cast<QWidget*>(o)->isWindow())
+                    static_cast<QWidget*>(o)->setAttribute(Qt::WA_ShowWithoutActivating);
+                return false;
+            }
+        };
+        qApp->installEventFilter(new NeverActivates(qApp));
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setWindowFlag(Qt::WindowStaysOnBottomHint);
+        setGeometry(screen()->availableGeometry());
+    }
+    else
+    {
+        setWindowState(windowState() | Qt::WindowMaximized);
+    }
 
     setWindowTitle("FielDes[*]");
     show();
+    if (automated)
+    {
+        setGeometry(screen()->availableGeometry().adjusted(0, geometry().top() - frameGeometry().top(), 0, 0));          // (the size a maximized window has)
+        // (Qt's own notion of the active window, which takes nothing from the system: focus and shortcuts work in a test as they do in use)
+        QT_WARNING_PUSH
+        QT_WARNING_DISABLE_DEPRECATED
+        QApplication::setActiveWindow(this);
+        QT_WARNING_POP
+    }
 
     // The guided tour: offered the first time FielDes runs (and from Help after that)
     tour = new Tutorial(this, view, editor, [this]{ return loadTourModel(); }, this);
@@ -1945,7 +2160,13 @@ Window::Window(Arguments args)
     {
         setFilename(args.filename);
     }
-    if (offerTour) QTimer::singleShot(900, tour, &Tutorial::offer);
+    const QString handoff = qEnvironmentVariable("FIELDES_FRESH");
+    if (!handoff.isEmpty())
+    {
+        qunsetenv("FIELDES_FRESH");
+        takeOver(handoff);
+    }
+    if (offerTour && handoff.isEmpty()) QTimer::singleShot(900, tour, &Tutorial::offer);
     // The units numbers are shown in (Settings > Units): what was chosen the last time, given to Python and to what draws.  A scripted test runs on the defaults
     QTimer::singleShot(0, this, [this] { applyUnits(automated ? QJsonObject() : Units::saved()); });
     QTimer::singleShot(0, this, [] { PopOut::restoreFloating(); });
@@ -1991,8 +2212,6 @@ Window::Window(Arguments args)
         a->add("reportbug", [=](const QString&){ QTimer::singleShot(200, this, [this]{ onReportBug(); }); });
         // about: Help > About (the dialog opens once this command is over, so that the commands after it -- a picture of it with grabpopups -- run while it is open)
         a->add("about", [=](const QString&){ QTimer::singleShot(200, this, [this]{ onAbout(); }); });
-        // validation: Help > Validation and accuracy (it opens once this command is over, so that the commands after it run while it is open); validationlink <href>: a click on the link of the page
-        // that has this address, as a hand does it (H217: the click on the name of a script opens the script)
         a->add("validation", [=](const QString&){ QTimer::singleShot(200, this, [this]{ openValidation(); }); });
         a->add("validationlink", [=](const QString& href){
             if (auto page = findChild<QTextBrowser*>("ValidationText")) emit page->anchorClicked(QUrl(href.trimmed()));
@@ -2093,7 +2312,6 @@ Window::Window(Arguments args)
             QString rest = args.section(' ', 1);
             if (verb == "open") { editor->focusConsole(); return; }
             if (verb == "close") { editor->scriptWidget()->setFocus(); return; }
-            // console start <python>: the same line sent, and the file goes on at once -- a picture of the output while the command is still running (H205: the lines of a `pip install` arrive as it prints them)
             if (verb == "start")
             {
                 rest.replace("\\n", "\n");
@@ -2171,6 +2389,14 @@ Window::Window(Arguments args)
             else if (w == "bottom") which = View::VIEW_BOTTOM;
             view->standardView(which);
         });
+        a->add("suite", [=](const QString& what){
+            qputenv("FIELDES_MODELLING_SUITE", what.trimmed().toLower().toUtf8());
+            view->reloadMenuCatalog();
+            QStringList names;
+            for (const auto v : QJsonDocument::fromJson(editor->callSupport("menu_catalog", modellingSuite(), nullptr).toUtf8()).object()["primitives"].toArray())
+                names << v.toObject()["name"].toString();
+            std::cerr << "automation: suite " << modellingSuite().toStdString() << " primitives " << names.join(",").toStdString() << std::endl;
+        });
         // panels on|off: the model tree over the viewport shown or hidden, for pictures of the part that nothing covers.  The setting of the user's window (View > Model tree) is not touched: it is the panel only
         a->add("panels", [=](const QString& what){ view->scenePanel()->setVisible(what.trimmed().toLower() != "off"); });
         // popout <key>: an element of the window is pulled out into a window of its own, or put back (popout.hpp); popouts: which are, and which there are
@@ -2184,8 +2410,6 @@ Window::Window(Arguments args)
             if (!p || !p->floating() || !p->window()) { std::cerr << "automation: popgrab: " << key.toStdString() << " is not out\n"; return; }
             p->window()->grab().save(path);
         });
-        // popmove <key> <x> <y>: the window a pane was pulled out into is moved to that place of the screen (a window that is out of sight, for the test of H196); popwhere <key>: where it is, and whether
-        // any of the screens shows a piece of it that a hand could take hold of
         a->add("popmove", [=](const QString& args){
             const auto p = args.split(' ', Qt::SkipEmptyParts);
             PopOut* po = p.size() >= 3 ? PopOut::find(p[0]) : nullptr;
@@ -2212,10 +2436,9 @@ Window::Window(Arguments args)
             std::cerr << "automation: focus pane=[" << (cue ? cue->focused().toStdString() : "no cue") << "] label=[" << (keys ? keys->text().toStdString() : "")
                       << "] tip=[" << (keys ? keys->toolTip().toStdString() : "") << "]" << std::endl;
         });
-        // waitrender [seconds [seconds to start]]: wait until the render that the script started has finished (at most
-        // that long; 1800 s by default), so that a grab shows the finished picture however long it takes.  The render
-        // has that many seconds (default 20) to begin after the script has run -- a script that takes longer to run
-        // has to say so, or the grab is of a render that has not begun
+        // waitrender [seconds [seconds to start]]: go on when the WINDOW says that it is finished: the script has run to
+        // its end, none is running, and nothing is left to render or to write (at most that long; 1800 s by default).
+        // The seconds to start (default 20) count only while no script has run and none is running
         a->add("waitrender", [=](const QString& args){
             const auto parts = args.split(' ', Qt::SkipEmptyParts);
             const qint64 limit = (parts.isEmpty() ? 1800 : parts[0].toInt()) * 1000;
@@ -2224,21 +2447,25 @@ Window::Window(Arguments args)
             total.start();
             QEventLoop loop;
             QTimer poll;
-            bool started = false;
-            // (2026-11-15, the user, capitals: "HOOK INTO THE WINDOW MORE. DONT WAIT ON TIMERS TO FINISH HAVE THE WINDOW TELL YOU": a render of 50 or 140 ms -- a plain box, a few thousand tetrahedra -- began and ended between two
-            // looks of the poll below, so `started` never became true and the verb sat out its whole start window.  The view's own signal says that a render was kicked off, whatever the poll sees)
+            // (a render that is kicked off and over between two looks is seen by the view's own signal: it starts the quiet time again)
             int kicked = 0;
             const QMetaObject::Connection kickedConnection = QObject::connect(view, &View::startRender, [&kicked]() { ++kicked; });
+            qint64 idleSince = -1;
+            bool finished = false;
             QObject::connect(&poll, &QTimer::timeout, [&]() {
-                if (view->isRendering() || kicked > 0) started = true;
-                // (a render has a moment to begin after the script has run)
-                if ((started && !view->isRendering()) || (!started && total.elapsed() > startWindow) || total.elapsed() > limit)
+                const bool ranOnce = view->property("scriptRunsFinished").toInt() > 0;
+                if (editor->scriptRunning() || view->workPending() || kicked > 0) idleSince = -1;
+                else if (idleSince < 0) idleSince = total.elapsed();
+                kicked = 0;
+                finished = ranOnce && idleSince >= 0 && total.elapsed() - idleSince >= 600;
+                const bool noScript = !ranOnce && idleSince >= 0 && total.elapsed() > startWindow;
+                if (finished || noScript || total.elapsed() > limit)
                     loop.quit();
             });
             poll.start(200);
             loop.exec();
             QObject::disconnect(kickedConnection);
-            std::cerr << "automation: render finished after " << total.elapsed() / 1000 << " s" << std::endl;
+            std::cerr << "automation: " << (finished ? "finished" : "NOT finished") << " after " << total.elapsed() / 1000 << " s" << std::endl;
         });
         // waitdemo [seconds]: wait until the "Show me" of the guided tour has finished and put everything back (at most that long; 300 s by default) -- the step is walked through as a hand does,
         // the solve and the render it made are waited for, and then the next step may be asked for
@@ -2269,7 +2496,6 @@ Window::Window(Arguments args)
             loop.exec();
             std::cerr << "automation: the show is on the screen after " << total.elapsed() / 1000 << " s (holding=" << (tour && tour->demoHolding()) << ")" << std::endl;
         });
-        // quit: the window closes as the user's does, with nothing asked about the script -- a window that has done its work ends itself (the launcher's cap is for the one that hangs)
         a->add("quit", [=](const QString&){
             editor->setModified(false);
             QTimer::singleShot(0, this, [this] { close(); });
@@ -2396,12 +2622,15 @@ Window::Window(Arguments args)
             emit tree->itemClicked(row, col);
         });
         a->add("import", [=](const QString& path){ importModel(path); });
+        a->add("exportmesh", [=](const QString& path){
+            export_filename = path.trimmed();
+            connect(view, &View::meshesReady, this, &Window::onExportReady);
+            view->checkMeshes();
+        });
         a->add("click", [=](const QString& name){
             if (auto b = findChild<QAbstractButton*>(name.trimmed())) b->click();
             else std::cerr << "automation: no button " << name.toStdString() << std::endl;
         });
-        // propdrag <entry object name> <x> <y>: drag an entry of the property drawer (prop_compliance ...) to a place of the WINDOW (the coordinates of a picture of it) and let go there: the press on the
-        // entry, twelve moves with the button down, the release -- the events go to the entry itself, as they do while a button is held in a real drag (H103)
         a->add("propdrag", [=](const QString& args){
             const auto p = args.split(' ', Qt::SkipEmptyParts);
             if (p.size() < 3) return;
@@ -2530,8 +2759,6 @@ Window::Window(Arguments args)
             send(p[0] == "dbl" ? QEvent::MouseButtonDblClick : QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton);
             send(QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
         });
-        // snapcheck [how many misses to list]: the cursor put on each junction that the lattice picture draws (the snapping mode on, the picture painted), and what the pick gives there
-        // (snapcheck place [n]: the same through View::snapPlace, the pick of a hover with a model under the cursor or not -- H157)
         a->add("snapcheck", [=](const QString& args){
             QString rest = args.trimmed();
             const bool place = rest.startsWith("place");
@@ -2549,12 +2776,35 @@ Window::Window(Arguments args)
             QWidget* target = (p[0] == "drag" || p[0] == "release") && *winGrab ? winGrab->data() : childAt(at);
             if (!target) target = this;
             const QPoint local = target->mapFrom(this, at);
-            const QEvent::Type type = p[0] == "press" ? QEvent::MouseButtonPress : p[0] == "release" ? QEvent::MouseButtonRelease : QEvent::MouseMove;
-            const bool down = p[0] == "press" || p[0] == "drag";
-            if (p[0] == "press") *winGrab = target;
-            QMouseEvent e(type, local, at, target->mapToGlobal(local), p[0] == "move" || p[0] == "drag" ? Qt::NoButton : Qt::LeftButton, down ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+            if (p[0] == "dclick")
+            {
+                // (a double click as a hand makes it -- the press, the release, the double click and its release --: what a list does to start the editor of a name)
+                for (const QEvent::Type t : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease, QEvent::MouseButtonDblClick, QEvent::MouseButtonRelease})
+                {
+                    QMouseEvent d(t, local, at, target->mapToGlobal(local), Qt::LeftButton, t == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+                    QApplication::sendEvent(target, &d);
+                }
+                std::cerr << "automation: winmouse dclick reached " << target->metaObject()->className() << " " << target->objectName().toStdString() << std::endl;
+                return;
+            }
+            // (mpress, mdrag, mrelease: the same with the middle button, which pans the picture of a card)
+            const bool middle = p[0] == "mpress" || p[0] == "mdrag" || p[0] == "mrelease";
+            const QString kind = middle ? p[0].mid(1) : p[0];
+            const Qt::MouseButton button = middle ? Qt::MiddleButton : Qt::LeftButton;
+            if (middle && kind != "press" && *winGrab) target = winGrab->data();
+            const QPoint here = target->mapFrom(this, at);
+            const QEvent::Type type = kind == "press" ? QEvent::MouseButtonPress : kind == "release" ? QEvent::MouseButtonRelease : QEvent::MouseMove;
+            const bool down = kind == "press" || kind == "drag";
+            if (kind == "press")
+        {
+            *winGrab = target;
+            // (a real click gives the keyboard to what it presses; an event that is sent does not, so it is done here, and a number box can then be typed into)
+            for (QWidget* w = target; w; w = w->parentWidget())
+                if (w->focusPolicy() & Qt::ClickFocus) { w->setFocus(Qt::MouseFocusReason); break; }
+        }
+            QMouseEvent e(type, here, at, target->mapToGlobal(here), kind == "move" || kind == "drag" ? Qt::NoButton : button, down ? button : Qt::NoButton, Qt::NoModifier);
             QApplication::sendEvent(target, &e);
-            if (p[0] == "release") *winGrab = nullptr;
+            if (kind == "release") *winGrab = nullptr;
             std::cerr << "automation: winmouse " << p[0].toStdString() << " reached " << target->metaObject()->className() << " " << target->objectName().toStdString() << std::endl;
         });
         // winrclick <x> <y> [menu]: a right click at a place of the WINDOW, as a hand makes it -- the right button pressed and let go, then the context menu, to the widget that is on top there; the menu opens once
@@ -2698,7 +2948,8 @@ Window::Window(Arguments args)
         // its completion, what it does to the lines round the cursor)
         a->add("typetext", [=](const QString& args){
             QWidget* w = QApplication::focusWidget();
-            if (!w) { std::cerr << "automation: typetext: no widget has the keyboard\n"; return; }
+            // (a test window that is not the active one has no keyboard focus: the keys go to the script's editor then, where `cursor` and `seltext` have put the place)
+            if (!w) w = script;
             for (const QChar c : args)
             {
                 const int key = c.unicode() < 128 ? int(c.toUpper().unicode()) : 0;
@@ -2899,17 +3150,18 @@ Window::Window(Arguments args)
             std::cerr << "automation: widgetglobal " << name.trimmed().toStdString() << " visible=" << w->isVisible() << " at " << g.x() << "," << g.y()
                       << " size " << w->width() << "x" << w->height() << " dpr " << w->devicePixelRatioF() << "\n";
         });
-        // widgetdrag <objectName> <x0> <y0> <x1> <y1>: the left button pressed at (x0, y0) of a widget, dragged to (x1, y1) and let go
+        // widgetdrag <objectName> <x0> <y0> <x1> <y1> [ctrl|shift|alt]: the left button pressed at (x0, y0) of a widget, dragged to (x1, y1) and let go, the named key held
         // (in the widget's own coordinates: a card is dragged by its header, resized from its edge)
         a->add("widgetdrag", [=](const QString& args){
             const QStringList p = args.split(' ', Qt::SkipEmptyParts);
-            auto w = p.size() == 5 ? findChild<QWidget*>(p[0]) : nullptr;
-            if (!w) { std::cerr << "automation: widgetdrag <objectName> x0 y0 x1 y1: no widget in " << args.toStdString() << "\n"; return; }
+            auto w = (p.size() == 5 || p.size() == 6) ? findChild<QWidget*>(p[0]) : nullptr;
+            if (!w) { std::cerr << "automation: widgetdrag <objectName> x0 y0 x1 y1 [ctrl|shift|alt]: no widget in " << args.toStdString() << "\n"; return; }
+            const Qt::KeyboardModifiers held = p.size() < 6 ? Qt::NoModifier : p[5] == "ctrl" ? Qt::ControlModifier : p[5] == "shift" ? Qt::ShiftModifier : p[5] == "alt" ? Qt::AltModifier : Qt::NoModifier;
             const QPoint from(p[1].toInt(), p[2].toInt()), to(p[3].toInt(), p[4].toInt());
             // (the cursor is where the screen says: the widget moves under it, so its own coordinates are worked out each time)
             const QPoint start = w->mapToGlobal(from);
             auto send = [&](QEvent::Type t, const QPoint& global, Qt::MouseButton b, Qt::MouseButtons bs) {
-                QMouseEvent e(t, w->mapFromGlobal(global), global, b, bs, Qt::NoModifier);
+                QMouseEvent e(t, w->mapFromGlobal(global), global, b, bs, held);
                 QApplication::sendEvent(w, &e);
                 QApplication::processEvents();
             };
@@ -3017,23 +3269,16 @@ Window::Window(Arguments args)
                     menu->popup(parentMenu->mapToGlobal(parentMenu->actionGeometry(found).topRight()));
             }
         });
-        // viewframe <x0> <y0> <z0> <x1> <y1> <z1>: the camera goes in on that box of the model, looking the way it looks now, as it does for a model that is double-clicked: a place of the part is looked at by its
-        // place and not by a pixel, so that a picture of the thin fin, the slot or the foot of a gusset is the same picture at any size of the window
-        // legendends: the lowest and highest number of the legend bars the viewport draws (and their Auto), as "label|high|x|y|w|h" in the viewport's coordinates, to the log: what a test clicks to type the
-        // ends of a scale (H191)
         a->add("legendends", [=](const QString&){
             for (const QString& line : view->legendEndsDump())
                 std::cerr << "automation: legend end " << line.toStdString() << std::endl;
         });
-        // resultend <high|low>: the lowest or the highest number of the result card's colour scale as a place of the WINDOW (the middle of the number), for winmouse (H191)
         a->add("resultend", [=](const QString& args){
             const bool high = args.trimmed() != "low";
             const QRect r = view->resultEndLabelGlobal(high);
             const QPoint c = mapFromGlobal(r.center());
             std::cerr << "automation: result end " << (high ? "high" : "low") << " " << c.x() << " " << c.y() << " (" << r.width() << " x " << r.height() << ")" << std::endl;
         });
-        // cardlegend <section|field> <low|high|auto> [number]: a click on the lowest or the highest number, or on the Auto pill, of the legend of the section card or of the field viewer card (H191); with a
-        // number, it is typed into the box that the click opened and Return is pressed
         a->add("cardlegend", [=](const QString& args){
             const QStringList p = args.split(' ', Qt::SkipEmptyParts);
             if (p.size() < 2) return;
@@ -3283,7 +3528,6 @@ Window::Window(Arguments args)
             send(QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton);
             send(QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton);
         });
-        // dotdblclick <n>: a double click on the n-th dot -- what changes a point from a corner to a spline point to a round corner (H212: on the point of an image it changes the point it is the image of)
         a->add("dotdblclick", [=](const QString& args){
             QPoint at;
             if (!dotPoint(args.section(' ', 0, 0).toInt(), at)) { std::cerr << "automation: no dot " << args.toStdString() << std::endl; return; }
@@ -3452,6 +3696,40 @@ Window::Window(Arguments args)
         a->add("closemenus", [=](const QString&){
             while (auto m = QApplication::activePopupWidget()) m->close();
         });
+        a->add("viewkey", [=](const QString& args){
+            const QString name = args.trimmed();
+            int key = 0;
+            if (name.compare("Escape", Qt::CaseInsensitive) == 0 || name.compare("Esc", Qt::CaseInsensitive) == 0) key = Qt::Key_Escape;
+            else if (name.compare("Delete", Qt::CaseInsensitive) == 0) key = Qt::Key_Delete;
+            else if (name.compare("Return", Qt::CaseInsensitive) == 0 || name.compare("Enter", Qt::CaseInsensitive) == 0) key = Qt::Key_Return;
+            else if (name.size() == 1) key = int(name[0].toUpper().unicode());
+            if (!key) { std::cerr << "automation: viewkey: no key called " << name.toStdString() << std::endl; return; }
+            view->setFocus();
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+            QApplication::sendEvent(view, &press);
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+            QApplication::sendEvent(view, &release);
+            std::cerr << "automation: viewkey " << name.toStdString() << " sent to the viewport" << std::endl;
+        });
+        a->add("focuskey", [=](const QString& args){
+            QWidget* w = QApplication::focusWidget();
+            if (!w) { std::cerr << "automation: focuskey: no widget has the keyboard" << std::endl; return; }
+            const QString name = args.trimmed();
+            int key = 0;
+            if (name.compare("Escape", Qt::CaseInsensitive) == 0 || name.compare("Esc", Qt::CaseInsensitive) == 0) key = Qt::Key_Escape;
+            else if (name.compare("Return", Qt::CaseInsensitive) == 0 || name.compare("Enter", Qt::CaseInsensitive) == 0) key = Qt::Key_Return;
+            else if (name.compare("Tab", Qt::CaseInsensitive) == 0) key = Qt::Key_Tab;
+            else if (name.size() == 1) key = int(name[0].toUpper().unicode());
+            if (!key) { std::cerr << "automation: focuskey: no key called " << name.toStdString() << std::endl; return; }
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+            QApplication::sendEvent(w, &press);
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+            QApplication::sendEvent(w, &release);
+            std::cerr << "automation: focuskey " << name.toStdString() << " sent to " << w->metaObject()->className() << std::endl;
+        });
+        a->add("bbox", [=](const QString& args){
+            view->showBBox(args.trimmed().toLower() != "off");
+        });
         a->add("viewsize", [=](const QString&){
             std::cerr << "automation: view " << view->width() << "x" << view->height() << "\n";
         });
@@ -3579,15 +3857,19 @@ Window::Window(Arguments args)
             };
             tree->scrollToItem(src);
             QApplication::processEvents();
-            const QPoint from(60, tree->visualItemRect(src).center().y());
+            const auto again = findRow(p[0].trimmed());
+            if (!again) { std::cerr << "automation: the tree row is gone: " << args.toStdString() << "\n"; return; }
+            const QPoint from(60, tree->visualItemRect(again).center().y());
             send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
             QPoint to(8, vp->height() - 2);
             if (dst)
             {
                 // (the press is made first, on the row as it is; a target that is further off is scrolled to while the button is down, as the tree scrolls when the mouse is held at its edge --
                 // scrolling before the press moved the rows, and the press fell on another one)
+                if (!(dst = findRow(p[1].trimmed()))) { std::cerr << "automation: the tree row is gone: " << args.toStdString() << "\n"; return; }
                 tree->scrollToItem(dst);
                 QApplication::processEvents();
+                if (!(dst = findRow(p[1].trimmed()))) { std::cerr << "automation: the tree row is gone: " << args.toStdString() << "\n"; return; }
                 const QRect r = tree->visualItemRect(dst);
                 to = QPoint(60, where == "above" ? r.top() + r.height() / 8 : where == "below" ? r.bottom() - r.height() / 8
                                                                                               : r.center().y());
@@ -3614,6 +3896,7 @@ Window::Window(Arguments args)
         });
         // blocksfolder <path>: Settings > Blocks folder, chosen (empty: the default one)
         a->add("blocksfolder", [=](const QString& path){ setBlocksFolder(path.trimmed()); });        a->add("open", [=](const QString& path){
+            view->setProperty("scriptRunsFinished", 0);          // (waitrender after this waits for the run of the file that is opened here)
             if (loadFile(path)) setFilename(path);
         });
         // (the editor of a name in the tree: the field that has the keyboard, else the one that is open in the tree -- a window that
@@ -3820,12 +4103,9 @@ bool Window::openFile(const QString& name)
     return false;
 }
 
-// H180 (the user, 2026-11-12: "I want there to be a way to \"open\" all file types that fieldes can import. So when I select \"open with\" on windows ... and select FielDes for a file that is
-// importable, it should create a FielDes file with the correct import statement"): the file is a model, not a script.  The script is new, with the import statement File > Import writes (importModel),
-// saved next to the model and named after it -- `bracket.step` gives `bracket.py` --, never over a file that is there (`bracket_2.py`); where the folder cannot be written it stays a new script
 bool Window::openImported(const QString& path)
 {
-    static const QStringList kinds{"step", "stp", "stl", "obj", "ply", "3mf", "glb", "gltf"};
+    static const QStringList kinds{"step", "stp", "stl", "obj", "ply", "3mf", "glb", "gltf", "fbx", "off", "dxf"};
     const QFileInfo model(path);
     if (!kinds.contains(model.suffix().toLower())) return false;
     if (!model.exists())
@@ -3852,9 +4132,10 @@ bool Window::onOpen(bool)
     CHECK_UNSAVED();
 
     QString f = QFileDialog::getOpenFileName(this, T("Open"),
-            workingDirectory(), T("FielDes scripts (*.py);;Any files (*)"));
+            FileMemory::start("open", workingDirectory()), T("FielDes scripts (*.py);;Any files (*)"));
     if (!f.isEmpty())
     {
+        FileMemory::remember("open", f);
         return openFile(f);
     }
     return false;
@@ -3876,7 +4157,7 @@ bool Window::onOpenExample(bool)
         m.exec();
         return false;
     }
-    const QString f = QFileDialog::getOpenFileName(this, T("Open an example"), dir, T("FielDes examples (*.py);;Any files (*)"));
+    const QString f = FileMemory::remember("open-example", QFileDialog::getOpenFileName(this, T("Open an example"), FileMemory::start("open-example", dir), T("FielDes examples (*.py);;Any files (*)")));
     return f.isEmpty() ? false : openFile(f);
 }
 
@@ -4051,11 +4332,14 @@ void Window::onAutosave()
 
 bool Window::onSaveAs(bool)
 {
+    // (the folder saved to last, with the name of this script: a file of another name is never proposed to be written over)
+    const bool untitled = filename.isEmpty() || filename.startsWith(":/");
     QString f = QFileDialog::getSaveFileName(this, T("Save as"),
-            workingDirectory(),
+            FileMemory::startNamed("save-as", workingDirectory(), untitled ? QString() : QFileInfo(filename).fileName()),
             T("FielDes scripts (*%1);;Any files (*)").arg(editor->getExtension()));
     if (!f.isEmpty())
     {
+        FileMemory::remember("save-as", f);
         if (saveFile(f))
         {
             setFilename(f);
@@ -4128,7 +4412,8 @@ void Window::dragEnterEvent(QDragEnterEvent* event)
         if (f.endsWith(".py") ||
             f.endsWith(".step") || f.endsWith(".stp") || f.endsWith(".stl") ||
             f.endsWith(".obj") || f.endsWith(".ply") || f.endsWith(".3mf") ||
-            f.endsWith(".glb") || f.endsWith(".gltf"))
+            f.endsWith(".glb") || f.endsWith(".gltf") ||
+            f.endsWith(".fbx") || f.endsWith(".off") || f.endsWith(".dxf"))
         {
             event->acceptProposedAction();
         }
@@ -4140,7 +4425,7 @@ bool Window::dropEvent_(QDropEvent* event)
     const QString local = event->mimeData()->urls().first().toLocalFile();
     const QString ext = QFileInfo(local).suffix().toLower();
     if (ext == "step" || ext == "stp" || ext == "stl" || ext == "obj" ||
-        ext == "ply" || ext == "3mf" || ext == "glb" || ext == "gltf")
+        ext == "ply" || ext == "3mf" || ext == "glb" || ext == "gltf" || ext == "fbx" || ext == "off" || ext == "dxf")
     {
         importModel(local);   // models are added to the current script
         return true;
@@ -4171,8 +4456,6 @@ void Window::dropEvent(QDropEvent* event)
 
 QMessageBox::StandardButton Window::checkUnsaved()
 {
-    // While the guided tour is on, the document is the model it wrote there: nothing in it is the user's work, and a question about saving it -- asked when a step puts the tour's model back, after
-    // the Chapters menu went to another chapter -- would be a question about the tour's own lines.  (What the user had is asked about before the tour starts, while it does not own the document yet)
     if (tour && tour->ownsDocument() && (filename.isEmpty() || filename.startsWith(":/"))) return QMessageBox::Ok;
     const QStringList others = editor->modifiedAuxiliary();
     if (!others.isEmpty() && !automated)
@@ -4373,7 +4656,7 @@ void Window::offerFileAssociation()
     s.setValue("apps/association-asked", true);
     const auto answer = QMessageBox::question(
         this, T("Open apps with a double click?"),
-        T("Open .fieldesapp files with FielDes?\n\nThen a double click on an app opens it in its form. You can change this at any time in Settings."),
+        T("Open app files?\n\nThen a double click on an app opens it in its form. You can change this at any time in Settings."),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
     if (answer != QMessageBox::Yes) return;
     QString why;
@@ -4392,8 +4675,9 @@ void Window::onExportApp(bool)
         statusBar()->showMessage(T("In the tour nothing is written: the window that asks where to save it does not open."), 6000);
         return;
     }
-    QString out = QFileDialog::getSaveFileName(this, T("Export as app"), QDir(dir).filePath(base + ".fieldesapp"), T("FielDes apps (*.fieldesapp)"));
+    QString out = QFileDialog::getSaveFileName(this, T("Export as app"), FileMemory::startNamed("export-app", dir, base + ".fieldesapp"), T("FielDes apps (*.fieldesapp)"));
     if (out.isEmpty()) return;
+    FileMemory::remember("export-app", out);
     exportAppTo(out);
 }
 
@@ -4447,13 +4731,7 @@ void Window::exportAppTo(QString out)
     if (box.clickedButton() == openButton)
         QProcess::startDetached(QCoreApplication::applicationFilePath(), {out});
     else if (box.clickedButton() == folderButton)
-    {
-#ifdef Q_OS_WIN
-        QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(out)});
-#else
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(out).absolutePath()));
-#endif
-    }
+        showFileInFolder(out);
     if (!automated) offerFileAssociation();
 }
 
@@ -4525,15 +4803,17 @@ void Window::onExport(bool)
 {
     static const QString filters = T("STL (*.stl);;OBJ (*.obj);;PLY (*.ply);;3MF (*.3mf);;glTF binary (*.glb);;glTF (*.gltf);;"
                                      "FBX (*.fbx);;OFF (*.off);;DXF (*.dxf)");
-    // The step of the guided tour that sends a model out writes nothing: the window that asks where to save it does not open, so the tour makes no file on the user's computer (the user, 2026-10-27:
-    // "this step actually making you save a real file on your pc is a little dangerous and confusing", and again: "actually forcing the user to save a physical file is dangerous and confusing")
     if (property("tourNoWrite").toBool())
     {
         statusBar()->showMessage(T("In the tour nothing is written: the window that asks where to save it does not open."), 6000);
         return;
     }
+    // (the window starts on the file written last, in its format)
     QString chosen;
-    export_filename = QFileDialog::getSaveFileName(this, T("Export mesh"), workingDirectory(), filters, &chosen);
+    const QString before = FileMemory::last("export-mesh");
+    for (const QString& f : filters.split(";;"))
+        if (!before.isEmpty() && f.contains("*." + QFileInfo(before).suffix().toLower() + ")")) chosen = f;
+    export_filename = QFileDialog::getSaveFileName(this, T("Export mesh"), FileMemory::start("export-mesh", workingDirectory()), filters, &chosen);
     if (export_filename.isEmpty())
     {
         return;
@@ -4547,6 +4827,7 @@ void Window::onExport(bool)
         const QRegularExpressionMatch m = QRegularExpression(R"(\*(\.\w+)\))").match(chosen);
         export_filename += m.hasMatch() ? m.captured(1) : QString(".stl");
     }
+    FileMemory::remember("export-mesh", export_filename);
 
     connect(view, &View::meshesReady, this, &Window::onExportReady);
 
@@ -4808,7 +5089,7 @@ void Window::openSolverDialog()
         write(file + ".py", template_.first, true);
     });
     connect(fileButton, &QPushButton::clicked, dialog, [=] {
-        const QString path = QFileDialog::getOpenFileName(dialog, T("Add a solver"), workingDirectory(), T("Python files (*.py)"));
+        const QString path = FileMemory::remember("add-solver", QFileDialog::getOpenFileName(dialog, T("Add a solver"), FileMemory::start("add-solver", workingDirectory()), T("Python files (*.py)")));
         if (path.isEmpty()) return;
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) { status->setText(T("The file cannot be read.")); return; }
@@ -4879,7 +5160,7 @@ void Window::openSolverDialog()
     });
     connect(folderButton, &QPushButton::clicked, dialog, [=] {
         QDir().mkpath(folder);
-        QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+        openOutsideProgram(QUrl::fromLocalFile(folder));
     });
     refresh(QString());
     dialog->show();
@@ -4971,9 +5252,7 @@ void Window::openValidation()
                 if (slug(headings->at(k).title) == target.mid(1)) { goTo(k); return; }
             return;
         }
-        if (url.scheme() == "http" || url.scheme() == "https") QDesktopServices::openUrl(url);
-        // The scripts of the checks are in the folder `validation` beside the program (in a build tree, in the repository): a click on one opens it, as File > Open does, and it runs (H217, the user, 2026-11-14: "direct
-        // access from the verification documentation ... in the help section")
+        if (url.scheme() == "http" || url.scheme() == "https") openOutsideProgram(url);
         else if (url.scheme().isEmpty() && url.path().endsWith(".py", Qt::CaseInsensitive))
         {
             const QString file = QFileInfo(url.path()).fileName();
@@ -5181,6 +5460,11 @@ void Window::onAbout(bool)
     QMessageBox::about(this, T("About FielDes"), info);
 }
 
+// (where "Report a bug" opens an issue: a program made from this one sets its own address in its build)
+#ifndef FIELDES_ISSUES_URL
+#define FIELDES_ISSUES_URL "https://github.com/Tinomart/FielDes/issues"
+#endif
+
 void Window::onReportBug(bool)
 {
     QMessageBox box(this);
@@ -5205,16 +5489,16 @@ void Window::onReportBug(bool)
     body += QString("\n---\nFielDes %1").arg(QCoreApplication::applicationVersion());
     if (revision != "N/A") body += QString(" (kernel %1)").arg(revision.left(10));
     body += QString("\n%1 (%2)\nQt %3\nGraphics: %4\n").arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture(), QString::fromLatin1(qVersion()), view->graphicsInfo());
-    const QUrl url = QUrl::fromEncoded("https://github.com/Tinomart/FielDes/issues/new?body=" + QUrl::toPercentEncoding(body));
+    const QUrl url = QUrl::fromEncoded(FIELDES_ISSUES_URL "/new?body=" + QUrl::toPercentEncoding(body));
     if (qEnvironmentVariableIsSet("FIELDES_AUTOMATION"))
     {
         // (a scripted test never opens the user's browser: it says what it would have opened, and what the clipboard got)
         std::cerr << "automation: issue url " << url.toString(QUrl::FullyDecoded).toStdString() << "\nautomation: clipboard has script " << (script ? 1 : 0) << std::endl;
         return;
     }
-    if (!QDesktopServices::openUrl(url))
+    if (!openOutsideProgram(url))
     {
-        QMessageBox::warning(this, T("Report a bug"), T("The browser could not be opened. The issues are at %1").arg("https://github.com/Tinomart/FielDes/issues"));
+        QMessageBox::warning(this, T("Report a bug"), T("The browser could not be opened. The issues are at %1").arg(FIELDES_ISSUES_URL));
         return;
     }
     statusBar()->showMessage(script ? T("Your script is on the clipboard: paste it into the issue.") : T("The issue form is open in your browser."), 10000);
@@ -5225,11 +5509,12 @@ void Window::onImportModel(bool)
     // (the guided tour's step about importing opens the window in the folder of the example parts: the part it asks for is there)
     const QString tourDir = property("tourImportDir").toString();
     const QString f = QFileDialog::getOpenFileName(
-            this, T("Import model"), !tourDir.isEmpty() && QFileInfo(tourDir).isDir() ? tourDir : workingDirectory(),
-            T("CAD models (*.step *.stp *.STEP *.STP *.stl *.STL *.obj *.OBJ *.ply *.PLY *.3mf *.3MF *.glb *.GLB *.gltf *.GLTF);;"
-            "STEP (*.step *.stp);;Triangle meshes (*.stl *.obj *.ply *.3mf *.glb *.gltf);;Any files (*)"));
+            this, T("Import model"), !tourDir.isEmpty() && QFileInfo(tourDir).isDir() ? tourDir : FileMemory::start("import-model", workingDirectory()),
+            T("CAD models (*.step *.stp *.STEP *.STP *.stl *.STL *.obj *.OBJ *.ply *.PLY *.3mf *.3MF *.glb *.GLB *.gltf *.GLTF *.fbx *.FBX *.off *.OFF *.dxf *.DXF);;"
+            "STEP (*.step *.stp);;Triangle meshes (*.stl *.obj *.ply *.3mf *.glb *.gltf *.fbx *.off *.dxf);;Any files (*)"));
     if (!f.isEmpty())
     {
+        if (tourDir.isEmpty()) FileMemory::remember("import-model", f);
         importModel(f);
     }
 }
@@ -5240,7 +5525,7 @@ void Window::importModel(const QString& path)
     const QFileInfo fi(path);
     const QString ext = fi.suffix().toLower();
     const bool mesh = (ext == "stl" || ext == "obj" || ext == "ply" || ext == "3mf" ||
-                      ext == "glb" || ext == "gltf");
+                      ext == "glb" || ext == "gltf" || ext == "fbx" || ext == "off" || ext == "dxf");
     const QString script = editor->getScript();
     const QStringList lines = script.split('\n');
 
@@ -5259,60 +5544,14 @@ void Window::importModel(const QString& path)
     const QString nativePath = QDir::toNativeSeparators(fi.absoluteFilePath());
     QStringList code;
     code << "" << "# Imported model: " + fi.fileName();
-    // A triangle mesh comes in as a body of points: a point at each vertex, the faces of the mesh, a morph_polyhedron (the user, 2026-11-02, H64: "A TRI MESH SHOULD IMPORT AS A FUCKING POLYHEDRON";
-    // "THERE ARE NO DOWNSIDES AND ONLY UPSIDES TO MAKING IT IMPORT AS A POLYHEDRON").  A mesh that cannot be one -- it is not closed, or it has more points than a body of points is edited by (5000) --
-    // is imported as the exact distance to its triangles, as before, and the status bar says why
     QString status;
-    bool body = false;
-    if (mesh)
-    {
-        // (STL / OBJ / PLY files carry no units: said explicitly, so it is obvious where to change it; 3MF, GLB and glTF files state theirs)
-        const bool unitless = !(ext == "3mf" || ext == "glb" || ext == "gltf");
-        const QJsonObject ask{{"path", nativePath}, {"name", name}, {"file_units", unitless ? QJsonValue(QStringLiteral("mm")) : QJsonValue()}};
-        QString error;
-        const QJsonObject made = QJsonDocument::fromJson(
-                editor->callSupport("import_editable", QString::fromUtf8(QJsonDocument(ask).toJson(QJsonDocument::Compact)), &error).toUtf8()).object();
-        if (made.contains("text"))
-        {
-            // (H200: the text of a body of points starts with the settings of the view it was made for -- resolution, quality, region --, and the script has its own: a script that had them got them twice, and
-            // one that had none got the quality twice, with the one below.  The ones of the text are kept for the settings the script does not have, once)
-            for (const QString& line : made["text"].toString().split('\n'))
-            {
-                static const QRegularExpression setting(R"(^\s*view\.(set_resolution|set_quality|set_bounds)\()");
-                const auto m = setting.match(line);
-                if (m.hasMatch())
-                {
-                    const QRegularExpression has("^\\s*view\\." + m.captured(1) + "\\(", QRegularExpression::MultilineOption);
-                    if (has.match(script).hasMatch()) continue;         // (the script's own stays as it is)
-                    if (m.captured(1) == "set_quality" && QRegularExpression(R"(\bview\.quality\b)").match(script).hasMatch()) continue;
-                }
-                code << line;
-            }
-            body = true;
-            status = T("Imported %1 as a body of points (%2 points)").arg(fi.fileName()).arg(made["points"].toInt());
-        }
-        else
-        {
-            status = T("Imported %1 as a mesh, not as a body of points: %2").arg(fi.fileName(), made.contains("reason") ? made["reason"].toString() : error);
-        }
-    }
-    if (body)
-    {
-        m_pendingImport.clear();
-    }
+    // (STL / OBJ / PLY / OFF files carry no units: said explicitly, so it is obvious where to change it; 3MF, GLB, glTF, FBX and DXF files state theirs)
+    if (mesh && !(ext == "3mf" || ext == "glb" || ext == "gltf" || ext == "fbx" || ext == "dxf"))
+        code << QString("%1 = import_model(r\"%2\", file_units=\"mm\")").arg(name, nativePath);
     else
-    {
-        if (mesh && !(ext == "3mf" || ext == "glb" || ext == "gltf"))
-            code << QString("%1 = import_model(r\"%2\", file_units=\"mm\")").arg(name, nativePath);
-        else
-            code << QString("%1 = import_model(r\"%2\")").arg(name, nativePath);
-        m_pendingImport = name;   // part display lines follow once evaluated
-    }
+        code << QString("%1 = import_model(r\"%2\")").arg(name, nativePath);
+    m_pendingImport = name;   // part display lines follow once evaluated
 
-    // The region and the resolution are not written: the region grows with the models (ScenePanel::fitRegion) and every model is meshed at the scene's resolution scaled by its own size
-    // (auto_scale), so `view.set_bounds(*roi(...))` and `view.set_resolution(roi_resolution(...))` served nothing (the user, 2026-10-28: "When importing a model this code about the ROI and res
-    // should no longer be written. That is all automatic anyway and this serves no purpose"), and what the script says about them stays as it is.  The quality is written when the script has
-    // none: without one the default-quality warning would show
     QVector<bool> drop(lines.size(), false);
     if (!QRegularExpression(R"(^\s*view\.set_quality\()", QRegularExpression::MultilineOption).match(script).hasMatch() &&
         !QRegularExpression(R"(\bview\.quality\b)").match(script).hasMatch() &&
@@ -5376,8 +5615,6 @@ void Window::saveAsCustomBlock(bool quiet)
 {
     QString why;
     const QString script = editor->getScript();
-    // The name of the block is asked for (the user, 2026-10-28: "Save as custom block should prompt the user to insert a file name"): it is the name of the file in the blocks folder and of the function
-    // that makes the model, and it is the name the right-click menu lists.  The one the script suggests -- the model's name and _block -- stands in the field.  The tour saves its block quietly, under that name
     QString name;
     if (!quiet)
     {
@@ -5385,11 +5622,11 @@ void Window::saveAsCustomBlock(bool quiet)
         const QJsonObject suggested = QJsonDocument::fromJson(editor->callSupport("block_save", QString::fromUtf8(QJsonDocument(ask).toJson(QJsonDocument::Compact)), &why).toUtf8()).object();
         if (suggested.contains("error"))
         {
-            QMessageBox::warning(this, T("Save as custom block"), suggested["error"].toString());
+            QMessageBox::warning(this, T("Save as block"), suggested["error"].toString());
             return;
         }
         bool ok = false;
-        name = QInputDialog::getText(this, T("Save as custom block"),
+        name = QInputDialog::getText(this, T("Save as block"),
                                      T("The name of the block: the name of its file in the blocks folder, and of the function that makes the model"),
                                      QLineEdit::Normal, suggested["name"].toString(), &ok).trimmed();
         if (!ok) return;
@@ -5405,7 +5642,7 @@ void Window::saveAsCustomBlock(bool quiet)
         view->reloadMenuCatalog();          // (the menus are read once: the block is in them from now on, without waiting for the folder's watcher)
     }
     else if (!quiet)
-        QMessageBox::warning(this, T("Save as custom block"), r.contains("error") ? r["error"].toString()
+        QMessageBox::warning(this, T("Save as block"), r.contains("error") ? r["error"].toString()
                                                                              : (why.isEmpty() ? T("The script could not be saved as a block.") : why));
 }
 

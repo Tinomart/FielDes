@@ -1,5 +1,5 @@
 '''
-The static analysis of a thin plate finishes (H193, 2026-11-14).  A steel plate 40 x 24 x t mm, held at one end and loaded across the other, meshed with two ten-node elements across its thickness:
+The static analysis of a thin plate finishes.  A steel plate 40 x 24 x t mm, held at one end and loaded across the other, meshed with two ten-node elements across its thickness:
 the conjugate-gradient solve with the 3 x 3 block-Jacobi preconditioner needs more iterations the thinner the plate is (they grow with the square of length over thickness), took 78 s at t = 1.2 mm and did
 not finish at t = 0.6 mm in 280 s (20,000 iterations).  A solve that stalls goes on with a smoothed-aggregation multigrid (kernel/src/fea/tet_amg.cpp); the number of its iterations does not depend on the
 mesh.  The checks: the plates finish within the time given, and the tip deflection is the beam's (Euler-Bernoulli with the shear of Timoshenko) within 8 % -- the ten-node element measured 4 % under it --;

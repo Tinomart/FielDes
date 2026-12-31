@@ -1,8 +1,8 @@
 '''
 Checks of the completion of Python in the editor and the console (python/fieldes/app_support.py: complete_python) and of the live output of the console (pyenv._run with `write`, the _Live buffer and terminal_poll).
 
-H206 (the user, 2026-11-14): "it should obviously do auto completes for everything python realted in real time, not just parts internal to FielDes" -- after `pip install numpy`, `import nump` was not
-completed to numpy.  H205: "I want the fieldes console to display things in real time like other consoles".
+"it should obviously do auto completes for everything python realted in real time, not just parts internal to FielDes" -- after `pip install numpy`, `import nump` was not
+completed to numpy.  "I want the fieldes console to display things in real time like other consoles".
 
 Run it with the kernel's library found:    FIELDES_DIR=<folder of fieldes.dll> PYTHONPATH=python python tests/internal/python_completion_checks.py
 It prints PASS or FAIL for every check, and exits with 1 when one failed (a few seconds).

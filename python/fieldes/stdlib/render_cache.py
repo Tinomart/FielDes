@@ -23,7 +23,7 @@ numbers, var()s, imported meshes and parts, lattices, fields.  A shape that is s
 an analysis (a result coloured by stress) is not -- the analysis has caches of its own.
 
 The kept meshes are deleted least recently used first when they fill more than 2 GB (the environment variable
-FIELDES_RENDER_CACHE_MB sets that); a mesh is tied to the build that made it, a new build deletes those of the one before, and the program removes the meshes that no recently opened file holds; Settings > Clear the caches deletes them all (and the files of the field cache).
+FIELDES_RENDER_CACHE_MB sets that); a mesh is tied to the build that made it, a new build deletes those of the one before, and the program removes the meshes that no recently opened file holds; Settings > Clear caches deletes them all (and the files of the field cache).
 
 Every field a script builds with `name = <expression>` is kept the same way -- by the statement's text, the exact
 content of what it reads, the var() numbers and the code that builds it -- so a lattice laid out on a part is not laid

@@ -7,6 +7,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #include "libfive/step/step_reconstruct.hpp"
 #include "libfive/step/step_parts.hpp"
 #include "libfive/step/step_progress.hpp"
+#include "libfive/run_progress.hpp"
 #include "libfive/step/step_model.hpp"
 #include "libfive/step/step_bspline.hpp"
 #include "libfive/step/step_fit.hpp"
@@ -247,22 +248,6 @@ struct UnionFind
     void unite(int a, int b) { a = find(a); b = find(b); if (a != b) parent[a] = b; }
 };
 
-// Identifies a shared edge by its own 3D endpoint geometry rather than
-// by STEP entity identity. CONFIRMED NECESSARY (2026-09-23): the
-// original edgeCurveId-based grouping was validated against
-// HingedTable.step, whose exporter genuinely shares one EDGE_CURVE
-// entity between the two ORIENTED_EDGEs that reference a manifold edge
-// (189 cache hits == 189 misses in the tessellator, proving that file's
-// topology is fully connected at the entity level). box.step -- a much
-// simpler, differently-authored test file -- does NOT follow that
-// convention: it has 24 EDGE_CURVE entities for a cuboid's 12 geometric
-// edges, i.e. every face owns its own independent (but numerically
-// coincident) curve entity for each edge. Grouping by entity id alone
-// therefore produced 24 unmatched singleton "edges" and zero convex
-// pairs on the simplest possible shape. Matching by quantized endpoint
-// position is exporter-convention-agnostic and still purely a property
-// of the edge curves themselves -- no volumetric/point-classification
-// sampling of the solid's interior is involved.
 struct EdgeKey
 {
     long long a0, a1, a2, b0, b1, b2;
@@ -594,6 +579,9 @@ extern "C" int libfive_step_ray_debug(const char* path, int solidIdx, const doub
     return n;
 }
 
+// (thrown by the loops of one region when the stop flag goes up: caught by reconstructByArrangement itself)
+struct RegionCancelled {};
+
 // Arrangement-based reconstruction (correct by construction, no tuned
 // constants). The solid's boundary lies on a small set of distinct
 // analytic surfaces (planes / cylinders / spheres). Those surfaces
@@ -616,8 +604,11 @@ static Tree reconstructByArrangement(const Solid& solid, const Vec3& lo, const V
                                      std::string* errOut = nullptr,
                                      const std::vector<char>* faceMask = nullptr,
                                      double sampleTarget = 2.0e6, bool* emptyRegion = nullptr)
+try
 {
     ok = false;
+    // (a rerun asked the script to stop: regions and solids not yet started are not rebuilt -- the whole import is given up, see importStepTreePartsReconstructed)
+    if (run_progress::cancelFlag().load()) return Tree(1e9);
     const bool dbg = std::getenv("FIELDES_STEP_DEBUG_EDGES") != nullptr;
     auto tlast = std::chrono::steady_clock::now();
     auto tsub = tlast;
@@ -650,6 +641,7 @@ static Tree reconstructByArrangement(const Solid& solid, const Vec3& lo, const V
         std::atomic<size_t> next{0};
         auto worker = [&]() {
             for (;;) {
+                if (run_progress::cancelFlag().load()) break;
                 size_t b0 = next.fetch_add(chunk);
                 if (b0 >= n) break;
                 const size_t b1 = std::min(n, b0 + chunk);
@@ -660,6 +652,8 @@ static Tree reconstructByArrangement(const Solid& solid, const Vec3& lo, const V
         for (unsigned t = 1; t < nt; t++) pool.emplace_back(worker);
         worker();
         for (auto& th : pool) th.join();
+        // (a rerun asked the script to stop while this loop ran: what it filled is not whole, so the region is given up here)
+        if (run_progress::cancelFlag().load()) throw RegionCancelled{};
     };
 
     // kind: 0 plane, 1 cylinder, 2 sphere, 3 cone, 4 torus, 5 B-spline patch
@@ -1244,7 +1238,8 @@ static Tree reconstructByArrangement(const Solid& solid, const Vec3& lo, const V
             auto worker = [&]() {
                 for (;;) {
                     size_t i = next.fetch_add(1);
-                    if (i >= todo.size()) break;
+                    // (stopped by a rerun: the votes left are not cast, so a big solid ends soon; its result is thrown away with the import)
+                    if (i >= todo.size() || run_progress::cancelFlag().load()) break;
                     res[i] = designInsideVote(solid, samplePos[todo[i]]);
                 }
             };
@@ -2086,6 +2081,11 @@ static Tree reconstructByArrangement(const Solid& solid, const Vec3& lo, const V
     Vec3 pad = 1e-3 * ext;
     return max(unionTree, boxTree(lo - pad, hi + pad));
 }
+catch (const RegionCancelled&)
+{
+    // (the same as the check at the start: the import gives the whole result up, see importStepTreePartsReconstructed)
+    return Tree(1e9);
+}
 
 // Surface-native reconstruction: groups faces into clusters purely by
 // walking the B-rep's own face-adjacency graph (which faces share which
@@ -2642,12 +2642,20 @@ std::vector<StepPart> importStepTreePartsReconstructed(
             todo.size(), env ? size_t(std::max(1, std::atoi(env))) : std::max(1u, std::min(3u, hw / 4))));
         std::atomic<size_t> next{0};
         auto work = [&]() {
-            for (size_t q; (q = next.fetch_add(1)) < todo.size();) rebuild(todo[q]);
+            for (size_t q; !run_progress::cancelFlag().load() && (q = next.fetch_add(1)) < todo.size();) rebuild(todo[q]);
         };
         std::vector<std::thread> pool;
         for (size_t t = 1; t < nThreads; t++) pool.emplace_back(work);
         work();
         for (auto& th : pool) th.join();
+    }
+    // A rerun that asks the script to stop ends the import; the solids that were not reached are missing, so nothing partial is given back
+    if (run_progress::cancelFlag().load()) {
+        ok = false;
+        error = "cancelled";
+        if (numReconstructed) *numReconstructed = 0;
+        if (numOracleFallback) *numOracleFallback = 0;
+        return parts;
     }
     // (a copy of a solid that failed is tried on its own)
     for (size_t si = 0; si < N; si++) {
@@ -2690,6 +2698,14 @@ std::vector<StepPart> importStepTreePartsReconstructed(
         if (dbgTime)
             fprintf(stderr, "[import] resolution hints %.2f s\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - tMetrics).count());
+    }
+
+    if (run_progress::cancelFlag().load()) {
+        ok = false;
+        error = "cancelled";
+        if (numReconstructed) *numReconstructed = 0;
+        if (numOracleFallback) *numOracleFallback = 0;
+        return parts;
     }
 
     // 3. The parts, in the file's order
@@ -2760,16 +2776,6 @@ std::vector<StepPart> importStepTreePartsReconstructed(
 }  // namespace step
 }  // namespace libfive
 
-// TEMP DEBUG (2026-09-23): direct entry point for validating
-// reconstructSolid() from Python -- builds the native CSG tree, then
-// meshes it through libfive's OWN normal dual-contouring renderer
-// (Mesh::render), the same path any native-primitive script uses. This
-// is the actual test of the whole idea: does dual contouring behave
-// correctly on this reconstruction, the way it does on ordinary
-// hand-written CSG, unlike every Oracle-based STEP field tried earlier
-// this session. Writes the result to an OBJ at `outPath`. Returns 1 on
-// success, 0 on failure (bad path/index, non-analytic solid, or a
-// failed render).
 extern "C" int libfive_step_debug_reconstruct(const char* path, int solidIdx,
                                                const char* outPath, float resolution)
 {

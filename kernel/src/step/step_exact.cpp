@@ -9,6 +9,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #include "libfive/step/step_model.hpp"
 #include "libfive/step/step_parts.hpp"
 #include "libfive/step/step_progress.hpp"
+#include "libfive/run_progress.hpp"
 #include "libfive/step/step_tessellate.hpp"
 
 #include <algorithm>
@@ -83,7 +84,14 @@ bool locate(const ExactSpec& spec, bool wantTess, std::shared_ptr<const TessMesh
     bmax = solid.boundMax;
     if (wantTess) {
         auto& t = file.tess[{spec.solid, spec.turnSamples}];
-        if (!t) t = std::make_shared<const TessMesh>(tessellateSolid(solid, spec.turnSamples));
+        if (!t) {
+            auto made = std::make_shared<const TessMesh>(tessellateSolid(solid, spec.turnSamples));
+            if (run_progress::cancelFlag().load()) {
+                error = "cancelled";
+                return false;
+            }
+            t = made;
+        }
         tess = t;
     }
     return true;
@@ -145,6 +153,11 @@ BrepParts brepParts(const std::string& path, int turnSamples, const std::vector<
         }
         model = file.model;
     }
+    // A rerun that asks the script to stop ends the import: here, and between solids
+    if (run_progress::cancelFlag().load()) {
+        out.error = "cancelled";
+        return out;
+    }
     const auto& solids = model->solids;
     const size_t N = solids.size();
     out.solids.resize(N);
@@ -168,7 +181,7 @@ BrepParts brepParts(const std::string& path, int turnSamples, const std::vector<
     progress::setSolids(N);
     std::atomic<size_t> next{0};
     auto work = [&]() {
-        for (size_t q; (q = next.fetch_add(1)) < N;) {
+        for (size_t q; !run_progress::cancelFlag().load() && (q = next.fetch_add(1)) < N;) {
             const size_t si = order[q];
             progress::Scope scope{long(si)};
             progress::solidStarted(si);
@@ -204,6 +217,12 @@ BrepParts brepParts(const std::string& path, int turnSamples, const std::vector<
         for (size_t t = 1; t < nThreads; t++) pool.emplace_back(work);
         work();
         for (auto& th : pool) th.join();
+    }
+    // (solids that were not reached are missing: nothing partial is given back)
+    if (run_progress::cancelFlag().load()) {
+        out.solids.clear();
+        out.error = "cancelled";
+        return out;
     }
 
     // The placed occurrences: the first of each solid in the solid's slot, the rest after the last solid

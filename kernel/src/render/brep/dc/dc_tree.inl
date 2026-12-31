@@ -1138,6 +1138,34 @@ double DCTree<N>::findVertex(unsigned index)
                  this->leaf->mass_point(N);
     Vec v = AtAp * (this->leaf->AtB - (this->leaf->AtA * center)) + center;
 
+    // A SHALLOW CREASE.  The cutoff above leaves out a direction in which the normals of the samples differ by less than about a dozen degrees: on a fold that shallow the vertex of each cell stood off the fold line, a different way
+    // in each cell, and the fold was drawn as the teeth of a saw.  When such a direction was left out although the samples know it, the vertex of the solve that keeps it is taken instead -- only where it stays by its cell (noise in
+    // the normals throws it far) and fits the samples much better
+    {
+        const double highest = eigenvalues.cwiseAbs().maxCoeff();
+        Eigen::Matrix<double, N, N> kept = D;
+        bool more = false;
+        for (unsigned i = 0; i < N; ++i) {
+            if (D.diagonal()[i] == 0 && highest > 1e-6 && fabs(eigenvalues[i]) > 1e-4 * highest) {
+                kept.diagonal()[i] = 1 / eigenvalues[i];
+                more = true;
+            }
+        }
+        if (more) {
+            const Vec full = (U * kept * U.transpose()) * (this->leaf->AtB - (this->leaf->AtA * center)) + center;
+            const auto residual = [&](const Vec& p) -> double {
+                return (p.transpose() * this->leaf->AtA * p - 2 * p.transpose() * this->leaf->AtB)[0] + this->leaf->BtB;
+            };
+            const Vec reach = (this->region.upper - this->region.lower).matrix() * 0.25;
+            if ((full.array() >= this->region.lower - reach.array()).all() &&
+                (full.array() <= this->region.upper + reach.array()).all() &&
+                residual(full) < 0.5 * residual(v))
+            {
+                v = full;
+            }
+        }
+    }
+
     // A vertex may leave its cell to keep a sharp feature, but one more than a cell's width away comes from
     // noisy normals (a thin wall only a few cells thick, creases at a nearly flat angle): it makes a spike
     // that no surface goes through, up to hundreds of millimetres long.  Such a vertex is pulled back to

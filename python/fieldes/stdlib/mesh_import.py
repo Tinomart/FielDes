@@ -15,7 +15,7 @@ dropped, windings made consistent, inside-out shells flipped).  Meshes with
 holes still import: near a hole, inside and outside come from the
 generalised winding number, which closes it with a smooth membrane.
 
-STL, OBJ and PLY files carry no units: pass file_units= to say what their
+STL, OBJ, PLY and OFF files carry no units: pass file_units= to say what their
 numbers mean (e.g. 'm' or 'in'; millimetres otherwise).  3MF files state
 their unit and glTF is always in metres; that is used unless file_units=
 overrides it.  glTF's Y-up axes are turned into FielDes's Z-up.
@@ -460,7 +460,130 @@ _NATIVE = ('.stl', '.obj')                                              # (read 
 _PYTHON = ('.ply', '.3mf', '.glb', '.gltf', '.off', '.dxf', '.fbx')      # (read here, and handed to the library as arrays)
 
 
-def _import_mesh(path, units='mm', file_units=None, rev=None):
+def _edited_mesh(verts, faces, points, added):
+    ''' A closed mesh whose corners the script has edited (import_model(points=, added=)): the body of points with the mesh's own faces (a morph_polyhedron).  `added`: [(x, y, z, (a, b, c))], a new corner that
+        splits the face (a, b, c) in three; they are numbered on from the mesh's own.  `points`: {corner number: (x, y, z)}, that corner moved -- (x, y, z, 'spline') a spline point, (x, y, z, radius) a
+        round corner, or a point() of the script.  Returns (body, places, faces, dots): `places` the corners as plain numbers, `dots` one entry a corner for the viewport, ((x, y, z), the three values
+        as the script wrote them or None for a corner the script has not touched), or None for a corner that is a point of the script (it has its own dot) '''
+    from fieldes import point
+    from fieldes.stdlib.curves import value_of
+    from fieldes.stdlib.morph import morph_polyhedron
+
+    def is_point(v):
+        return getattr(v, '_kind', None) == 'point'
+
+    entries = [tuple(v) for v in verts]
+    written = [None] * len(entries)
+    faces = [tuple(f) for f in faces]
+    from fieldes.stdlib.morph import KeptFaces, _flat_edges
+    level = set(_flat_edges(faces, [tuple(float(c) for c in v[:3]) for v in entries]))
+    splits = []
+    for item in added or ():
+        item = tuple(item)
+        if len(item) not in (4, 5):
+            raise ValueError("import_model(added=): each added corner is (x, y, z, (a, b, c)), the face it splits -- then 'spline' or a radius for another kind of corner")
+        face = sorted(int(i) for i in item[3])
+        at = next((n for n, f in enumerate(faces) if sorted(f) == face), None)
+        if at is None:
+            raise ValueError('import_model(added=): the mesh has no face {} -- has the file changed?'.format(tuple(item[3])))
+        old = faces.pop(at)
+        faces += [(old[m], old[(m + 1) % len(old)], len(entries)) for m in range(len(old))]
+        splits += [(corner, len(entries)) for corner in old]
+        entries.append(item[:3] + item[4:])
+        written.append(item[:3])
+    for key, value in (points or {}).items():
+        k = int(key)
+        if not 0 <= k < len(entries):
+            raise ValueError('import_model(points=): the mesh has {} corners, none numbered {} -- has the file changed?'.format(len(entries), key))
+        entries[k] = value if is_point(value) else tuple(value)
+        written[k] = None if is_point(value) else tuple(value)[:3]
+
+    corners, places, dots = [], [], []
+    for k, entry in enumerate(entries):
+        if is_point(entry):
+            corners.append(entry)
+            places.append(tuple(float(value_of(c)) for c in entry.xyz))
+            dots.append(None)
+            continue
+        if len(entry) not in (3, 4):
+            raise ValueError("import_model(points=): corner {} is (x, y, z), (x, y, z, 'spline') or (x, y, z, radius)".format(k))
+        place = tuple(entry[:3])
+        style = {}
+        if len(entry) == 4:
+            style = {'smooth': True} if entry[3] == 'spline' else {'radius': entry[3]}
+        made = point(position=place, **style)
+        made._mesh_corner = True        # (a corner of the mesh, not a point of the script: the viewport draws its dot from the corners of the mesh, see handles._placed_outline)
+        corners.append(made)
+        now = tuple(float(value_of(c)) for c in place)
+        places.append(now)
+        dots.append((now, written[k], 2 if 'smooth' in style else 3 if 'radius' in style else 1))      # (the kind: a corner, a spline point, a round corner)
+    level.update((corner, new) for corner, new in splits if not is_point(entries[new]) and len(entries[new]) == 4)
+    faces = KeptFaces(tuple(f) for f in faces)          # (the faces of the file, not faces made again from the corners: see there)
+    faces.level = frozenset(level)
+    return morph_polyhedron(corners, _faces=faces), places, faces, dots
+
+
+def _with_corners(shape, places, faces, dots):
+    ''' What the viewport edits a mesh by: its corners, their faces and their dots (see _edited_mesh) '''
+    shape._mesh_corners = places
+    shape._mesh_faces = faces
+    shape._mesh_dots = dots
+    return shape
+
+
+def _place_corners(shape, out, move, rotate, scale, about):
+    ''' A mesh that is edited by its corners, placed (placement._apply): its corners stay in the frame of the file -- the numbers of the script are in that frame -- and `out` says where they are drawn:
+        `_mesh_frame`, the twelve numbers of the map place = A corner + t (the rows of A, then t), the same turn and move as the shape's own '''
+    from fieldes.stdlib.curves import value_of
+    from fieldes.stdlib.symmetries import _turn_matrix
+    if about is not None:
+        c = [float(value_of(v)) for v in about]
+    else:               # (the pivot the shape itself was placed about, in the frame it is drawn in -- not the box of the file's corners, which is another frame once it has been placed)
+        from fieldes.stdlib.handles import _centre_of
+        c = [float(v) for v in _centre_of(shape)]
+    R = _turn_matrix(tuple(rotate))
+    s = [float(value_of(v)) for v in scale]
+    m = [float(value_of(v)) for v in move]
+    A = [[float(value_of(R[i][j])) * s[j] for j in range(3)] for i in range(3)]
+    t = [c[i] + m[i] - sum(A[i][j] * c[j] for j in range(3)) for i in range(3)]
+    return _set_frame(shape, out, A, t)
+
+
+def _carry_corners(shape, out, found):
+    ''' The same for the transforms of the library -- move, rotate, scale, reflect (transforms._exact_follows).  `found` is what transforms._asked_at gives, (the inverse of a, b): a place q
+        of `shape` is put at inverse (q - b) '''
+    if found is None:
+        return out
+    inv, b = found
+    A = [list(row) for row in inv]
+    t = [-sum(inv[i][k] * b[k] for k in range(3)) for i in range(3)]
+
+    def put(p):
+        return tuple(sum(A[i][k] * p[k] for k in range(3)) + t[i] for i in range(3))
+    kept = getattr(shape, '_pivot_at', None)
+    if kept is not None:
+        out._pivot_at = put(kept)
+    drawn = getattr(shape, '_pulled_middle', None)
+    if drawn is not None:
+        out._pulled_middle = (put(drawn[0]), drawn[1])
+    return _set_frame(shape, out, A, t)
+
+
+def _set_frame(shape, out, A, t):
+    ''' `out` is `shape` placed by the map place = A p + t: it keeps the corners of the file with their dots, and `_mesh_frame` is the new map after the one `shape` had '''
+    before = getattr(shape, '_mesh_frame', None)
+    if before is not None:          # (placed again: the new map after the one it has)
+        B = [list(before[0:3]), list(before[3:6]), list(before[6:9])]
+        u = before[9:12]
+        t = [sum(A[i][j] * u[j] for j in range(3)) + t[i] for i in range(3)]
+        A = [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    _with_corners(out, shape._mesh_corners, shape._mesh_faces, shape._mesh_dots)
+    out._mesh_source = getattr(shape, '_mesh_source', None)
+    out._mesh_frame = tuple(A[0] + A[1] + A[2] + t)
+    return out
+
+
+def _import_mesh(path, units='mm', file_units=None, rev=None, points=None, added=None):
     ''' import_model() of a mesh file (.stl, .obj, .ply, .3mf, .glb, .gltf, .off, .dxf or .fbx): a Shape whose
         value is the exact signed distance to its triangles (negative
         inside).
@@ -502,7 +625,7 @@ def _import_mesh(path, units='mm', file_units=None, rev=None):
             entry = _cad._import_log[os.path.normcase(os.path.abspath(path))]
             entry['note'] = entry_note
             entry['mesh'] = dict(entry_mesh)
-            return shape, bounds
+            return _edit_corners(path, shape, bounds, points, added)
 
     xyz = tri = None
     declared_mm = None                  # the unit stated by the file, if any
@@ -573,6 +696,35 @@ def _import_mesh(path, units='mm', file_units=None, rev=None):
         'reoriented': info.reoriented, 'dropped': info.dropped,
         'winding_sign': bool(info.winding_sign), 'scale': scale,
     }
+    # A closed mesh small enough to be edited by hand can be pulled by its corners (the viewport shows them while it is selected): the corners and the faces are read from the file, which stays the only place
+    # they are kept -- the script holds only the corners that were edited
+    from fieldes.stdlib import mesh_edit
+    if info.watertight and info.vertices <= mesh_edit._MAX_POINTS:
+        try:
+            verts, faces = mesh_edit.mesh_faces(path, units, file_units)
+        except ValueError:
+            pass
+        else:
+            _with_corners(shape, [tuple(v) for v in verts], [tuple(f) for f in faces], [(tuple(v), None) for v in verts])
+
     if key is not None:
         cache.put(key, (shape, (lo, hi), file_mm, note, dict(entry['mesh'])))
-    return shape, (lo, hi)
+    return _edit_corners(path, shape, (lo, hi), points, added)
+
+
+def _edit_corners(path, shape, bounds, points, added):
+    ''' (shape, bounds) of the mesh with the corner edits of the script, or as they are without any '''
+    if not points and not added:
+        if getattr(shape, '_mesh_corners', None) is not None:
+            shape._pivot_at = tuple(0.5 * (bounds[0][a] + bounds[1][a]) for a in range(3))
+        return shape, bounds
+    verts = getattr(shape, '_mesh_corners', None)
+    if verts is None:
+        raise ValueError('import_model({!r}): only a closed mesh of at most {} corners is edited by its points'.format(path, 5000))
+    body, places, faces, dots = _edited_mesh(verts, shape._mesh_faces, points, added)
+    body._mesh_source = shape._mesh_source
+    body._pivot_at = tuple(0.5 * (bounds[0][a] + bounds[1][a]) for a in range(3))
+    lo = tuple(min(p[a] for p in places) for a in range(3))
+    hi = tuple(max(p[a] for p in places) for a in range(3))
+    body._pulled_middle = (tuple(0.5 * (lo[a] + hi[a]) for a in range(3)), {})
+    return _with_corners(body, places, faces, dots), (lo, hi)

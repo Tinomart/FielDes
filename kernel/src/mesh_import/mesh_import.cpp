@@ -17,11 +17,14 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -34,6 +37,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 #include "libfive/oracle/oracle_storage.hpp"
 #include "libfive/tree/content_key.hpp"
 #include "libfive/eval/feature.hpp"
+#include "libfive/run_progress.hpp"
 
 namespace libfive {
 namespace mesh {
@@ -399,6 +403,9 @@ public:
     // Asked once, the first time a point is found inside by that face (see faceAgrees), not for every such point
     mutable std::unique_ptr<std::atomic<uint8_t>[]> faceChecked;
 
+    std::vector<char> crossed;
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> faceCovered;
+
     struct Node
     {
         Eigen::AlignedBox3d box;
@@ -508,7 +515,8 @@ public:
         }
         nodes.clear();
         nodes.reserve(2 * t.size() / 4 + 16);
-        build(0, static_cast<uint32_t>(t.size()));
+        const bool large = t.size() > 8192 && std::thread::hardware_concurrency() > 1;
+        build(nodes, 0, static_cast<uint32_t>(t.size()), large ? 3 : 0);
         centroids.clear();
         centroids.shrink_to_fit();
         pack();
@@ -591,6 +599,194 @@ public:
             }
         }
         return best;
+    }
+
+    void findSelfCrossings()
+    {
+        crossed.clear();
+        if (boxNodes.empty() || t.empty())
+        {
+            return;
+        }
+        // (does the segment p0-p1 pass through the inside of the triangle tr: touching an edge or ending on it does not count)
+        auto pierces = [&](const V3& p0, const V3& p1, const Tri& tr) {
+            const V3& a = v[tr[0]];
+            const V3 e1 = v[tr[1]] - a, e2 = v[tr[2]] - a, d = p1 - p0;
+            const V3 h = d.cross(e2);
+            const double det = e1.dot(h);
+            if (std::abs(det) <= 1e-12 * e1.norm() * h.norm())
+            {
+                return false;
+            }
+            const V3 s = p0 - a;
+            const double u = s.dot(h) / det;
+            if (u <= 1e-6 || u >= 1 - 1e-6)
+            {
+                return false;
+            }
+            const V3 q = s.cross(e1);
+            const double w = d.dot(q) / det;
+            if (w <= 1e-6 || u + w >= 1 - 1e-6)
+            {
+                return false;
+            }
+            const double along = e2.dot(q) / det;
+            return along > 1e-6 && along < 1 - 1e-6;
+        };
+
+        // (one triangle against those after it: the pairs that cross are noted in the list of the thread that looks)
+        auto search = [&](uint32_t i, std::vector<uint32_t>& stack, std::vector<uint32_t>& found)
+        {
+            const Tri& a = t[i];
+            Eigen::AlignedBox3d box(v[a[0]]);
+            box.extend(v[a[1]]);
+            box.extend(v[a[2]]);
+            stack.assign(1, 0u);
+            while (!stack.empty())
+            {
+                const uint32_t node = stack.back();
+                stack.pop_back();
+                const BoxNode& n = boxNodes[node];
+                bool apart = false;
+                for (int k=0; k < 3; ++k)
+                {
+                    apart = apart || n.lo[k] > box.max()[k] || n.hi[k] < box.min()[k];
+                }
+                if (apart)
+                {
+                    continue;
+                }
+                if (n.right >= 0)
+                {
+                    stack.push_back(node + 1);
+                    stack.push_back(static_cast<uint32_t>(n.right));
+                    continue;
+                }
+                const uint32_t first = static_cast<uint32_t>(-(n.right + 1));
+                for (uint32_t at=first; at < first + n.count; ++at)
+                {
+                    const uint32_t j = order[at];
+                    if (j <= i)
+                    {
+                        continue;
+                    }
+                    const Tri& b = t[j];
+                    bool shares = false;
+                    for (auto x : a)
+                    {
+                        for (auto y : b)
+                        {
+                            shares = shares || x == y;
+                        }
+                    }
+                    if (shares)
+                    {
+                        continue;
+                    }
+                    Eigen::AlignedBox3d other(v[b[0]]);
+                    other.extend(v[b[1]]);
+                    other.extend(v[b[2]]);
+                    if (!box.intersects(other))
+                    {
+                        continue;
+                    }
+                    for (int k=0; k < 3; ++k)
+                    {
+                        if (pierces(v[a[k]], v[a[(k + 1) % 3]], b) || pierces(v[b[k]], v[b[(k + 1) % 3]], a))
+                        {
+                            found.push_back(i);
+                            found.push_back(j);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        const unsigned threads = t.size() > 4096 ? std::max(1u, std::thread::hardware_concurrency()) : 1u;
+        std::vector<std::vector<uint32_t>> found(threads);
+        std::atomic<uint32_t> next{0};
+        std::atomic<bool> cut{false};
+        auto work = [&](unsigned me)
+        {
+            std::vector<uint32_t> stack;
+            for (uint32_t block = next.fetch_add(1024); block < t.size(); block = next.fetch_add(1024))
+            {
+                if (libfive::run_progress::cancelFlag().load())
+                {
+                    cut = true;
+                    return;
+                }
+                for (uint32_t i=block; i < block + 1024 && i < t.size(); ++i)
+                {
+                    search(i, stack, found[me]);
+                }
+            }
+        };
+        std::vector<std::thread> others;
+        for (unsigned k=1; k < threads; ++k)
+        {
+            others.emplace_back(work, k);
+        }
+        work(0);
+        for (auto& other : others)
+        {
+            other.join();
+        }
+        if (cut)
+        {
+            return;
+        }
+        std::vector<char> pierced(t.size(), 0);
+        bool any = false;
+        for (const auto& list : found)
+        {
+            for (const uint32_t i : list)
+            {
+                pierced[i] = 1;
+                any = true;
+            }
+        }
+        if (!any)
+        {
+            return;
+        }
+        std::vector<char> corner(v.size(), 0);
+        for (size_t i=0; i < t.size(); ++i)
+        {
+            if (pierced[i])
+            {
+                for (auto x : t[i])
+                {
+                    corner[x] = 1;
+                }
+            }
+        }
+        crossed.assign(t.size(), 0);
+        for (size_t i=0; i < t.size(); ++i)
+        {
+            for (auto x : t[i])
+            {
+                if (corner[x])
+                {
+                    crossed[i] = 1;
+                }
+            }
+        }
+        faceCovered.reset(new std::atomic<uint8_t>[t.size()]());
+    }
+
+    // Is this face inside the solid -- the space just outside it solid too?  Only asked of a surface that crosses itself
+    bool faceBuried(uint32_t tri) const
+    {
+        uint8_t s = faceCovered[tri].load(std::memory_order_relaxed);
+        if (s == 0)
+        {
+            const Tri& tr = t[tri];
+            const V3 c = (v[tr[0]] + v[tr[1]] + v[tr[2]]) / 3.0;
+            s = winding(c + faceNormal[tri] * (1e-4 * scaleRef), true) > 0.5 ? 1 : 2;
+            faceCovered[tri].store(s, std::memory_order_relaxed);
+        }
+        return s == 1;
     }
 
     // Generalised winding number: ~1 inside, ~0 outside.  A cluster of triangles farther from p than 3 times its radius is summed as one
@@ -732,6 +928,10 @@ public:
             };
             double sign = weakFeature(h) ? (windingHere() > 0.5 ? -1.0 : 1.0)
                                          : ((p - h.cp).dot(pseudoNormal(h)) < 0 ? -1.0 : 1.0);
+            if (!crossed.empty() && (crossed[h.tri] || faceBuried(h.tri)))
+            {
+                return bounds.contains(p) && windingHere() > 0.5 ? -1.0 : 1.0;
+            }
             if (sign > 0 && overlapping)
             {
                 bool check = overlapBoxes.empty();   // too many shells to check one by one
@@ -962,7 +1162,9 @@ public:
 private:
     std::vector<V3> centroids;
 
-    int32_t build(uint32_t start, uint32_t count)
+    // Appends the tree of order[start, start + count) to `out`, depth first, and gives the place of its root.  Two halves work on
+    // ranges of `order` that do not touch, so `side_by_side` levels of them are built at once, each into a list of its own
+    int32_t build(std::vector<Node>& out, uint32_t start, uint32_t count, int side_by_side)
     {
         Node node;
         node.start = start;
@@ -987,17 +1189,19 @@ private:
             area += ar;
         }
         node.center = area > 0 ? V3(weighted / area) : V3(cbox.center());
+        double radius2 = 0;
         for (uint32_t i=start; i < start + count; ++i)
         {
             const Tri& tr = t[order[i]];
             for (int k=0; k < 3; ++k)
             {
-                node.radius = std::max(node.radius, (v[tr[k]] - node.center).norm());
+                radius2 = std::max(radius2, (v[tr[k]] - node.center).squaredNorm());
             }
         }
+        node.radius = std::sqrt(radius2);
 
-        const int32_t index = static_cast<int32_t>(nodes.size());
-        nodes.push_back(node);
+        const int32_t index = static_cast<int32_t>(out.size());
+        out.push_back(node);
 
         const V3 extent = cbox.sizes();
         int axis = 0;
@@ -1013,10 +1217,37 @@ private:
                          order.begin() + start + count,
                          [&](uint32_t x, uint32_t y) {
                              return centroids[x][axis] < centroids[y][axis]; });
-        const int32_t left = build(start, half);
-        const int32_t right = build(start + half, count - half);
-        nodes[index].left = left;
-        nodes[index].right = right;
+        int32_t left, right;
+        if (side_by_side > 0)
+        {
+            std::vector<Node> first, second;
+            auto other = std::async(std::launch::async, [&]() { build(second, start + half, count - half, side_by_side - 1); });
+            build(first, start, half, side_by_side - 1);
+            other.get();
+            // (the places in a list of its own start at 0: moved by where the list comes to stand)
+            auto append = [&out](const std::vector<Node>& part) {
+                const int32_t at = static_cast<int32_t>(out.size());
+                for (Node n : part)
+                {
+                    if (n.left >= 0)
+                    {
+                        n.left += at;
+                        n.right += at;
+                    }
+                    out.push_back(n);
+                }
+                return at;
+            };
+            left = append(first);
+            right = append(second);
+        }
+        else
+        {
+            left = build(out, start, half, 0);
+            right = build(out, start + half, count - half, 0);
+        }
+        out[index].left = left;
+        out[index].right = right;
         return index;
     }
 };
@@ -1283,13 +1514,25 @@ std::shared_ptr<MeshData> buildMesh(std::vector<V3> verts, std::vector<Tri> tris
         return nullptr;
     }
 
+    auto stopped = [&error]() {
+        if (!libfive::run_progress::cancelFlag().load()) return false;
+        error = "cancelled";
+        return true;
+    };
+    if (stopped()) return nullptr;
+
     // Weld duplicated vertices (STL stores every triangle's own copies)
     weld(verts, tris, diag * 1e-9);
+    if (stopped()) return nullptr;
 
     {   // Drop degenerate triangles, settle the duplicates, close the slivers (see the functions)
         info.dropped = dropDegenerateAndCancelDuplicates(tris);
-        info.dropped += splitSlivers(verts, tris, diag);
-        info.dropped += dropDegenerateAndCancelDuplicates(tris);
+        const size_t slivers = splitSlivers(verts, tris, diag);
+        info.dropped += slivers;
+        if (slivers)
+        {   // (what the splits made; without one nothing has changed since the first pass)
+            info.dropped += dropDegenerateAndCancelDuplicates(tris);
+        }
     }
     if (tris.empty())
     {
@@ -1297,6 +1540,8 @@ std::shared_ptr<MeshData> buildMesh(std::vector<V3> verts, std::vector<Tri> tris
         return nullptr;
     }
     const size_t n = tris.size();
+
+    if (stopped()) return nullptr;
 
     // Give every connected shell a consistent winding (keeping the one
     // most of its triangles already have)
@@ -1418,6 +1663,7 @@ std::shared_ptr<MeshData> buildMesh(std::vector<V3> verts, std::vector<Tri> tris
             };
             for (size_t c=0; c < ncomp; ++c)
             {
+                if (stopped()) return nullptr;
                 if (!closed[c])
                 {
                     continue;
@@ -1442,10 +1688,6 @@ std::shared_ptr<MeshData> buildMesh(std::vector<V3> verts, std::vector<Tri> tris
                     }
                     depth += all;
                 }
-                // H163 (the user's report, 2026-11-08, "Imported tri meshes become thin bodies instead of full one's": his Mega_Absol_Z_Th.stl has two closed shells, one lying inside the other with
-                // its triangles facing OUT, as a solid does; this made every nested shell a cavity, turned all 541,090 triangles of it inward, and the body came out as a wall of half a millimetre).
-                // A shell that lies inside another is left as the file has it -- a cavity written the way the format says (its triangles facing into the hollow, a negative volume) stays one, a
-                // solid inside a solid stays a solid -- and only a shell that is not inside another is made to enclose positive volume
                 const bool nested = (depth % 2) != 0;
                 if (!nested && volume[c] <= 0)
                 {
@@ -1629,7 +1871,11 @@ std::shared_ptr<MeshData> buildMesh(std::vector<V3> verts, std::vector<Tri> tris
         info.upper[i] = bounds.max()[i];
     }
 
+    if (stopped()) return nullptr;
     data->buildTree();
+    if (stopped()) return nullptr;
+    data->findSelfCrossings();
+    if (stopped()) return nullptr;   // (the crossings may have been cut short)
     return data;
 }
 
@@ -1741,11 +1987,14 @@ private:
 class MeshOracleClause : public OracleClause
 {
 public:
-    explicit MeshOracleClause(std::shared_ptr<const MeshData> m) : mesh(std::move(m)) {}
+    explicit MeshOracleClause(std::shared_ptr<const MeshData> m) : ready(std::move(m)) {}
+
+    MeshOracleClause(std::shared_future<std::shared_ptr<const MeshData>> f, std::function<std::shared_ptr<const MeshData>()> again)
+        : later(std::move(f)), build(std::move(again)) {}
 
     std::unique_ptr<Oracle> getOracle() const override
     {
-        return std::make_unique<MeshOracle>(mesh);
+        return std::make_unique<MeshOracle>(data());
     }
 
     std::string name() const override { return "MeshOracle"; }
@@ -1755,6 +2004,7 @@ public:
     {
         std::call_once(keyOnce, [this] {
             // (of the surface, not of the order the mesher wrote it in)
+            const std::shared_ptr<const MeshData> mesh = data();
             key = "mesh#" + meshContentKey(mesh->v, mesh->t) + (mesh->unsignedMode ? "#u" : "#s") + "#" +
                   std::to_string(mesh->t.size());
         });
@@ -1762,7 +2012,32 @@ public:
     }
 
 private:
-    std::shared_ptr<const MeshData> mesh;
+    std::shared_ptr<const MeshData> data() const
+    {
+        if (ready)
+        {
+            return ready;
+        }
+        auto own = later;               // (each asker has its own handle on the one result)
+        std::shared_ptr<const MeshData> made = own.get();
+        if (!made && build)
+        {
+            // (the side thread gives nothing when the run was stopped while it built: built here, once)
+            std::call_once(againOnce, [this] { againMade = build(); });
+            made = againMade;
+        }
+        if (!made)
+        {
+            throw std::runtime_error("the mesh has no triangles to make a field of");
+        }
+        return made;
+    }
+
+    std::shared_ptr<const MeshData> ready;
+    std::shared_future<std::shared_ptr<const MeshData>> later;
+    std::function<std::shared_ptr<const MeshData>()> build;
+    mutable std::once_flag againOnce;
+    mutable std::shared_ptr<const MeshData> againMade;
     mutable std::once_flag keyOnce;
     mutable std::string key;
 };
@@ -1847,6 +2122,47 @@ Tree meshTreeFromArrays(const float* xyz, size_t vertex_count,
         }
     }
     return finishMesh(std::move(verts), std::move(tris), scale, info, ok, error);
+}
+
+Tree meshTreeFromArraysLater(const float* xyz, size_t vertex_count,
+                             const uint32_t* tri, size_t tri_count, std::string& error)
+{
+    if (!xyz || !tri || !vertex_count || !tri_count)
+    {
+        error = "the mesh has no triangles";
+        return Tree::invalid();
+    }
+    std::vector<V3> verts(vertex_count);
+    for (size_t i=0; i < vertex_count; ++i)
+    {
+        verts[i] = V3(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+        if (!verts[i].allFinite())
+        {
+            error = "the mesh contains invalid (NaN or infinite) coordinates";
+            return Tree::invalid();
+        }
+    }
+    std::vector<Tri> tris(tri_count);
+    for (size_t i=0; i < tri_count; ++i)
+    {
+        for (int k=0; k < 3; ++k)
+        {
+            if (tri[3 * i + k] >= vertex_count)
+            {
+                error = "a triangle refers to a vertex that does not exist";
+                return Tree::invalid();
+            }
+            tris[i][k] = tri[3 * i + k];
+        }
+    }
+    auto raw = std::make_shared<const std::pair<std::vector<V3>, std::vector<Tri>>>(std::move(verts), std::move(tris));
+    std::function<std::shared_ptr<const MeshData>()> make = [raw]() -> std::shared_ptr<const MeshData> {
+        MeshImportInfo info;
+        std::string problem;
+        return buildMesh(raw->first, raw->second, info, problem);
+    };
+    std::shared_future<std::shared_ptr<const MeshData>> made = std::async(std::launch::async, make).share();
+    return Tree(std::make_unique<MeshOracleClause>(std::move(made), std::move(make)));
 }
 
 namespace {

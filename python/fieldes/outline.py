@@ -18,6 +18,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 '''
 
 import ast
+import collections
 import hashlib
 import fnmatch
 import json
@@ -28,6 +29,7 @@ import time
 import types
 
 from fieldes import app_support as A
+from fieldes.i18n import tr
 from fieldes.runner import _holes
 
 _LOCK = threading.RLock()
@@ -42,9 +44,9 @@ _ERROR = {}
 
 # The facts of a model that a run gives, and that are laid over the row the text gives (the rest of a row is the text's)
 _FACT_KEYS = ('exact_bounds', 'carried', 'colored', 'model', 'failed', 'error', 'result', 'type', 'shown', 'no_gizmo', 'outline', 'condition_role', 'domain', 'cls', 'bounds', 'can_handles',
-              'handle_count', 'handle_cap', 'ends_only', 'is_list', 'is_pair', 'surface_selection', 'displayable_known', 'properties', 'exports', 'linked', 'symmetry_image', 'lost')
+              'handle_count', 'handle_cap', 'ends_only', 'is_list', 'is_pair', 'surface_selection', 'displayable_known', 'properties', 'exports', 'linked', 'symmetry_image', 'lost', 'from_import')
 # What a call to the same function is taken to make again, when the statement was edited (its text is not what ran)
-_KIND_KEYS = ('model', 'result', 'type', 'shown', 'no_gizmo', 'outline', 'condition_role', 'domain', 'cls', 'is_list', 'is_pair', 'surface_selection')
+_KIND_KEYS = ('model', 'result', 'type', 'shown', 'no_gizmo', 'outline', 'condition_role', 'domain', 'cls', 'is_list', 'is_pair', 'surface_selection', 'from_import')
 
 # Calls that make nothing a model (a statement that is only such a call is not a displayed model)
 _NOT_MODELS = {
@@ -91,7 +93,7 @@ def _function_kinds():
                     _FUNCTION_KINDS[n] = 'conditions'
                 elif g in ('Periodic lattices', 'Non-periodic lattices'):
                     _FUNCTION_KINDS[n] = M.OPERATION_KINDS.get(n, 'lattice')
-                elif g == 'Importing':
+                elif n == 'tessellate':
                     _FUNCTION_KINDS[n] = 'solid'
                 elif g == 'Surfaces':
                     _FUNCTION_KINDS[n] = 'surface'
@@ -199,7 +201,7 @@ def _glyph_of(callee, call):
 
 def _image_glyph(by_name, call):
     ''' The picture of the row of an image `image = symmetry_image(model, symmetry, 3)`: the picture of the model it is the image of -- a mirror image of a wave surface is drawn as a wave surface, not as a
-        plane (the user, 2026-11-03, H92: "both are wave surfaces, though only one is displayed as such").  '' when it is not known '''
+        plane.  '' when it is not known '''
     if isinstance(call, ast.Call) and call.args and isinstance(call.args[0], ast.Name):
         source = by_name.get(call.args[0].id)
         if source:
@@ -224,9 +226,60 @@ def _slot_kinds(callee, k):
     return None
 
 
+def _list_param(callee, param):
+    ''' Whether the parameter `param` of the library function `callee` takes a LIST of models, which a model dropped on its placeholder is written into with brackets,
+        `[a, b]`, any number of them at once: a function says so with `function._list_params = {'parameter': None}`, or with the kinds of model the list takes in place of None.  The conditions of an analysis
+        (fea._SLOTS) are lists too, but they are told apart: their own rules go with them.  Returns (is a list, the kinds or None) '''
+    try:
+        import fieldes
+        fn = getattr(fieldes, callee, None)
+        while fn is not None:
+            table = getattr(fn, '_list_params', None)
+            if isinstance(table, dict) and param in table:
+                return True, table[param]
+            fn = getattr(fn, '__wrapped__', None)
+    except Exception:
+        pass
+    return False, None
+
+
+def _list_callees(callee, param):
+    ''' (the calls whose models go into the list `param` of `callee`, the calls that belong to another list of it): a function says so with `function._list_callees = {'parameter': ('call', ...)}` --
+        a character's mesh_object goes into its objects, never among its armatures '''
+    try:
+        import fieldes
+        fn = getattr(fieldes, callee, None)
+        while fn is not None:
+            table = getattr(fn, '_list_callees', None)
+            if isinstance(table, dict):
+                return sorted(table.get(param, ())), sorted(c for p, cs in table.items() if p != param for c in cs)
+            fn = getattr(fn, '__wrapped__', None)
+    except Exception:
+        pass
+    return [], []
+
+
+def _filled_lists(value):
+    ''' For each argument of the call `value` that is written as a list `[a, b]` and that the library says is a list of models (see _list_param):
+        {param, accepts: the kinds it takes ([] for any), only / never: the calls that go into it or not (see _list_callees), after: the span of its last element, names: what it holds} '''
+    out = []
+    if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name):
+        return out
+    from fieldes import completion
+    given = [(completion.parameter_at(value.func.id, k), a) for k, a in enumerate(value.args)] + [(kw.arg, kw.value) for kw in value.keywords]
+    for param, node in given:
+        if param and isinstance(node, ast.List) and node.elts:
+            listed, kinds = _list_param(value.func.id, param)
+            if listed:
+                only, never = _list_callees(value.func.id, param)
+                out.append({'param': param, 'accepts': sorted(kinds or []), 'only': only, 'never': never, 'after': A._span(node.elts[-1]), 'names': [e.id for e in node.elts if isinstance(e, ast.Name)]})
+    return out
+
+
 def _hole_info(value, span):
     ''' Which argument of which call a placeholder at `span` stands for: {callee, param} (what a call is written with is not known to the
-        tree: the library says), and `accepts`, the kinds of model the place takes when the library says (a model of another kind is not put there) '''
+        tree: the library says), and `accepts`, the kinds of model the place takes when the library says (a model of another kind is not put there).  `list`: the place takes a list of models --
+        `of` says of which: 'conditions' (an analysis's inputs, with the rules of conditions) or 'models' (any models, or the kinds in `accepts`: `character(armatures=...)`) '''
     from fieldes import completion
     from fieldes.stdlib.fea import _SLOTS
     for call in ast.walk(value):
@@ -235,15 +288,36 @@ def _hole_info(value, span):
         for k, a in enumerate(call.args):
             if isinstance(a, ast.Constant) and a.value is Ellipsis and A._span(a) == span:
                 param = completion.parameter_at(call.func.id, k)
-                info = {'callee': call.func.id, 'param': param, 'list': param in _SLOTS}
-                accepts = None if param in _SLOTS else _slot_kinds(call.func.id, k)
+                listed, kinds = _list_param(call.func.id, param)
+                info = {'callee': call.func.id, 'param': param, 'list': param in _SLOTS or listed}
+                if listed and param not in _SLOTS:
+                    info['of'] = 'models'
+                accepts = kinds if listed else (None if param in _SLOTS else _slot_kinds(call.func.id, k))
                 if accepts:
-                    info['accepts'] = accepts
+                    info['accepts'] = sorted(accepts)
                 return info
         for kw in call.keywords:
             if kw.arg and isinstance(kw.value, ast.Constant) and kw.value.value is Ellipsis and A._span(kw.value) == span:
-                return {'callee': call.func.id, 'param': kw.arg, 'list': kw.arg in _SLOTS}
+                listed, kinds = _list_param(call.func.id, kw.arg)
+                info = {'callee': call.func.id, 'param': kw.arg, 'list': kw.arg in _SLOTS or listed}
+                if listed and kw.arg not in _SLOTS:
+                    info['of'] = 'models'
+                    if kinds:
+                        info['accepts'] = sorted(kinds)
+                return info
     return {}
+
+
+def _held_pivot(v):
+    ''' Where place() holds a shape whose pivot is not the middle of its box as it is now -- a mesh edited by its corners (the middle of the file's mesh), a part whose faces were pulled (its middle before the pull).  A
+        position that FielDes writes must say that point, or the shape moves the moment it is selected.  None: the middle of the box is the pivot '''
+    if getattr(v, '_pivot_at', None) is None and getattr(v, '_pivot_shape', None) is None:
+        return None
+    try:
+        from fieldes.stdlib.handles import _centre_of
+        return [float(c) for c in _centre_of(v)]
+    except Exception:
+        return None
 
 
 def facts_of(v):
@@ -252,13 +326,16 @@ def facts_of(v):
     Shape, FailedPart = A._types()
     failed = bool(FailedPart) and isinstance(v, FailedPart)
     shape = isinstance(v, Shape)
-    # (a set of points -- random_points(), point_cloud() -- shows itself through a shape of its own but is placed like a model: it takes position=, rotation=, scale=, and so has a gizmo.  It is not the
-    # result of an analysis, whatever else has a `_display`: the user, 2026-10-28, "Point cloud does not have a gizmo for no reason")
     placed = not shape and callable(getattr(v, '_placed_set', None))
     result = not shape and not placed and callable(getattr(v, '_display', None))
     mkind = None if failed else kind_of(v)
     shown = shape or result or placed
-    f = {'model': bool(shape or failed or result or mkind is not None), 'failed': failed, 'result': result, 'carried': bool(getattr(v, '_carried', None)), 'type': mkind,
+    from fieldes import made_from
+    # (a number -- var(5.0), a shape with no x, y or z in it -- is not a model: no row of the tree, no gizmo; it is edited in the script)
+    from fieldes.kinds import _axes
+    number = shape and mkind == 'field' and _axes(v) == 0
+    f = {'model': bool(not number and (shape or failed or result or mkind is not None)), 'failed': failed,'result': result, 'carried': bool(getattr(v, '_carried', None)), 'type': mkind,
+         'from_import': bool(shape and made_from.from_import(v)),
          'shown': shown, 'no_gizmo': bool(getattr(v, '_no_gizmo', False)) or result or not shown or mkind == 'field',   # (a field: its icon is what is dragged)
          'outline': bool(getattr(v, '_outline_gizmo', False)),         # (a profile, a polyline, a spline: no numbers of its own, but a gizmo mode)
          'is_list': isinstance(v, list), 'is_pair': isinstance(v, tuple) and len(v) == 2,
@@ -281,13 +358,17 @@ def facts_of(v):
     f['linked'] = bool(getattr(v, '_linked', False))          # (a linked copy, instance(x): it has a place of its own -- position, rotation and scale; the copy of a profile or a line is moved and turned only)
     f['symmetry_image'] = getattr(v, '_symmetry_of', None) is not None        # (the image of a model, symmetry_image(x, ...): it has no numbers of its own -- x is dragged)
     f['colored'] = hasattr(v, '_color_field')       # (a shape coloured by a field: it cannot be given a name to be edited by dragging)
-    # (a result is drawn on its part, and its box is the part's: FieldResult._bounds -- H195, an analysis shown alone made no box, so the render region did not follow it and its part was cut off)
     b = getattr(v, '_bounds', None) if (shape or result) else None
     if b:
         f['bounds'] = A._bounds_list(b)
         # (the shape knows its extent: the region of interest can be made from it; an estimate is not that, nor is the box of a part whose
         # surfaces have been dragged -- one that holds it)
         f['exact_bounds'] = not getattr(v, '_bounds_loose', False)
+    elif shape and getattr(v, '_outline_box', None) is not None:
+        f['bounds'] = A._bounds_list(v._outline_box)
+    pivot = _held_pivot(v) if shape else None
+    if pivot:
+        f['pivot'] = pivot
     return f
 
 
@@ -295,7 +376,6 @@ def _property_text(v):
     ''' How a property of a result is shown in the property drawer (its kind and a short text), or None when it is not one to offer:
         numbers, vectors and short lists of numbers, flags, short texts '''
     import math
-    # A number an analysis gives is an analysis result (H91): the drawer offers it by its number, the same click writes it below the analysis as a model of its own
     from fieldes.stdlib.analysis_results import AnalysisResult, ResultSequence
     if isinstance(v, AnalysisResult):
         if isinstance(v, ResultSequence):
@@ -436,6 +516,32 @@ def note_error(stmt, src, message):
         pass
 
 
+_BOX_TURN = 0.35          # seconds a model's box is searched for, once
+_MEASURED = collections.OrderedDict()      # (what, id of the value) -> (the value, held so that its id stays its own; its tree; what was measured)
+
+
+_HARD_BOXES = set()       # (name or text, what the statement calls) of models whose box could not be had
+
+
+def forget_measured():
+    _MEASURED.clear()
+    _HARD_BOXES.clear()
+
+
+def _measured(what, value, make, keep=None):
+    key = (what, id(value))
+    got = _MEASURED.get(key)
+    if got is not None and got[0] is value and got[1] == getattr(value, 'ptr', None):
+        _MEASURED.move_to_end(key)
+        return got[2]
+    out = make()
+    if keep is None or keep(out):
+        _MEASURED[key] = (value, getattr(value, 'ptr', None), out)
+        while len(_MEASURED) > 6000:
+            _MEASURED.popitem(last=False)
+    return out
+
+
 def run_began():
     with _LOCK:
         _ERROR.clear()
@@ -474,8 +580,8 @@ def finish(source, gs, out):
                         A._FIELD_SOURCES.append((t.id, v, t.id in shown_names))
                     if facts.get('result') and not facts.get('failed'):
                         try:
-                            facts['properties'] = properties_of(v)
-                            facts['exports'] = exports_of(v)
+                            facts['properties'] = _measured('properties', v, lambda: properties_of(v))
+                            facts['exports'] = _measured('exports', v, lambda: exports_of(v))
                         except Exception:
                             pass
                     shapes = [] if facts.get('failed') else _display_shapes(v)
@@ -490,13 +596,20 @@ def finish(source, gs, out):
                         else:
                             facts.pop('bounds', None)
                             facts.pop('exact_bounds', None)
+                            if getattr(v, '_outline_box', None) is not None:
+                                facts['bounds'] = A._bounds_list(v._outline_box)
+                        pivot = _held_pivot(v)
+                        if pivot:
+                            facts['pivot'] = pivot
+                        else:
+                            facts.pop('pivot', None)
                     if shapes:
                         # (the var()s of the placement arguments -- position, rotation, scale: what a gizmo drags -- are not numbers that place the surfaces: a shape that has only those has no handles
                         # yet, and is asked for them when it is selected)
                         has_var = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'var'
                                       for n in _without_placement(stmt))
                         measure.append((0 if t.id in shown_names else 1, t.id, text, shapes,
-                                        dict(facts, _has_var=has_var, _own=isinstance(v, Shape)), facts))
+                                        dict(facts, _has_var=has_var, _own=isinstance(v, Shape), _value=v), facts))
         for k, stmt in enumerate(tree.body):
             if isinstance(stmt, ast.Expr) and k < len(out):
                 v = out[k]
@@ -507,20 +620,30 @@ def finish(source, gs, out):
                     A._FIELD_SOURCES.append(('line:%d' % stmt.lineno, v, True))
                 shapes = _display_shapes(v) if facts is not None else []
                 if shapes:
-                    measure.append((0, None, text, shapes, dict(facts, _has_var=False, _own=isinstance(v, Shape)), facts))
+                    measure.append((0, None, text, shapes, dict(facts, _has_var=False, _own=isinstance(v, Shape), _value=v), facts))
         _t_facts = _time.time()
-        deadline = _time.time() + A._BOUNDS_SECONDS
-        for _, name, text, shapes, view, facts in sorted(measure, key=lambda m: m[0]):
+        deadline = _time.time() + max(A._BOUNDS_SECONDS, 6.0)
+        unbounded = set()                   # the values of this script whose box is not had
+        for _, name, text, shapes, view, facts in measure:      # (in the order of the script: what a model is made of comes before it)
             # (only a body has an extent to search for: a field has none -- its viewer's bounds are the box of its origin --, a point or a line has no inside, and a 2D shape goes on
             # for ever along its normal: a search for any of them cannot end well, and costs the time it is given, at every run)
-            if 'bounds' not in facts and facts.get('type') in (None, 'solid', 'lattice') and _time.time() < deadline:
-                b = A._estimate_bounds(shapes, deadline)
+            if 'bounds' not in facts and facts.get('type') in (None, 'solid', 'lattice'):
+                value = view['_value']
+                called = re.match(r'\s*(?:[\w.]+\s*=\s*)?([\w.]+)\s*\(', text)
+                called = called.group(1) if called else ''
+                hard = (name or text, called)
+                # (what is made from a model whose box cannot be had is not searched either -- the search would take its time and fail the same way; an intersection is, its other operand may bound it)
+                if hard in _HARD_BOXES or (called != 'intersection' and any(id(m) in unbounded for m in getattr(value, '_made_from', None) or ())):
+                    unbounded.add(id(value))
+                    continue
+                had = max(0.0, min(_BOX_TURN, deadline - _time.time()))
+                b = _measured('box', value, lambda: A._estimate_bounds(shapes, _time.time() + had) if had > 0 else None, lambda out: bool(out) or had >= _BOX_TURN)
                 if b:
                     facts['bounds'] = b
-        # (The count of a shape's pullable numbers is a measurement of its own, with the time of its own: a slow shape in front must not take the handles of every shape written after it --
-        # the loop used to stop at the end of one budget for all of them, and a shape it did not reach had no count, so it was never given handles.  Past the budget the count is not
-        # skipped but left to the moment the shape is selected, when the library counts it for good (handles_text); only what cannot have handles by what it is, which needs no
-        # measurement, is told so.  The user, 2026-11-03: "no state of the script can keep them from being created, for any shape")
+                else:
+                    unbounded.add(id(value))
+                    if had >= _BOX_TURN:
+                        _HARD_BOXES.add(hard)
         _t_bounds = _time.time()
         deadline = _time.time() + 4 * A._BOUNDS_SECONDS
         for _, name, text, shapes, view, facts in sorted(measure, key=lambda m: m[0]):
@@ -532,7 +655,10 @@ def finish(source, gs, out):
                 if not A._no_handles_by_kind(shapes[0]):
                     facts['can_handles'], facts['handle_count'], facts['handle_cap'], facts['ends_only'] = True, 0, A._MAX_HANDLES, False
                 continue
-            n = A._handle_count(shapes[0])
+            if A._mesh_part(shapes[0]):
+                facts['can_handles'], facts['handle_count'], facts['handle_cap'], facts['ends_only'] = True, 0, A._MAX_HANDLES, False
+                continue
+            n = _measured('handles', view['_value'], lambda: A._handle_count(shapes[0]))
             facts['can_handles'] = 0 < n <= A._MAX_HANDLES
             facts['handle_count'] = n
             facts['handle_cap'] = A._MAX_HANDLES
@@ -576,7 +702,7 @@ def seed(items_json):
                 continue
             facts = {'model': True, 'failed': bool(it.get('failed')), 'result': bool(it.get('result')), 'type': it.get('type'),
                      'shown': it.get('displayable') is not False, 'no_gizmo': bool(it.get('no_gizmo')), 'outline': bool(it.get('outline'))}
-            for k in ('error', 'condition_role', 'domain', 'cls', 'bounds', 'can_handles', 'handle_count', 'handle_cap', 'ends_only'):
+            for k in ('error', 'condition_role', 'domain', 'cls', 'bounds', 'pivot', 'can_handles', 'handle_count', 'handle_cap', 'ends_only', 'from_import'):
                 if k in it:
                     facts[k] = it[k]
             _LATEST.setdefault(var, (None, it.get('callee', ''), facts))
@@ -628,6 +754,12 @@ def _script_names(tree, blocks):
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             defined.add(n.id)
     return modules, defined
+
+
+def _waits(value):
+    ''' Whether the call of a statement has a `...` still to be filled: the statement does not run, and it has its row in the tree with that place, whatever it calls (a name that is no longer in the library as
+        well: the row is how the line is seen and mended) '''
+    return isinstance(value, ast.Call) and any(isinstance(n, ast.Constant) and n.value is Ellipsis for n in ast.walk(value))
 
 
 def _looks_like_model(value, by_name, ns, known=None):
@@ -764,20 +896,65 @@ def _py_label(stmt, src):
     return 'try'
 
 
+def _hole_spans(stmt, source):
+    ''' [[line, col, end line, end col]] of each placeholder of a statement, `...` or `___` (three characters both) '''
+    return [[line, A._char_col(line, col), line, A._char_col(line, col) + 3] for line, col in _holes(stmt, source)]
+
+
 def _py_header_children(stmt, src):
     ''' The names a block's header holds: what a condition or a loop reads (dim: it is used there), the variable of a loop, the parameters of a function '''
     out, seen = [], set()
     lib = _library_names()
 
+    # (a name the user has to give is written `___`, a placeholder: a row under the block at its place, whose click selects the three strokes)
+    def name_hole(node, label):
+        text = src.segment(node).split('\n')[0]
+        at = text.find('___')
+        if at >= 0:
+            col = A._char_col(node.lineno, node.col_offset) + at
+            out.append({'kind': 'hole', 'label': label, 'span': [node.lineno, col, node.lineno, col + 3], 'line': node.lineno, 'end_line': node.lineno, 'text': A._short(text, 80)})
+
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.name == '___':
+        name_hole(stmt, tr('name'))
+    for p in ast.walk(stmt.args) if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) else ():
+        if isinstance(p, ast.arg) and p.arg == '___':
+            name_hole(p, tr('parameter'))
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        for n in ast.walk(stmt.target):
+            if isinstance(n, ast.Name) and n.id == '___':
+                name_hole(n, tr('variable'))
+    for item in getattr(stmt, 'items', []) if isinstance(stmt, (ast.With, ast.AsyncWith)) else []:
+        if isinstance(item.optional_vars, ast.Name) and item.optional_vars.id == '___':
+            name_hole(item.optional_vars, tr('name'))
+    for h in getattr(stmt, 'handlers', []):
+        if isinstance(h.type, ast.Constant) and h.type.value is Ellipsis:
+            out.append({'kind': 'hole', 'label': tr('error type'), 'span': A._span(h.type), 'line': h.type.lineno, 'end_line': h.type.end_lineno, 'text': 'except'})
+        if h.name == '___':
+            name_hole(h, tr('name'))
+
     def add(node, kind, filtered=True):
         if node is None:
             return
         for n in sorted((x for x in ast.walk(node) if isinstance(x, ast.Name)), key=lambda x: (x.lineno, x.col_offset)):
-            if n.id in seen or (filtered and n.id in lib):
+            if n.id in seen or n.id == '___' or (filtered and n.id in lib):
                 continue
             seen.add(n.id)
             out.append({'kind': kind, 'label': n.id, 'span': A._span(n), 'line': n.lineno, 'end_line': n.end_lineno,
                         'text': A._short(src.segment(node), 80)})
+
+    # (a placeholder of a block's header -- `if ...:`, `with open(...)` -- is a row under the block, as the placeholder of every statement is: a click selects the three dots, typing takes their place)
+    def holes(node, label):
+        for n in ast.walk(node):
+            if isinstance(n, ast.Constant) and n.value is Ellipsis:
+                out.append({'kind': 'hole', 'label': label, 'span': A._span(n), 'line': n.lineno, 'end_line': n.end_lineno, 'text': A._short(src.segment(node), 80)})
+
+    if isinstance(stmt, (ast.If, ast.While)):
+        holes(stmt.test, tr('condition'))
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            holes(item.context_expr, tr('file'))
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        holes(stmt.iter, tr('list'))
 
     if isinstance(stmt, (ast.If, ast.While)):
         add(stmt.test, 'uses')
@@ -796,6 +973,8 @@ def _py_header_children(stmt, src):
         if a.kwarg:
             params.append(a.kwarg)
         for p in params:
+            if p.arg == '___':          # (it has its placeholder row)
+                continue
             out.append({'kind': 'param', 'label': p.arg, 'span': A._span(p), 'line': p.lineno, 'end_line': p.end_lineno,
                         'text': 'parameter ' + p.arg})
     elif isinstance(stmt, ast.ClassDef):
@@ -832,6 +1011,11 @@ def _py_children(stmts, src, depth):
             break
         if type(s) in _PY_BLOCKS:
             out.append(_py_block(s, src, depth + 1))
+            continue
+        # (a `...` that stands for the code of a block, or for what a function gives back, is a placeholder row, not a statement row)
+        lone = s.value if isinstance(s, (ast.Expr, ast.Return)) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis else None
+        if lone is not None:
+            out.append({'kind': 'hole', 'label': tr('value') if isinstance(s, ast.Return) else tr('code'), 'span': A._span(lone), 'line': lone.lineno, 'end_line': lone.end_lineno, 'text': A._short(src.segment(s), 80)})
             continue
         names = []
         if isinstance(s, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
@@ -1272,6 +1456,8 @@ def outline_json(arg):
                     item['bounds'] = facts['bounds']
                 elif 'index' in item and item['index'] < len(item['parts']):
                     item['bounds'] = item['parts'][item['index']]['bounds']
+                if facts.get('pivot'):
+                    item['pivot'] = facts['pivot']
                 item['roi_expr'] = item.get('bounds_expr') or (item['var'] if item.get('bounds') else None)
                 by_name[item['var']] = item
             elif 'list_var' in item:
@@ -1340,7 +1526,7 @@ def outline_json(arg):
                         if not facts.get('model'):
                             continue
                     elif not (_looks_like_model(_value_of(stmt.value, elts, pos), dict(by_name, **list_imports), ns, known)
-                              or (error and error.get('text') == text)):
+                              or _waits(stmt.value) or (error and error.get('text') == text)):
                         continue
                     facts = facts or {}
                     failed = bool(facts.get('failed'))
@@ -1360,11 +1546,10 @@ def outline_json(arg):
                         item['type'] = mkind
                     if facts.get('lost'):
                         item['lost'] = True
-                    # (an operation that carries the gizmos of its parts -- a union, a difference ...: made_from._note_carried -- says so to the tree, which then does not write a placement of its own
-                    # into it when its dimmed placement row is clicked: scenetree.cpp writePlacement.  The fact was computed by every run and never reached the item (H93, measured 2026-11-04 in the
-                    # window: u._carried True, the item of the union had no carried))
                     if facts.get('carried'):
                         item['carried'] = True
+                    if facts.get('from_import'):
+                        item['from_import'] = True
                     if not shown:
                         item['displayable'] = False
                     item['inputs'], item['variadic'], item['numbers'] = inputs, variadic, numbers
@@ -1401,6 +1586,9 @@ def outline_json(arg):
                         item['cls'] = facts['cls']
                     item['points'] = A._points_of(stmt.value, ns) if isinstance(stmt.value, ast.Call) else []
                     item['callee'] = callee
+                    lists = _filled_lists(stmt.value)
+                    if lists:
+                        item['lists'] = lists
                     glyph = _glyph_of(callee, stmt.value) or (_image_glyph(by_name, stmt.value) if callee == 'symmetry_image' else '')
                     if glyph:
                         item['glyph'] = glyph                    # (the picture of the primitive it makes, beside the kind's)
@@ -1418,6 +1606,8 @@ def outline_json(arg):
                             item['properties'] = facts['properties']
                         if facts.get('exports'):
                             item['exports'] = facts['exports']
+                        if facts.get('pivot'):
+                            item['pivot'] = facts['pivot']
                         if facts.get('bounds'):
                             item['bounds'] = facts['bounds']
                             if facts.get('exact_bounds'):
@@ -1429,9 +1619,8 @@ def outline_json(arg):
                             if facts.get('ends_only'):
                                 item['ends_only'] = True
                     # placeholders: `...` written where an argument goes (such a statement does not run, nor does what is made from it)
-                    if _holes(stmt):
-                        spans = sorted(A._span(n) for n in ast.walk(stmt.value)
-                                       if isinstance(n, ast.Constant) and n.value is Ellipsis)
+                    spans = _hole_spans(stmt, source)
+                    if spans:
                         item['hole'] = True
                         item['holes'] = [dict(_hole_info(stmt.value, s), span=s) for s in spans]
                     # "v = parts[k][0]" / "v, b = parts[k]" -> part k of an import
@@ -1463,6 +1652,11 @@ def outline_json(arg):
             if isinstance(stmt.value, ast.Name) and stmt.value.id in by_name:
                 by_name[stmt.value.id]['display_line'] = line
                 continue
+            if (end == line and isinstance(stmt.value, (ast.Tuple, ast.List)) and stmt.value.elts
+                    and all(isinstance(e, ast.Name) and e.id in by_name for e in stmt.value.elts)):
+                for e in stmt.value.elts:
+                    by_name[e.id]['display_line'] = line
+                continue
             if isinstance(stmt.value, ast.Call) and A._call_name(stmt.value).startswith('app.'):
                 continue                # (app.title(...), app.viewport(...): settings of an app, not models)
             with _LOCK:
@@ -1491,8 +1685,8 @@ def outline_json(arg):
             item['points'] = A._points_of(stmt.value, ns) if isinstance(stmt.value, ast.Call) else []
             item['callee'] = A._callee_name(stmt.value)
             # placeholders: `...` written where an argument goes -- the same rows as for a statement that has a name (the statement does not run, nor does what is made from it)
-            if _holes(stmt):
-                spans = sorted(A._span(n) for n in ast.walk(stmt.value) if isinstance(n, ast.Constant) and n.value is Ellipsis)
+            spans = _hole_spans(stmt, source)
+            if spans:
                 item['hole'] = True
                 item['holes'] = [dict(_hole_info(stmt.value, s), span=s) for s in spans]
             glyph = _glyph_of(item['callee'], stmt.value)
@@ -1511,6 +1705,8 @@ def outline_json(arg):
                                       for n in ast.walk(stmt)) or any(by_name[d].get('has_var') for d in deps)
             if facts.get('bounds'):
                 item['bounds'] = facts['bounds']
+            if facts.get('pivot'):
+                item['pivot'] = facts['pivot']
             if 'can_handles' in facts:
                 item['can_handles'], item['handle_count'], item['handle_cap'] = (
                     facts['can_handles'], facts['handle_count'], facts['handle_cap'])
@@ -1564,16 +1760,21 @@ def outline_json(arg):
             # The placement is always in the tree, inside the model: position, rotation, scale and alpha, the ones written as they are written and the others with their defaults
             if it['kind'] == 'shape' and not it.get('no_gizmo') and it.get('placement') is not None:
                 # (the position is GLOBAL, one for every model: where the model is.  A model made in its own frame is at its position, 0, 0, 0 unwritten; any other is where its parts put it -- the
-                # middle of its box -- until a position is written)
+                # middle of its box, or the point place() holds where that is another one (see _held_pivot) -- until a position is written)
                 pl, b = it['placement'], it.get('bounds')
                 if pl.get('frame') != 'origin' and b and len(b) == 2 and len(b[0]) == 3 and len(b[1]) == 3:
                     try:
-                        pl['place'] = [0.5 * (float(b[0][i]) + float(b[1][i])) for i in range(3)]
+                        pl['place'] = list(it['pivot']) if it.get('pivot') else [0.5 * (float(b[0][i]) + float(b[1][i])) for i in range(3)]
                     except (TypeError, ValueError):
                         pass
                 it['args'] = list(it.get('args', [])) + A._placement_rows(pl, it.get('type') == 'symmetry')
-            # A body made of points: `position=` is where it is, the middle of its points (H151).  Written, it is a row like any argument; not written, its dimmed row writes it when clicked.  The program keeps
-            # the number and the points in step (profile_edit.body_sync): the edits that do it go to the tree with the item
+                _alphas = [a for a in it['args'] if a.get('param') == 'alpha']
+                if len(_alphas) > 1:
+                    _keep = next((a for a in reversed(_alphas) if not a.get('default')), _alphas[0])
+                    it['args'] = [a for a in it['args'] if a.get('param') != 'alpha' or a is _keep]
+            elif it['kind'] == 'shape' and it.get('no_gizmo') and it.get('placement') is not None and it.get('callee') in ('spline', 'polyline', 'profile', 'morph_body', 'morph_polyhedron', 'armature', 'feature_model'):
+                if not any(a.get('param') == 'alpha' for a in it.get('args', [])):
+                    it['args'] = list(it.get('args', [])) + [r for r in A._placement_rows(it['placement'], False) if r.get('param') == 'alpha']
             if it['kind'] == 'shape' and it.get('callee') in ('morph_polyhedron', 'morph_body'):
                 from fieldes import profile_edit as _PE
                 sync = _PE.body_sync('\n'.join(src.lines), it['var'])
@@ -1622,27 +1823,42 @@ def outline_json(arg):
         ''' the names a row reads, except the ones it holds by reference (`# shadow:`) or takes a property of: neither makes the model a child '''
         if is_block:
             return set(row.get('reads', ()))
-        # (a face made by select_surface does not hold the body it is made of: the body is the model, the face is made of it -- the beam was listed inside selection_1 in the tour, with no row of its own,
-        # the user, 2026-10-28: "you nested the beam inside of one of the surfaces for some reason")
         return set(d for d in row.get('deps', []) if d not in row.get('shadows', ()) and d != row.get('attribute_of') and d != row.get('part_name'))
 
     for index, (uline, user, user_block) in enumerate(rows):
         group_keys = {row_key(user, user_block)}
-        # (the members of the group by the name each of them reads, in the order of their lines: a row that joins stands above every member, so it goes to the front.  A body of a thousand points is the
-        # user of a thousand rows: the names every member reads were worked out again for every member for every row -- 600 000 times, 5 s of the 15 the tree of such a script took: H90)
         wanters = {}
+        shadowed = set()                 # (what the members of the group hold by reference only, `# shadow:`)
+
+        # (the names of the members: a model made again under its own name -- `arm = with_materials(arm, ...)`, what a dropped material writes -- is one row with its earlier statement)
+        member_vars = set()
 
         def join(member, member_block):
+            if not member_block:
+                shadowed.update(member.get('shadows', ()))
+                member_vars.add(member.get('var'))
             for name in wants(member, member_block):
                 wanters.setdefault(name, []).insert(0, (member, member_block))
         join(user, user_block)
+        stepped_over = set()             # (the rows the walk up goes past: they are no part of this group and do not part it from what stands above them)
         j = index - 1
         while j >= 0:
             _, row, is_block = rows[j]
             if is_block or 'var' not in row:
                 break
+            if row['var'] in member_vars:
+                row['absorbed'] = True          # (one row with the later statement of its name: no row of its own)
+                join(row, False)
+                group_keys.add(row_key(row, False))
+                j -= 1
+                continue
             if 'owner' in row:
                 if row['owner'] in group_keys:           # (an input of an input: it stands in the run, and is held by that input)
+                    shadowed.update(row.get('shadows', ()))
+                    j -= 1
+                    continue
+                if row['owner'] in stepped_over:         # (a part of a model that was gone past: it goes with that model)
+                    stepped_over.add(row_key(row, False))
                     j -= 1
                     continue
                 break
@@ -1653,11 +1869,16 @@ def outline_json(arg):
                     first = (member, member_block)
                     break
             if first is None:
+                if row['var'] in shadowed:
+                    stepped_over.add(row_key(row, False))
+                    j -= 1
+                    continue
                 break
             row['owner'] = row_key(*first)
             join(row, False)
             group_keys.add(row_key(row, False))
             j -= 1
+    items = [it for it in items if not it.pop('absorbed', False)]
     last_of = {}
     for it in items:
         if 'var' in it:

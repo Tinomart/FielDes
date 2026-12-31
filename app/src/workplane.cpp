@@ -143,8 +143,8 @@ WorkPlanePanel::WorkPlanePanel(QWidget* parent)
     modeRow->setSpacing(3);
     const QString names[3] = {T("Line"), T("Spline"), T("Point")};
     const QString tips[3] = {
-        T("Click to put down the corners of a shape with straight edges; a click on the first one closes it, Enter ends it open (E: the next kind, right click: stop drawing)"),
-        T("Click to put down the points of a smooth curve; a click on the first one closes it into a shape, Enter ends it open (E: the next kind, right click: stop drawing)"),
+        T("Click to put down the points of a line with straight edges; a click on the first one closes it into a 2D shape, a click on the last one (or Enter) ends it as a line, a 1D shape (E: the next kind, right click: stop drawing)"),
+        T("Click to put down the points of a smooth curve; a click on the first one closes it into a 2D shape, a click on the last one (or Enter) ends it as a curve, a 1D shape (E: the next kind, right click: stop drawing)"),
         T("Every click puts a point on the plane (E: the next kind, right click: stop drawing)")};
     for (int i = 0; i < 3; ++i)
     {
@@ -167,7 +167,7 @@ WorkPlanePanel::WorkPlanePanel(QWidget* parent)
     m_hint = new QLabel;
     m_hint->setObjectName("WorkPlaneHint");
     m_hint->setWordWrap(true);
-    m_hint->setFixedHeight(40);                 // (three lines: the card does not change its size when the text does)
+    m_hint->setFixedHeight(54);                 // (four lines: the card does not change its size when the text does -- the longest text, in German, takes four)
     m_hint->setAlignment(Qt::AlignLeft | Qt::AlignTop);
 
     // The grid and what snaps
@@ -235,7 +235,7 @@ WorkPlanePanel::WorkPlanePanel(QWidget* parent)
     // What to do with the plane
     auto face = new QToolButton;
     face->setObjectName("workPlaneFace");
-    face->setText(T("Set view to work plane"));
+    face->setText(T("Face work plane"));
     face->setToolTip(T("Turn the camera to look straight at the plane (W)"));
     auto fromView = new QToolButton;
     fromView->setObjectName("workPlaneFromView");
@@ -245,12 +245,12 @@ WorkPlanePanel::WorkPlanePanel(QWidget* parent)
     fresh->setObjectName("workPlaneNew");
     fresh->setText(T("New work plane"));
     fresh->setToolTip(T("A new plane: the plane of the selected 2D shape or surface, or parallel to the view (Ctrl+Shift+W)"));
-    auto actions = new QHBoxLayout;
+    for (QToolButton* b : {face, fromView, fresh}) b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto actions = new QVBoxLayout;
+    actions->setSpacing(4);
     actions->addWidget(face);
     actions->addWidget(fromView);
-    auto actions2 = new QHBoxLayout;
-    actions2->addWidget(fresh);
-    actions2->addStretch();
+    actions->addWidget(fresh);
 
     auto body = new QVBoxLayout(m_body);
     body->setContentsMargins(6, 2, 6, 4);
@@ -264,7 +264,6 @@ WorkPlanePanel::WorkPlanePanel(QWidget* parent)
     body->addWidget(m_info);
     body->addWidget(m_readout);
     body->addLayout(actions);
-    body->addLayout(actions2);
 
     auto layout = new QVBoxLayout(this);
     layout->setContentsMargins(7, 4, 7, 7);            // (the margin is where a card is resized from)
@@ -326,8 +325,8 @@ void WorkPlanePanel::setPlane(const WorkPlane& plane, float step)
     // What a click does now: dim when nothing is being drawn (it selects), lit when it puts a point down
     const QString hints[4] = {
         T("Not drawing: clicks select, move, turn and scale things. Pick a kind to draw (E)."),
-        T("Click the corners of a shape; click the first one to close it, or press Enter to end it open."),
-        T("Click the points of a spline; click the first one to close it, or press Enter to end it open."),
+        T("Click the points of a line. The first one closes it into a shape, the last one (or Enter) ends it as a line."),
+        T("Click the points of a spline. The first one closes it into a shape, the last one (or Enter) ends it as a curve."),
         T("Every click puts a point on the plane.")};
     const int mode = std::max(0, std::min(3, plane.mode));
     m_hint->setText(hints[mode]);
@@ -365,7 +364,6 @@ void WorkPlanePanel::showEvent(QShowEvent* e)
 void WorkPlanePanel::place()
 {
     if (!CardController::sized(this)) resize(300, std::max(minimumSizeHint().height(), sizeHint().height()));
-    // Top-right, below the orientation triad.  Where another card is, the card is put at the nearest free place (CardController::settle, H184): no card goes over another, and none follows another
     if (parentWidget() && !CardController::moved(this)) move(parentWidget()->width() - width() - 8, 124);
 }
 

@@ -39,6 +39,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <QTextCursor>
 #include <QFuture>
 #include <QPair>
+#include <QJsonObject>
 
 #include "fieldes/documentation.hpp"
 #include "fieldes/formatter.hpp"
@@ -50,6 +51,7 @@ namespace FielDes {
 
 class Script;
 class FindBar;
+class Shape;
 
 /*
  *  An Editor contains the script text editor window and an error pane
@@ -175,7 +177,6 @@ public slots:
      *  the model tree, whose every action is a script edit)
      */
     void applyEdits(QList<TextEdit> edits, QString description);
-    /*  The same, for an edit that the viewport has done already (the eye of a drawn shape, H208): the text is written, and the script is not run for it  */
     void applyEditsSilent(QList<TextEdit> edits, QString description);
 
     /*  The same, for an edit that goes on as something is typed (a name, a number): the edits of one go on after another are
@@ -211,6 +212,11 @@ public slots:
 
     /*  The Python library forgets what it kept in memory, and the window is asked to delete the caches on disk (cachesWipeRequested)  */
     void wipeCaches();
+    /*  The row of the run says that the script is starting (Run again, while the new program comes up)  */
+    void showStarting(bool on);
+    /*  What the editor holds, for Run again, which starts the program afresh  */
+    QJsonObject sessionState();
+    void restoreSession(const QJsonObject& state, const QString& path);
 
     /*  Ends the script that is running (does nothing when none is): the solvers give up, the script is interrupted, and what the run
      *  made is not shown.  A step that cannot be interrupted (an import, a lattice layout, a meshing) finishes first  */
@@ -246,6 +252,7 @@ signals:
      */
     void shapes(QList<Shape*> shapes);
     void partialShapes(QList<Shape*> shapes, int keepFromLine);
+    void linesHidden(QList<int> lines0);
 
     /*  The field models of the script (they are not shapes: the section viewer shows the one that is selected)  */
     void fieldSources(QList<FieldEntry> fields);
@@ -271,9 +278,8 @@ signals:
 
     /*  A run has ended (whatever it ended in)  */
     void runFinished();
-    /*  H166 (the user, 2026-11-08): the restart button of the script is a clean wipe.  The window deletes what the caches of the program kept on disk (the render cache, the field cache, the result cache);
-     *  what they hold in memory (the Python library's) is wiped by the editor itself  */
     void cachesWipeRequested();
+    void restartRequested();
 
     /*  The script has an error: the last line of its traceback, and the 0-based line it is on (-1: not known); or it has none
      *  (an empty text).  The viewport and the model tree show it, after a moment  */
@@ -347,6 +353,7 @@ protected:
     std::vector<std::unique_ptr<Aux>> m_aux;
     QString m_filePath;
 
+    Aux* addAux(const QString& file, const QString& text, bool crlf);
     Script* tabScript(int index) const;
     bool closeTab(int index);
     bool saveAux(Aux& a);
@@ -389,6 +396,7 @@ protected:
 
     // Debounces text changes, to avoid emitting too many signals
     QTimer m_textChangedDebounce;
+    QString m_askedText;
 
     // The document's revision just after the last live edit (applyEditsLive): the next one joins it only if it is still current
     int m_liveRevision = -1;
@@ -455,8 +463,6 @@ protected:
     QStringList m_consoleHistory;
     int m_consoleAt = 0;
     bool m_consoleBusy = false;
-    // While a command runs what it has printed is asked for every fraction of a second and shown as it comes (H205, the user, 2026-11-14: "I want the fieldes console to display things in real time like other
-    // consoles"): the complete lines only (terminal_poll of the library); the rest comes with the answer.  An answer that arrives while a request is on its way waits for it, so that the lines stay in order
     QTimer* m_consoleTimer = nullptr;
     bool m_consolePolling = false;
     std::function<void()> m_afterPoll;
@@ -472,10 +478,8 @@ protected:
     bool m_pauseWanted = false;
 
     // The termination asked for that the script has not answered yet: the interrupt is sent again every second, a few times, in case a
-    // `try` of the script swallowed the first.  m_retryAfter: a run is to begin when this one is over (Retry on a running script)
+    // `try` of the script swallowed the first
     bool m_terminating = false;
-    bool m_retryAfter = false;
-    bool m_wipeOnRetry = false;                 // (H166: the run that Retry begins starts from nothing: see wipeCaches)
     int m_terminateSends = 0;
     QTimer m_terminateRepeat;
 

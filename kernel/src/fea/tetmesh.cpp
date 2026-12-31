@@ -51,7 +51,7 @@ struct Lattice
 {
     int nx = 0, ny = 0, nz = 0;
     Vec3 origin = Vec3::Zero();
-    Vec3 hv = Vec3::Ones();                 // the spacing along each axis (H202: fitted to the region, see meshShape; a cube of the lattice is a box of hv)
+    Vec3 hv = Vec3::Ones();
     size_t nL = 0, nC = 0;
 
     size_t corner(int i, int j, int k) const { return (size_t(k) * (ny + 1) + j) * (nx + 1) + i; }
@@ -113,9 +113,6 @@ void forEachTet(const Lattice& L, F&& f)
 
 namespace {
 
-// H223 (the user, 2026-11-15: the extra 27 s of the analysis of the real bracket at 2 mm were "YOUR SLOW ASS CODE", and the field of the imported part is fast: measured 1.6 microseconds a point, at random points
-// and near the surface alike): every call of evalTreePoints made an evaluator of the whole tree in each thread -- a few calls of the passes on the skin, each with a handful of points, paid for the evaluator
-// again and again.  While a pass on one tree is running (an EvalScope on that tree), the evaluators that a call has made are kept and the next call takes them again
 struct EvalCache
 {
     std::mutex lock;
@@ -152,7 +149,6 @@ struct EvalScope
 
 }   // anonymous namespace
 
-// H225: the limits that a MeshOptions starts from while the user's choice (surface_fit) stands; see tetmesh.hpp.  The default is what the mesher has always done
 MeshLimits& meshLimits()
 {
     static MeshLimits limits;
@@ -295,18 +291,9 @@ void findBadTets(const std::vector<Tet4>& tets, Pos&& position, double h, std::v
     for (size_t e = 0; e < tets.size(); ++e) if (isBad[e]) bad.push_back(e);
 }
 
-// The lattice of the region [lo, hi] at the spacing h asked for, fitted to it (H202); meshShape and probeSurface make theirs here, so that the probe looks at the very lattice the mesh is cut from
 bool makeLattice(const Vec3& lo, const Vec3& hi, double h, bool fit, Lattice& L, std::string& error)
 {
     const Vec3 size = hi - lo;
-    // The element size is ADJUSTED TO FIT (H202, the user, 2026-11-13: "MAXIMUM CONSISTENCY over the entire mesh. If the mesh cannot fit the exact element size, then the element size are adjusted TO FIT
-    // AS BEST AS POSSIBLE"): along each axis the spacing is the one nearest to h at which the region is a whole number of CUBES -- so that both faces of the region, which the caller sets to the extent
-    // of the body, lie on the planes of the cube corners, and so do the edges and the corners of the body, on lines and at points of the lattice: a face at a plane that cuts the cells at an arbitrary
-    // offset gave cut cells from a twenty-fourth of a regular tetrahedron's volume up (the cantilever beam of an analysis, at its element size 4: the largest tetrahedron 24 times the smallest,
-    // 13 % of them under a fifth of the median), and a face on the plane of the cube centres, with its neighbour on a plane of corners, left the edge between them between lattice vertices, where the
-    // lattice cut a notch of half an element out of it (measured on the first version of this fit, which made the region a whole number of half cubes: the beam lost 0.67 % of its volume to notches
-    // at the seams of its mirror planes and none of the four long edges had a vertex there).  Fitted so, the spread is the half-size cells that the boundary of any lattice has (2 to 1).  The spacing
-    // moves by up to a quarter of h where the region is a few cells across, by far less in a larger one; an axis along which the region is thinner than 0.6 h is not fitted
     Vec3 hv(h, h, h);
     if (fit)
         for (int a = 0; a < 3; ++a)
@@ -368,11 +355,6 @@ bool latticeValues(const Tree& shape, const Lattice& L, std::vector<float>& val)
     return true;
 }
 
-// H223 (the user, 2026-11-14, of the real example 05: "THE MESH IS FUCKED UP NOW" -- the rims of the bores of the bracket were sawtoothed): the nodes on the RIM of a flat face put on it.  A port of meshing.py _snap_rims, which
-// mesh_tet4 had and the mesh of an analysis did not (measured on the bracket at 4 mm: 60 of the 62 rim nodes of four bores on the rim with mesh_tet4, 2 with the analysis, the rest up to 0.6 of an element off it, in a
-// sawtooth; the 1.2.1 library the same).  The field is zero all over a flat face (it is the maximum of the face's and the wall's), so the distance of a node on the face to the rim cannot be read AT the node: a node that
-// has a group of faces on one plane and others that turn away from it by more than 30 degrees is moved along that plane -- the field read a quarter of an element inside the body, where it is the wall's alone -- by Newton
-// steps onto the wall, and kept there when it ended on the surface and no tetrahedron round it is turned inside out or made poorer than a mean ratio of 0.3 (or than it was).  A node on a plane the mesh is mirrored about stays
 size_t snapRims(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     const double kPi = 3.14159265358979323846;
@@ -430,7 +412,6 @@ size_t snapRims(TetMesh& m, const Tree& shape, const MeshOptions& opt)
                 if (size > 0.0) normalsOf[a].push_back(n / size);
             }
         }
-        // (H226: a node on a plane the mesh is mirrored about is moved too, but only along the plane: pinA and pinB are the unit directions across the planes it is on, which the Newton steps leave out)
         struct Want { int v; Vec3 plane; double length; Vec3 pinA; Vec3 pinB; };
         std::vector<Want> wanted;
         for (size_t v = 0; v < nV; ++v)
@@ -698,12 +679,6 @@ double minDihedral(const std::vector<Vec3>& pos, const std::array<int, 4>& t)
     return best;
 }
 
-// H223 / H226 (the user, 2026-11-15, zooming into my picture of the optimal beam of validation/v11: "WHERE THE MESH IS FUCKED UP" -- a plain box 8 x 14 x 100 mm, meshed at 4 mm, has a jog in each of its four long edges in the
-// middle, where they cross the plane that the analysis mesh is mirrored about): a STRAIGHT EDGE of the body that crosses a plane of the mirror has no node at the crossing.  snapFeatures leaves the nodes ON a plane alone, so
-// the plane's nodes stay where the lattice cut them, on one of the two faces beside the edge, the corner of the section is cut off and the faces round it lean.  The node of the plane nearest to such a corner is moved to
-// it: the faces round the node that do not lie in the plane make two groups of normals that differ by more than 40 degrees; the planes of the two groups and the plane of the mirror meet in one point, and that point is taken
-// when it lies on the surface (the field there under a thousandth of an element over its gradient: a straight edge -- the corner of a bent rim is not, and the passes for rims have put those nodes) and within 0.7 of a mean edge
-// length of the node, and no tetrahedron round the node is turned inside out or made poorer than the floor (or than it was).  Only nodes on ONE plane, and only the nearest node to each point.
 size_t snapPlaneEdges(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     if (opt.holdPlanes.empty() || m.faces.empty() || m.pos.empty()) return 0;
@@ -863,12 +838,6 @@ size_t snapPlaneEdges(TetMesh& m, const Tree& shape, const MeshOptions& opt)
         if (dist > 2.0 * length) continue;
         cands.push_back({int(v), x, n1, n2, axis, length});
     }
-    // THE CREASE BY A SEARCH ALONG THE LINE OF EACH FACE (H226, found by the plate with a hole at 3 mm, mirrored, in the window of 2026-11-16: the bottom rim of the hole had 4 of its 12 nodes on it): the three planes meet in
-    // a point that is the corner of a STRAIGHT edge, and the test that the point is on the surface passes for any point of a flat face, because the field is zero all over it -- so a node that stood right on the circle where
-    // a bore meets a face was moved 0.2 mm off it, to where the tangent plane of the wall meets the face.  The crease is found on the field instead: the plane of the mirror and the plane of one face meet in a line; along
-    // it the field is zero (the line lies in the face) and becomes positive where the line leaves the body -- there the other face, straight or round, closes the edge.  Sampled along the line within a length of the
-    // point, then halved; a line is taken only when the surface is ON it right up to the crossing (a line that enters the body or lies off the surface is not the line of a face).  Both faces' lines give the same point
-    // at a straight edge, one of them gives the rim of a bore
     std::vector<Vec3> refined(cands.size(), Vec3::Zero());
     std::vector<char> found(cands.size(), 0);
     if (!cands.empty())
@@ -1004,26 +973,15 @@ size_t snapPlaneEdges(TetMesh& m, const Tree& shape, const MeshOptions& opt)
     return moved;
 }
 
-// H223 (the user, 2026-11-14, of the real example 05: "THE MESH IS FUCKED UP NOW" -- the edges along the arms of the bracket were wavy and there were spiky triangles along the creases): the EDGES and CORNERS of the body that
-// the lattice cut across put back.  A port of meshing.py _snap_features, which mesh_tet4 had and the mesh of an analysis did not (measured on the bracket at 4 mm: 8.2 % of the boundary faces of the analysis mesh lean more than
-// 12 degrees away from the field in their middle, 4.2 % of mesh_tet4's).  Where the lattice does not lie on a sharp edge the nodes stand on the two faces beside it and none on the edge, and the faces between them are a
-// slope the body does not have.  The boundary faces that lean away from the field -- their normal against its direction in their middle more than 12 degrees, or their middle off the surface -- name the nodes to look at.  The
-// neighbours of such a node on the surface say which planes meet there (their normals, the field's direction at them, in clusters of 40 degrees, one plane each; a node on a crease has no single normal and says nothing): the node
-// is moved to the point of the line where two of them meet that is nearest to it, or to the corner of three when that is within an element -- and put back on the surface along the field's own direction.  It stays where it
-// is when that point is not on the surface.  The nodes of the two faces beside an edge stand in turns along it, and only the nodes of one of the faces move (the same one all along the edge): a node does not move when a node
-// beside it that is of another plane has.  A move that turns a tetrahedron inside out, leaves one poorer than a mean ratio of 0.15, or makes the smallest dihedral angle round the node worse where it is below 10 degrees is taken
-// back.  A node on a plane the mesh is mirrored about stays, and none is put on one.
 size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     const double kPi = 3.14159265358979323846;
     const double cosCrease = std::cos(40.0 * kPi / 180.0);
     const double cosLean = std::cos(12.0 * kPi / 180.0);
-    // (H223: the limits of the pass can be tried without a build: FIELDES_TET_EDGE_ROUNDS (3), FIELDES_TET_EDGE_OTHER (1: a node is not moved when a node of the other face of its edge has been), FIELDES_TET_EDGE_FLOOR (0.15), FIELDES_TET_EDGE_SLIVER (10))
     auto envNumber = [](const char* name, double fallback) {
         const char* s = std::getenv(name);
         return s ? std::atof(s) : fallback;
     };
-    // (H223: FIELDES_TET_DEBUG_BOX="x0,y0,z0,x1,y1,z1": what happens to each node inside the box at every stage of this pass -- why a node of a row of leaning faces is left)
     double dbgBox[6] = {0, 0, 0, 0, 0, 0};
     bool dbgOn = false;
     if (const char* s = std::getenv("FIELDES_TET_DEBUG_BOX")) dbgOn = std::sscanf(s, "%lf,%lf,%lf,%lf,%lf,%lf", &dbgBox[0], &dbgBox[1], &dbgBox[2], &dbgBox[3], &dbgBox[4], &dbgBox[5]) == 6;
@@ -1051,16 +1009,12 @@ size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
             if (std::abs(p[pl.first] - pl.second) <= holdTol) return true;
         return false;
     };
-    // (H226, 2026-11-15: symmetry must not leave defects at the plane.  The nodes ON a plane the mesh is mirrored about were left out of the pass altogether, so a rim or an edge that crosses the plane -- the top of the
-    // large circle of the real bracket's face, at x = 0 -- had no node on it there, and the faces round the nearest plane node leaned: four leaning faces at each crossing.  A node on a plane now MOVES, but only within the
-    // plane: its coordinate across the plane is put back to the plane's own value, so the mirror image continues the mesh)
     auto pin = [&](size_t v, Vec3 x) {
         for (const auto& pl : opt.holdPlanes)
             if (std::abs(m.pos[v][pl.first] - pl.second) <= holdTol) x[pl.first] = pl.second;
         return x;
     };
     size_t movedTotal = 0;
-    // (H223, performance: the seconds of each phase of the rounds, printed with FIELDES_TET_DEBUG)
     const bool timingOn = std::getenv("FIELDES_TET_DEBUG") != nullptr;
     double secs[6] = {0, 0, 0, 0, 0, 0};
     auto stampAt = std::chrono::steady_clock::now();
@@ -1070,8 +1024,6 @@ size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
         secs[k] += std::chrono::duration<double>(now - stampAt).count();
         stampAt = now;
     };
-    // (H223, performance: the field is read again only where its inputs have changed since the round before.  The faces and their order are the same in every round of this pass, and a face whose middle and
-    // size are the same numbers as before has the same field: reading the field at every face in every round was most of the 2.6 s of the pass on the real bracket at 2 mm)
     std::vector<Vec3> cachedMids;
     std::vector<double> cachedScale;
     std::vector<FieldAt> cachedFaceField;
@@ -1155,7 +1107,6 @@ size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
         }
         lapSec(1);
         if (!anyLeaning) break;
-        // (H223, the user's teeth along the edges of the real bracket: why does the pass leave a node?  the counts of each round, printed with FIELDES_TET_DEBUG)
         size_t cLeaning = 0, cOther = 0, cClash = 0;
         for (size_t v = 0; v < nV; ++v) cLeaning += leaning[v] ? 1 : 0;
         // the nodes to look at: the leaning ones and their neighbours, with the direction of the field at each (the normal) and its strength
@@ -1233,17 +1184,10 @@ size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
         for (size_t vv = 0; vv < nV; ++vv)
         {
             if (inBox(m.pos[vv])) fprintf(stderr, "[dbg] round %d node %zu (%.2f %.2f %.2f): leaning %d, has a normal %d, held %d, strength %.2f of typical\n", round, vv, m.pos[vv][0], m.pos[vv][1], m.pos[vv][2], int(leaning[vv]), int(hasNormal[vv]), int(held(vv)), hasNormal[vv] ? strength[vv] / typical : 0.0);
-            // (H226 tried to let the nodes ON a plane of the mirror move within the plane: on the real bracket the mirror step then moved two plane vertices at the large circle 1 mm along the plane onto the wrong
-            // place and the mirror was refused in every variant; the nodes of the plane are left out of the pass as they were, and the four leaning faces at each crossing of a rim with the plane stay: an open
-            // issue of H226, not a limit)
             if (!leaning[vv] || !hasNormal[vv] || held(vv)) continue;
             const int v = int(vv);
             const Vec3 pv = m.pos[vv];
             const bool onFace = sure(v);
-            // (H223, 2026-11-15, the notch at the foot of the ring of the real bracket's arms, found with the debug box: the neighbours of a node on the shoulder face x = 42 were put into planes by their NORMALS alone, and the
-            // nodes of the neck's top (z 19.5 to 19.8) and those of the ring's top (z 18.3 to 18.8), a shoulder of 1.4 mm between them, have normals within a few degrees of each other: one plane was fitted through both, half way
-            // up the shoulder, and the node was moved to its meeting with the shoulder face, 0.55 mm below the true edge, where it stood in the way of the nodes that were right.  A neighbour now joins a plane only when it stands
-            // within half a mean edge length of that plane as well -- parallel faces a step apart are different planes)
             const double planeStep = 0.5 * length[vv];
             struct Cluster { Vec3 sum; Vec3 posSum; std::vector<int> members; };
             std::vector<Cluster> clusters;
@@ -1408,20 +1352,11 @@ size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
             if (ma != mb) return ma < mb;
             return a.v < b.v;
         });
-        // (H223, 2026-11-15, the notches along the straight edges of the real bracket, "ONE SIDE WAS NOT GOOD ENOUGH"; the debug box on the worst row of leaning faces of its left arm: seven nodes, each with its place on the edge
-        // found and on the surface, all seven moved together and all seven PUT BACK, in every round.  The moves were made all at once and a tetrahedron that turned inside out took back every moved node of it, so a row of nodes
-        // along an edge, each moved a different part of an element, could never move at all: about 480 nodes of the bracket at 2 mm were refused again and again, and the rounds after the third moved 30 nodes each and left
-        // 2,170 nodes in leaning faces.  Each move is now made ONE AT A TIME against the mesh as it is, and kept when every tetrahedron round the node is whole and not poorer than the floor (or than it was); when the node alone
-        // cannot go, the interior nodes round it go part of the way with it -- a smooth displacement, 0.5 of the step for the nodes of the first ring and 0.2 for the second, then 0.75 and 0.4 --, because a shift of a whole
-        // neighbourhood keeps every tetrahedron whole where the step of one node squeezes the ones under it.  Only then the node stays where it is.)
         auto isSurf = [&](int u) { return !nbrs[size_t(u)].empty(); };
         auto tryMove = [&](int v, const Vec3& x, bool& followed) -> bool {
             followed = false;
             const Vec3 old = m.pos[size_t(v)];
             const Vec3 step = x - old;
-            // (H223, performance: the first plan, the node alone, changes only the tetrahedra that have the node -- the others keep the numbers they had, and a tetrahedron that was whole is not refused for having them --, so
-            // they alone are looked at; the two rings of interior nodes and all the tetrahedra round them are looked up only when the node alone cannot go.  The rings were most of the 1.8 s that the moves of this pass took
-            // on the real bracket at 2 mm, and the node alone is what goes in nine moves of ten)
             {
                 const std::vector<int>& mine = nodeTets[size_t(v)];
                 std::vector<double> ratioBefore(mine.size()), dihedralBefore(mine.size());
@@ -1553,13 +1488,6 @@ size_t snapFeatures(TetMesh& m, const Tree& shape, const MeshOptions& opt)
     return movedTotal;
 }
 
-// H223 (the user, 2026-11-15, of the teeth along the edges of the real bracket: "THE EDGES ARE STILL NOT CLEAN"; the debug box on the foot row of the bracket at 2 mm, an inside corner of an L: body y <= 0 above z = -50, wider
-// below): the lattice leaves the nodes of such an edge in PAIRS across the corner -- a node on the wall 1 mm above the corner and a node on the shelf 1 mm out from it, none on the corner -- with a thin wedge of tetrahedra
-// between them, material that the body does not have.  snapFeatures finds the corner for every one of them and moves them there, and the move is taken back, because a tetrahedron of the wedge turns inside out (loosening the
-// quality limits changes nothing: it is inverted, not poor).  What an inside corner needs is that the wedge goes: the two nodes of a pair become ONE node on the corner, the edge between them collapsed with the corner as its
-// target.  A pair is a skin edge a-b whose two nodes each have a flat group of faces (the wall's and the shelf's, planes between 60 and 120 degrees apart), each node off the plane of the other, the two faces on the edge
-// neither on one plane nor on the other (a cut corner), the corner point on the field's surface and within 0.85 of the edge's length of both nodes; the collapse is made when the nodes that a and b have in common are the ones
-// round the edge (the link condition: no tetrahedra are pinched together) and every tetrahedron that is left has a volume and a mean ratio of at least 0.03.  Pairs that touch each other are done in different rounds (four)
 size_t collapseCorners(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     if (const char* s = std::getenv("FIELDES_TET_CORNERS")) if (std::atoi(s) == 0) return 0;
@@ -1756,15 +1684,6 @@ size_t collapseCorners(TetMesh& m, const Tree& shape, const MeshOptions& opt)
     return total;
 }
 
-// H223 (the user, 2026-11-15, of the edges of the real bracket: "ALL OF THEM ARE EDGE DEFECTS ... clearly not elements that would have tiny volume"; the debug box on the bite of the left arm's neck edge, a V-shaped dent of half an
-// element in an otherwise straight edge): on the shoulder face (the plane x = -42) a node stood 0.5 to 0.8 mm BELOW the edge between two nodes that were on the edge already, 1 mm from each.  Its place on the edge is found right
-// and is on the surface, and the move is refused, because the node would lie on the line between its two neighbours on the edge and a triangle of no area is what is left: the pass that moves nodes cannot help here, and the
-// faces round the node (it, the edge nodes beside it and the nodes of the top face) stay tilted, which is the bite.  What the place needs is that the node goes: the skin edge from it to a neighbour is COLLAPSED, the node
-// becomes its neighbour.  A node v of a face that leans away from the field (the test of snapFeatures: the normal against the field's direction in the middle of the face more than 12 degrees, or the middle off the surface
-// by more than 0.03 of the face's size) is collapsed into a neighbour u on the skin when (1) none of the faces that v has and u has not -- they now have u -- turns round (their normal against the old one), (2) none of them
-// leans any more, by the same test, (3) the nodes that v and u have in common are those round the edge between them (the link condition: no tetrahedra are pinched together), and (4) no tetrahedron that is left is inside out,
-// poorer than the floor of the edge pass (or than it was) or a sliver that is worse than it was.  Nodes of the edge pass that stand where they should are not touched: a collapse that would put the neighbour's faces off the
-// surface is refused by (2).  A node on a plane the mesh is mirrored about stays.  Four rounds; FIELDES_TET_BITES=0 turns the pass off
 size_t collapseBites(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     if (const char* s = std::getenv("FIELDES_TET_BITES")) if (std::atoi(s) == 0) return 0;
@@ -1930,13 +1849,6 @@ size_t collapseBites(TetMesh& m, const Tree& shape, const MeshOptions& opt)
     return total;
 }
 
-// H223 (the user, 2026-11-14: "I think the defects are less frequent, but more noticable ... because it is inconsistent it looks like sore thumb"; measured on the analysis mesh of the real bracket at 4 mm, the probe
-// skin_tail_probe.py): the worst triangles of the skin ALL touch a node of a crease (65 below 25 degrees, 61 of them with two crease nodes; 7 below 15 degrees, all on creases), and of the nodes on a crease with two crease
-// edges 15 % have two edges that differ by more than 1.5 (3 % by more than 2): the passes above put every node ON the crease, but where it stands ALONG it is whatever the lattice left, a node every 4 mm and then
-// 1 mm, and a triangle that holds the short piece is a sliver.  Netgen's surface optimizer spaces the points of an edge evenly; this does it on the chains of the skin: a node with exactly two crease neighbours (the
-// faces on the edge between them turn by more than 30 degrees) goes 0.6 of the way to the middle of the two, ALONG the crease -- on a straight edge that is the straight line, on the rim of a flat face (the
-// neighbours lie in the plane of its faces) it is the middle taken into that plane and put back on the rim by Newton steps on the field read a quarter of an element inside, as snapRims does --, and stays when no
-// tetrahedron round it is turned inside out or made poorer than 0.3 (or than it was).  A node on a crease between two curved faces, a corner and a node on a mirror plane stay.  Twelve rounds
 size_t smoothChains(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     const double kPi = 3.14159265358979323846;
@@ -2177,10 +2089,6 @@ size_t smoothChains(TetMesh& m, const Tree& shape, const MeshOptions& opt)
         {
             const Want& w = wanted[k];
             const size_t v = size_t(w.v);
-            // (H223, 2026-11-15, found by switching the passes off one at a time on the real bracket at 2 mm: with the spacing of the chains off the mirror holds, with it on four crease vertices stand 0.07 of an element off the
-            // surface and the part is meshed whole.  A node of a chain that bends gently -- the arc of a round offset of radius 8 mm with nodes 2 mm apart turns by 14 degrees at each node, inside the 37 degrees of "straight" --
-            // went 0.6 of the way to the middle of its neighbours, which for an arc lies INSIDE it by a few hundredths of a millimetre, and was not asked whether it ended on the surface, only the nodes that were put back by Newton
-            // steps were: in twelve rounds an arc shrank like a rubber band by 0.14 mm.  Every node, straight or not, is moved only when it ends ON the surface)
             if (std::abs(double(endValue[k])) >= 0.01 * w.length) continue;
             const double travel = (current[k] - m.pos[v]).norm();
             if (travel < 1e-4 * w.length || travel > w.limit || onPlane(current[k])) continue;
@@ -2206,12 +2114,6 @@ size_t smoothChains(TetMesh& m, const Tree& shape, const MeshOptions& opt)
     return movedTotal;
 }
 
-// H223 (the user, 2026-11-14, of the surface triangles of mesh_surface_tri on the real bracket: "LIKE LOOK AT THIS SHIT", "THAT IS HOW SALOME MESHES TETS IN YOUR VIEW OR WHAT"): the SKIN made regular.  The nodes of the
-// surface stand on the true surface after the passes above, but the triangles between them are whatever the lattice cut left: neighbours of 2 mm and 9 mm at an element size of 6 mm, long thin ones along a bore.  Netgen
-// lays near-equilateral triangles on the surface first and then runs its surface optimizer (MeshOptimize2d: smoothing of the nodes in the tangent plane of the surface, put back on it); this is that smoothing on the skin of
-// the lattice mesh: every node of the surface whose faces all turn the same way (the normals of its faces within 18 degrees of their mean -- a node on an edge, a rim or a crease is left where the passes above put it)
-// goes half way to the middle of its neighbours on the surface, along the surface (the step taken across the normal only), and is put back on the surface by Newton steps on the field.  A move that turns a tetrahedron
-// inside out, leaves one poorer than 0.85 of what the node had (never asked to be better than 0.5), or turns a face of the skin more than 35 degrees is taken back, nodes on a plane the mesh is mirrored about stay.  Six rounds.
 size_t smoothSurface(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     const double kPi = 3.14159265358979323846;
@@ -2252,9 +2154,6 @@ size_t smoothSurface(TetMesh& m, const Tree& shape, const MeshOptions& opt)
                 nodeFaces[size_t(a)].push_back(int(i));
             }
         }
-        // THE COST (measured 2026-11-15 on the real bracket at 2 mm, the imported part's slow field: the analysis took 11 s on the build before this pass, 30 s with it and 42 s with the chain pass as well --
-        // every node of the skin was moved by Newton steps on the field, 2 million evaluations a round): only where there is something to make regular -- a node with a triangle whose smallest angle is under 35
-        // degrees, or whose edges differ by more than 1.45 -- is looked at; a node in the middle of even triangles stays
         std::vector<char> poor(nV, 0);
         {
             std::vector<double> longest(nV, 0.0), shortest(nV, 1e300);
@@ -2378,13 +2277,6 @@ size_t smoothSurface(TetMesh& m, const Tree& shape, const MeshOptions& opt)
     return movedTotal;
 }
 
-// H223 (2026-11-15, found by the NAFEMS LE1 benchmark of validation/: at the element sizes 85, 60 and 55 mm of nine the stress at the tip of the hole read 14 to 29 % high, and the mesh was fine by every number of quality -- it had NO NODE AT THE
-// CORNER where the wall of the hole, the plane of symmetry and a face of the plate meet; the two edges that end there stopped 35 mm short of it, half an element, and the faces cut across the corner; at 80 mm a node sat on the corner and the stress was right).
-// The lattice stage puts a vertex on a corner only when a lattice vertex is within a fraction of an element of it, and the edge pass moves a node onto the LINE of two planes, never along it, so a node that stands on an edge at the
-// END of its chain stays where it is and the corner beyond it is left off the mesh.  A node of the skin whose faces make two groups of normals more than 40 degrees apart lies on an edge; when its neighbours on that edge are on one side
-// of it only, it is the end of a chain, and the line of the edge is followed beyond it in steps of a twentieth of an element out to one element: where the field changes side is the corner (the surface closes the edge there).  The node is
-// moved to it when every tetrahedron round it stays whole and not poorer than the floor (or than it was) and no face of the skin turns round, and when no node is there already; the nearest chain end goes first, so that of the two edges
-// that end in one corner only the one node moves.  A node on a plane the mesh is mirrored about stays, and none is put on one.  The corner is a point of the field's own surface, found by halving, not a guess
 size_t captureCorners(TetMesh& m, const Tree& shape, const MeshOptions& opt)
 {
     const double kPi = 3.14159265358979323846;
@@ -2679,7 +2571,6 @@ void snapSurface(TetMesh& mesh, const Tree& shape, const MeshOptions& options)
     mesh.bitesCollapsed = 0;
     if (!options.edges && !options.rims && !options.smooth) return;
     EvalScope evaluators(shape);                  // (the evaluators of the shape are made once for all the calls of the passes below)
-    // (H223, performance: the seconds of each pass, printed with FIELDES_TET_DEBUG -- the passes of the surface were 6.7 s of the 15.6 s of the half mesh of the real bracket at 2 mm)
     const bool timing = std::getenv("FIELDES_TET_DEBUG") != nullptr;
     auto clockMark = std::chrono::steady_clock::now();
     auto lapTo = [&](const char* name) {
@@ -2715,12 +2606,6 @@ void snapSurface(TetMesh& mesh, const Tree& shape, const MeshOptions& options)
     lapTo("skin smoothed");
 }
 
-// H193 (the user: "make it recoginze features properly"; measured 2026-11-14: a shell box with walls of 1.2 mm is refused at the default element size, a plate 1.5 mm thick holds 48 % of its volume, a tube with a
-// wall of 1 mm 1 %): the lattice vertices NEAR THE SURFACE, for a look at how thick the material is there.  A wall thinner than the lattice is lost or half filled and says nothing: the plate of 1.5 mm held 41 % of its
-// volume at spacings of 2.5 and 1.9 mm and all of it from 1.5 mm, the tube with a wall of 1 mm 58 % at 1.0 mm and all of it from 0.8 -- so it is the thickness of the walls against the spacing that decides, and it is
-// measured where the surface is: a vertex whose value is under `reach` of the spacing, either side (the field taken as a distance: a vertex that near has the surface within it, and a wall that lies between planes
-// of the lattice still has some vertex that near).  Netgen restricts the size by the distance across a thin part (stlgeom, RestrictHChartDistOneChart) so that a thin part is never dropped; here the size is the choice
-// (meshing.py thin_size), and this says where to look
 bool probeSurface(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector3d& hi, double h, double reach, size_t maxReturn, bool fit, SurfaceProbe& out, std::string& error)
 {
     out = SurfaceProbe();
@@ -2785,10 +2670,6 @@ bool meshShape(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector
         error = "the element size must be positive";
         return false;
     }
-    // H226 (the user, 2026-11-16: "I meshed the bracket myself from a file and the mesh is just not symmetrical, despite the part being symmetrical"; "THAT APPLIES FOR ALL MESHING CORRECT? YOU ARE NOT JUST HARD CODING IT IN TO TET4
-    // LIKE YOU HARD CODED IT IN TO THE ANALYSIS AUTO MESH"): the symmetry is decided here, in the one function that every tetrahedral mesh passes through, and not by each caller: a part that is symmetric about a plane
-    // through the middle of its region (opt.mirrorAxes: the argument symmetry of the meshing and analysis functions, on by default, 0 turns it off) is meshed on one side of it and mirrored, see meshShapeMirrored.  The half
-    // mesh itself has holdPlanes and is never mirrored again
     if (opt.mirrorAxes != 0 && opt.holdPlanes.empty())
     {
         const auto planes = findMeshMirrors(shape, lo, hi, h, opt.mirrorAxes);
@@ -2801,7 +2682,6 @@ bool meshShape(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector
     h = std::cbrt(L.hv.x() * L.hv.y() * L.hv.z());          // (the size that the tolerances and the lengths of the rest of the meshing are measured in)
     out.h = h;
 
-    // (H226, performance: where the seconds of a mesh go, printed with FIELDES_TET_DEBUG: the field at the lattice, the cut and the numbering, the passes of the surface, the mender, the spacing along the edges)
     const auto clock0 = std::chrono::steady_clock::now();
     auto lap = [&](std::chrono::steady_clock::time_point& since) {
         const auto now = std::chrono::steady_clock::now();
@@ -3041,11 +2921,6 @@ bool meshShape(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector
                 pairB.push_back(eb);
             }
         }
-        // THE CURVE GUARD (H223, found by the validation of a wire two elements across, 2026-11-15: its volume was 6.9 % short and its modes 3 to 4 % low; with the features off 2.2 % and exact).  A curved
-        // surface of a radius near the element size turns by more than featureAngle over the 0.75 h round a vertex, and was taken for a crease: the vertex went to the point of the tangent planes and was
-        // put back on the surface, which pulls the nodes of a round part together.  A crease and a curve differ in what lies BETWEEN the two crossings whose normals differ most: on a crease the surface
-        // at their middle is one of the two faces (its normal is one of the two), on a curve it is between them (its normal is near their bisector).  Such a vertex is left where it is.
-        // FIELDES_TET_CURVE=0 turns it off
         if (!cand.empty() && !(std::getenv("FIELDES_TET_CURVE") && std::atoi(std::getenv("FIELDES_TET_CURVE")) == 0))
         {
             const double d = 1e-3 * h;
@@ -3359,10 +3234,6 @@ bool meshShape(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector
     }
     std::vector<Tet4>().swap(outT);
 
-    // The edges and corners of the body that the lattice cut across put back, then the nodes on the rim of a flat face put on it (H223: see snapFeatures and snapRims: the order of mesh_tet4's python), before the mending,
-    // which keeps them where they are on the surface
-    // (H223, measured on the real bracket at 2 mm: with the mender off the spacing of the nodes along the edges costs 5 s, with it on 28 s -- the mender works that much longer on a mesh whose edge nodes were moved before it:
-    // the spacing is done after the mender, as the last step, where the tetrahedra it leaves are the ones that count)
     const double secondsCut = lap(clockMark);
     {
         MeshOptions early = opt;
@@ -3383,8 +3254,6 @@ bool meshShape(const Tree& shape, const Eigen::Vector3d& lo, const Eigen::Vector
         mo.holdTolerance = 2e-3 * out.h;          // (the tolerance meshShapeMirrored puts the nodes on a plane exactly with)
         mo.surfaceTolerance = opt.surfaceTolerance;
         mo.poor = opt.menderPoor;
-        // (H225, experiments without a build: the strength of the mender -- the rounds of its sequence, the sweeps of its smoothing, the mean ratio under which a tetrahedron is poor.  Measured on the real bracket
-        // at 3 mm, the rounds and the sweeps change nothing -- the sequence has settled after two -- and the poor threshold is the one that does)
         if (const char* f = std::getenv("FIELDES_TET_MEND_ROUNDS")) mo.rounds = std::atoi(f);
         if (const char* f = std::getenv("FIELDES_TET_MEND_SWEEPS")) mo.smoothSweeps = std::atoi(f);
         if (const char* f = std::getenv("FIELDES_TET_MEND_POOR")) mo.poor = std::atof(f);
@@ -3436,9 +3305,6 @@ void finalizeMesh(TetMesh& mesh)
 
     if (mesh.pos.size() < (size_t(1) << 21))
     {
-        // (H223, performance: the same boundary, found by sorting the faces by one number -- the three nodes packed into 63 bits -- in records of 16 bytes instead of 20 bytes with a triple that is compared a number
-        // at a time; finalizeMesh is called a dozen times for a mesh of the real bracket and its sort was the greater part of each call.  The packed number sorts as the sorted triple does, so the faces come out in
-        // the same order)
         struct Packed { uint64_t key; int tet; int local; };
         std::vector<Packed> packed;
         packed.reserve(mesh.tets.size() * 4);
@@ -3524,18 +3390,8 @@ void finalizeMesh(TetMesh& mesh)
     }
 }
 
-// H226 (the user, 2026-11-15, three times in an hour: "IF IT LOOKS SYMMETRIC IT IS SYMMETRIC"; "THAT CAN BE CHECKED ON THE FIELD"; "TO TEST ACCURACY OF FUCKING SYMMETRY YOU CAN JUST OVERLAP THE MIRRORS MAKE AN INVERSE INTERSECTION AND THEN MEASURE THE
-// VOLUME"; "THIS IS A FIELD PROGRAM USE THE FUCKING FAST FIELDS"): whether the part is symmetric about a plane is a question to the field and is answered with the field, before anything is meshed.  The part and its mirror image (the same field with one
-// coordinate flipped about the plane) are overlapped and the region where they DIFFER is made as a field of its own -- inside the one and outside the other, both ways: min(max(f, -g), max(-f, g)) with g the mirrored f.  That region is empty
-// for a symmetric part.  Interval arithmetic (the kernel's own evaluator, the one that meshing and rendering use) looks for it: a box over which the field is provably positive has none of it and is dropped, a box over which it is provably
-// negative is entirely in it and its volume is added up, and the rest are halved down to half an element.  The plane holds when the volume of what is provably different is under half the volume of a cube of one element: a difference of the
-// size of the mesh itself is the least that can be seen on it.  No mesh is looked at; the boxes that the interval test cannot decide at half an element are judged by the field at their centres (below)
 static bool fieldSymmetric(const Tree& shape, const Vec3& lo, const Vec3& hi, int axis, double at, double h)
 {
-    // THE QUICK LOOK FIRST (H228, measured 2026-11-15 in the window: the flow around an optimised body, whose field is a level set read from a mesh, took 3 s to 7.5 s per axis and 11 s per mesh in the interval search below, eight
-    // meshes after every flow optimisation -- 90 s of the 108 s that the real drag takes): a part that is not symmetric shows it at a few thousand points.  The field is read at 20,000 points of the region (a low-discrepancy sequence) and at
-    // their mirror images; where the one is inside by more than a tenth of an element and the other outside by as much the plane is not a plane of symmetry, whatever the interval search would find: a symmetric part has the same value at
-    // both, so it never shows such a point, and it goes on to the proof below as before.  Three such points are enough (a lone one may be a thin feature between two samples); a part the look condemns is meshed whole, which is always right
     {
         const size_t count = 20000;
         std::vector<Eigen::Vector3f> pts, mirrored;
@@ -3577,10 +3433,6 @@ static bool fieldSymmetric(const Tree& shape, const Vec3& lo, const Vec3& hi, in
     double different = 0.0;
     size_t evals = 0;
     const size_t budget = 600000;
-    // (the boxes that stay UNDECIDED at half an element -- the interval test can prove neither that they are free of the difference nor that they are in it -- are not dropped: a difference thinner than a box, such as a cylinder 0.5 mm
-    // off the plane in elements of 1.8 mm, lies in none of the boxes that are provably different, and the DFG cylinder case was mirrored about it (a drag 24 % too low, found 2026-11-15 by the validation run in the window).  Their centres
-    // are looked at: the field of the part against the field of its mirror image, and a box whose two values differ by more than 0.4 of an element counts as different.  A part that is symmetric has the same value at both; the
-    // volume that is counted is added to the volume of what is provably different)
     std::vector<Eigen::Vector3f> centres;
     std::vector<double> centreVolumes;
     bool tooMany = false;
@@ -3642,12 +3494,6 @@ static bool fieldSymmetric(const Tree& shape, const Vec3& lo, const Vec3& hi, in
     return true;
 }
 
-// Where the surface meets the plane at a SHALLOW angle the half body has a thin wedge along the plane, which no half mesh follows well (the shaft stand at 6.3 mm: 54 plane vertices 0.8 of an element off the surface).  That is a property of the
-// field and is read on it, before anything is meshed: the plane's own section is read on a grid of half an element, and where the surface is within one and a quarter elements of a point of it the direction of the surface is asked for;
-// when it is within 40 degrees of the plane at three points or more, the plane is not used -- the part is meshed whole, once.  A surface that crosses the plane at a right angle (a rim, a wall) has a normal across the plane's.
-// (KNOWN ISSUE, measured on the shaft stand at 6.3 mm: the 54 plane vertices that no crossing could be found for lie 0.80 of an element from a surface that runs PARALLEL to the plane, a wall of 0.8 element beside it, not at a
-// shallow angle across it: the limit is three quarters of an element, so the mirrored mesh is accepted with them off the surface and its largest stress is 2.1 where the whole part's is 0.96.  A wider limit (1.5 and 1.25 elements) was
-// written and not built; it is parked by the user's order of 2026-11-15, see KNOWN_ISSUES.md)
 static size_t shallowContacts(const Tree& shape, const Vec3& lo, const Vec3& hi, int axis, double at, double h)
 {
     const int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
@@ -3710,7 +3556,7 @@ std::vector<MeshMirror> findMeshMirrors(const Tree& shape, const Eigen::Vector3d
     if (!(size.minCoeff() > 0)) return found;
     for (int axis = 0; axis < 3; ++axis)
     {
-        if (((axes >> axis) & 1) == 0) continue;          // (H226: an axis the user left out: no look at it)
+        if (((axes >> axis) & 1) == 0) continue;
         const double at = 0.5 * (lo[axis] + hi[axis]);
         bool same = fieldSymmetric(shape, lo, hi, axis, at, h);
         if (stopped()) return found;
@@ -3857,8 +3703,6 @@ bool meshShapeMirrored(const Tree& shape, const Eigen::Vector3d& lo, const Eigen
                     Vec3 g;
                     for (int ax = 0; ax < 3; ++ax) g[ax] = (double(vals[7 * a + size_t(2 + 2 * ax)]) - double(vals[7 * a + size_t(1 + 2 * ax)])) / (2 * dd);
                     const double gn = g.norm();
-                    // (a thousandth of an element: the vertices of the plane that are not ON the surface are put on it exactly.  H226 tried to leave those within a third and then two thirds of the tolerance alone: it made
-                    // the two vertices at the top and the bottom of the large circle of the real bracket's face -- 0.98 mm off the surface, not 0.05 -- stay, and the mirror was refused; the original number is back)
                     if (gn > 1e-12 && std::abs(double(vals[7 * a])) / gn <= 1e-3 * h) ++onSurface;
                     else todo.push_back(a);
                 }
@@ -3957,9 +3801,6 @@ bool meshShapeMirrored(const Tree& shape, const Eigen::Vector3d& lo, const Eigen
                     ++found;
                 }
             }
-            // (H226, 2026-11-15: a vertex that was moved along its plane onto the surface can turn a tetrahedron round it inside out -- eight tetrahedra at the bottom of the large circle of the real bracket's face, where the passes had
-            // put the nodes of the plane at the rim already and this step moved them again by up to 0.7 of an element: the whole mirror was refused for it.  The move is taken back half way, a quarter of the way, then
-            // altogether, as soon as every tetrahedron round the vertex has a volume)
             size_t shortened = 0, undone = 0;
             {
                 std::vector<int> moverOf(cur.pos.size(), -1);
@@ -3988,11 +3829,6 @@ bool meshShapeMirrored(const Tree& shape, const Eigen::Vector3d& lo, const Eigen
                     if (valid(a)) continue;
                     const size_t v = movers[a].v;
                     const Vec3 end = cur.pos[v], start = movers[a].start;
-                    // (taken back altogether, not half way: a vertex half way to the surface is as far from it as the move was long, where at its start it was nearer than the tolerance -- measured on the bracket:
-                    // two wall vertices at the large circle stood 0.05 mm off the surface, the move went 1 mm along the plane, was shortened to half and left them 0.49 mm off)
-                    // (H226, the user, 2026-11-15: "WHAT DO YOU MEAN CANNOT BE PLACED?? WHAT IS STOPPING IT?": the vertex was moved alone and the move taken back when a tetrahedron beside it turned inside out, where the edge pass of the same mesher
-                    // moves a node together with the nodes round it.  It goes with them here: the full move, three quarters of it and half of it, each with the nodes round the vertex that stand in no plane and on no surface going half as far, and the largest
-                    // one that leaves every tetrahedron that holds the vertex or one of them whole and not poorer than 0.1 is kept; the move is taken back only when none does)
                     bool fixedIt = false;
                     const Vec3 delta = end - start;
                     std::vector<int> followers;
@@ -4052,10 +3888,6 @@ bool meshShapeMirrored(const Tree& shape, const Eigen::Vector3d& lo, const Eigen
             if (debug) fprintf(stderr, "[tetmesh] mirror: %zu vertices on a plane belong to the surface: %zu on it already, %zu moved onto it (farthest %.3f h), %zu with no crossing within an element; %zu moves made with the nodes round the vertex following and %zu undone for a tetrahedron without a volume\n",
                                movers.size(), onSurface, found, farthest / h, lost, shortened, undone);
         }
-        // (H226, the user, 2026-11-15: "NO NEED TO MESH SOMETHING AND THEN THROW AWAY THE MESH AND THEN RERUN THE MESH".  The mirrored mesh used to be checked against the surface and, when one node stood off it by more than the tolerance, thrown away and
-        // the whole part meshed again; the symmetry is decided on the field now (findMeshMirrors) and nothing is checked on a mesh.  What is left to do on the half is to REPAIR it: a node of its boundary, not on a plane, that stands
-        // farther from the surface than the tolerance of the whole mesher is put on the surface by Newton steps on the field -- when the move is not longer than an element and every tetrahedron round the node stays whole and
-        // not poorer than 0.05 -- before the half is copied, so that its image is right as well.  The plane vertices that could not be put on the surface above stay, and the debug output says how many)
         {
             auto onAPlane = [&](const Vec3& p) {
                 for (const auto& q : use)
@@ -4191,7 +4023,6 @@ bool meshShapeMirrored(const Tree& shape, const Eigen::Vector3d& lo, const Eigen
             cur.featuresReverted *= 2;
         }
         {
-            // (H226: the refusal said nothing, so that a mirror that failed for a tetrahedron without a volume looked like one that failed for nothing at all: the count and the first place are printed)
             size_t noVolume = 0;
             Vec3 first = Vec3::Zero();
             for (const auto& t : cur.tets)

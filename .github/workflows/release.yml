@@ -1,16 +1,23 @@
-# Builds the Linux packages on GitHub's machines.
+# Builds the release packages on GitHub's machines: Linux and Windows.
 #
 # Linux is built on Ubuntu 22.04 on purpose: a program asks for a C library as new as the one it was built with, and the oldest common one is the one
 # that opens on the most systems.  The package carries Qt, Python and every other library with it, so it opens with nothing installed -- the last step
 # starts it in a bare Ubuntu with only a virtual display to prove it.
+# GitHub retires its Ubuntu 22.04 runners on 17 April 2027 (actions/runner-images issue 14254): a release after that needs another way to build against
+# the old C library, such as a 22.04 container on a newer runner.
 #
-# It runs when started by hand (Actions -> Release builds -> Run workflow) and when a tag such as v1.2.1 is pushed; each package is an artifact of the run.
+# Windows is built with the scripts of the repository (scripts/build-windows.ps1, installer/build-installer.ps1).  The first run compiles Qt and the
+# other libraries and takes hours; they are kept for the next run.  Its packages are not started here: a runner has no graphics driver.
+#
+# It runs when started by hand (Actions -> Release builds -> Run workflow) and when a version tag is pushed (v1.4.0; a fork uses a tag of its own with a
+# prefix, such as fieldev-v1.0.0, because it inherits these tags); each package is an artifact of the run.  The steps name no program: they take the
+# name from the files the build made, so that a fork with another name runs them unchanged.
 name: Release builds
 
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    tags: ['v*', 'fieldev-v*']
 
 jobs:
   linux:
@@ -27,32 +34,133 @@ jobs:
       - name: Build and package
         run: bash scripts/build-linux.sh --package
 
+      # The solved problems of the guided tour are not in git (a file is made for one version of the solvers).  Where the repository has the script that makes them, the program that was just packaged solves them
+      # here, under a virtual display, and the packages are made again with them in.  A failure leaves the packages without them: the tour then solves each of those steps when it is first shown.
+      - name: Solve the guided tour's problems
+        id: seeds
+        if: hashFiles('scripts/make-seed-cache.ps1') != ''
+        continue-on-error: true
+        timeout-minutes: 150
+        run: |
+          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 libegl1 fontconfig
+          OUT=$(ls -d "$HOME"/*-linux | head -1)
+          xvfb-run -a -s "-screen 0 1920x1080x24" pwsh -NoProfile -File scripts/make-seed-cache.ps1 -Exe "$OUT/$(basename "$OUT" -linux)" -MinutesCap 100
+
+      - name: Package again, with the solved problems
+        if: steps.seeds.outcome == 'success'
+        run: bash scripts/build-linux.sh --package
+
+      - uses: actions/upload-artifact@v4
+        if: steps.seeds.outcome == 'success'
+        with:
+          name: seed-cache
+          path: seed-cache
+
       - name: Start it in a bare Ubuntu (nothing installed but a virtual display)
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:22.04 bash -c '
             set -e
             apt-get update -qq
             apt-get install -y -qq xvfb libgl1-mesa-dri libglx-mesa0 libegl1 fontconfig >/dev/null
-            mkdir /t && tar -xzf /dist/FielDes-*-linux-x64.tar.gz -C /t
-            cd /t/FielDes-linux
+            mkdir /t && tar -xzf /dist/*-linux-x64.tar.gz -C /t
+            cd /t/*-linux
+            NAME=$(basename "$PWD" -linux)
             printf "wait 3000\nquit\n" > /tmp/auto.txt
-            FIELDES_AUTOMATION=/tmp/auto.txt timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" ./FielDes 2>&1 | tee /tmp/out.txt
+            FIELDES_AUTOMATION=/tmp/auto.txt timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" "./$NAME" 2>&1 | tee /tmp/out.txt
             grep -q "automation" /tmp/out.txt'
 
       - name: The installer, in a bare Ubuntu
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:22.04 bash -c '
             set -e
-            sh /dist/FielDes-*-linux-x64-installer.run --prefix /opt/fieldes-test
-            test -x /opt/fieldes-test/FielDes
-            test -f "$HOME/.local/share/applications/fieldes.desktop"
-            /opt/fieldes-test/uninstall.sh
-            test ! -e /opt/fieldes-test'
+            RUN=$(basename /dist/*-linux-x64-installer.run)
+            NAME=${RUN%%-*}
+            LOW=$(echo "$NAME" | tr "[:upper:]" "[:lower:]")
+            sh "/dist/$RUN" --prefix /opt/installed
+            test -x "/opt/installed/$NAME"
+            test -f "$HOME/.local/share/applications/$LOW.desktop"
+            /opt/installed/uninstall.sh
+            test ! -e /opt/installed'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FielDes-linux-x64
+          name: linux-x64
           path: |
-            dist/FielDes-*-linux-x64.tar.gz
-            dist/FielDes-*-linux-x64-installer.run
-            dist/FielDes_*_amd64.deb
+            dist/*-linux-x64.tar.gz
+            dist/*-linux-x64-installer.run
+            dist/*_amd64.deb
+
+  windows:
+    needs: linux                        # (for the tour's solved problems: a runner of Windows has no graphics driver to open the program with)
+    if: ${{ !cancelled() }}
+    runs-on: windows-2022
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg-cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The guided tour's problems, solved by the Linux job
+        if: hashFiles('scripts/make-seed-cache.ps1') != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: seed-cache
+          path: seed-cache
+
+      - name: The libraries built last time
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-x64-windows-${{ github.run_id }}
+          restore-keys: vcpkg-x64-windows-
+
+      # The runner's vcpkg has the newest libraries, a newer Python among them than the programs were tried with.  It is set back to the last state with Python 3.13 (the commit before
+      # "python3 Update to 3.14.7" of 22 September 2026): the versions the releases are developed and tried with (Qt 5.15.19, Python 3.13.15).  Move it when the development machine's vcpkg moves.
+      - name: The versions of the libraries the program was tried with
+        shell: powershell
+        run: |
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --quiet origin
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout --quiet f64c6cfdc73fee2ac58dfbc7009080ff9979d7b1~1
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Build the libraries and the program, make the portable folder
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          .\scripts\build-windows.ps1 -Vcpkg $env:VCPKG_INSTALLATION_ROOT -InstallDeps -Package
+
+      - name: Keep the built libraries, also when a step failed
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-x64-windows-${{ github.run_id }}
+
+      - name: The installer and the portable zip
+        shell: powershell
+        run: .\installer\build-installer.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/*-windows-x64-setup.exe
+            dist/*-windows-x64.zip
+
+  # For a version tag, the packages of both systems as the files of a DRAFT release: nobody but the maintainers sees it until it is published by hand (its text is written then).
+  release:
+    needs: [linux, windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-x64'
+          path: packages
+          merge-multiple: true
+      - name: A draft release with the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" packages/* --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "" --repo "$GITHUB_REPOSITORY"

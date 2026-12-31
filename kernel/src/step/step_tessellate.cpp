@@ -2,7 +2,7 @@
 libfive: a CAD kernel for modeling with implicit functions
 
 Direct B-rep tessellation, replacing dual-contouring for STEP-imported
-solids. Confirmed this session (2026-09-23): wrapping the raw trimmed
+solids. Wrapping the raw trimmed
 B-rep as a live Oracle and letting libfive's octree/dual-contouring
 rediscover its topology through blind spatial sampling produces severe,
 resolution-INDEPENDENT fragmentation (going from resolution 80 to 5000
@@ -10,7 +10,7 @@ made a real hinge part's fragment count go from 7 to 151, not better --
 confirming this isn't an under-sampling artifact but a structural
 mismatch between "voxel rediscovery" and a format that already hands us
 exact topology). A from-scratch two-stage alternative (also confirmed
-this session, via the old pre-rewrite build, which used plain nearest-
+with the earlier build, which used plain nearest-
 face evaluation with zero winding-number machinery and still meshed a
 602-face table top as one single connected piece where the newer
 winding-number-based Oracle fragmented it into a dozen pieces): STEP
@@ -46,6 +46,7 @@ You can obtain one at http://mozilla.org/MPL/2.0/.
 */
 #include "libfive/step/step_tessellate.hpp"
 #include "libfive/step/step_bspline.hpp"
+#include "libfive/run_progress.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -492,15 +493,6 @@ struct VertexDedup
 
     static std::array<int64_t, 3> key(const Vec3& p)
     {
-        // CONFIRMED (2026-09-23): loosening this to 1e5 (~10 micron
-        // buckets) to test whether the hinge part's defects were
-        // independently-computed "same" points landing a few microns
-        // apart made almost no difference (707->704 unmatched edges) --
-        // ruled out; the edge cache's hits==misses symmetry separately
-        // confirmed shared boundaries really do get bit-identical
-        // points. 1e7 (~100nm) keeps a little margin for incidental
-        // floating-point noise without approaching the smallest real
-        // feature here (0.3mm fillets).
         constexpr double kScale = 1e7;
         return {static_cast<int64_t>(std::llround(p.x() * kScale)),
                 static_cast<int64_t>(std::llround(p.y() * kScale)),
@@ -956,6 +948,34 @@ void refineFreeform(const BSplinePatch& patch, const Eigen::Vector2d& scale, siz
                      faceIdx, outlineCount, rounds, pts.size(), tris.size());
 }
 
+void wholeSurfaceTriangles(const Surface& s, std::vector<Vec3>& pts, std::vector<std::array<int, 3>>& tris)
+{
+    const bool ball = s.kind == SurfaceKind::Sphere;
+    const int n = g_turnSamples;                        // round the axis
+    const int m = ball ? std::max(4, n / 2) : n;        // pole to pole, or round the tube
+    const int rows = ball ? m - 1 : m;                  // rows of n points (a ball's poles are not rows)
+    for (int j = 0; j < rows; j++) {
+        const double v = ball ? -M_PI / 2 + M_PI * double(j + 1) / double(m) : 2 * M_PI * double(j) / double(m);
+        for (int i = 0; i < n; i++) pts.push_back(s.evalParam(2 * M_PI * double(i) / double(n), v));
+    }
+    auto at = [&](int i, int j) { return (j % rows) * n + (i % n); };
+    const int bands = ball ? rows - 1 : rows;
+    for (int j = 0; j < bands; j++)
+        for (int i = 0; i < n; i++) {
+            tris.push_back({at(i, j), at(i + 1, j), at(i + 1, j + 1)});
+            tris.push_back({at(i, j), at(i + 1, j + 1), at(i, j + 1)});
+        }
+    if (!ball) return;
+    const int south = int(pts.size());
+    pts.push_back(s.evalParam(0, -M_PI / 2));
+    const int north = int(pts.size());
+    pts.push_back(s.evalParam(0, M_PI / 2));
+    for (int i = 0; i < n; i++) {
+        tris.push_back({south, at(i + 1, 0), at(i, 0)});
+        tris.push_back({north, at(i, rows - 1), at(i + 1, rows - 1)});
+    }
+}
+
 }  // namespace
 
 TessMesh tessellateSolid(const Solid& solid, int turnSamples, int threads)
@@ -965,7 +985,7 @@ TessMesh tessellateSolid(const Solid& solid, int turnSamples, int threads)
     {
         Vec3 lo = Vec3::Constant(1e300), hi = Vec3::Constant(-1e300);
         for (const Face& f : solid.faces) {
-            if (f.loops.empty()) continue;
+            if (f.loops.empty() && !f.wholeSurface) continue;
             lo = lo.cwiseMin(f.boundMin);
             hi = hi.cwiseMax(f.boundMax);
         }
@@ -1041,7 +1061,15 @@ TessMesh tessellateSolid(const Solid& solid, int turnSamples, int threads)
 
     for (size_t faceIdx = 0; faceIdx < solid.faces.size(); faceIdx++) {
         const Face& face = solid.faces[faceIdx];
-        if (face.loops.empty()) continue;
+        if (face.loops.empty() && !face.wholeSurface) continue;
+        if (run_progress::cancelFlag().load()) return TessMesh();
+        if (face.loops.empty()) {
+            std::vector<Vec3> pts;
+            std::vector<std::array<int, 3>> tris;
+            wholeSurfaceTriangles(face.surface, pts, tris);
+            emitFace(face, faceIdx, nullptr, pts, tris);
+            continue;
+        }
         // (a free-form face's own patch: fast evaluation with derivatives, and a robust projection)
         const BSplinePatch* patch = (face.surface.kind == SurfaceKind::BSpline && face.patch && face.patch->ok())
                                         ? face.patch.get() : nullptr;
@@ -1871,7 +1899,7 @@ TessMesh tessellateSolid(const Solid& solid, int turnSamples, int threads)
         auto work = [&]() {
             g_turnSamples = turn;           // (thread_local: each thread has its own)
             g_tolAbs = tolAbs;
-            for (size_t q; (q = next.fetch_add(1)) < deferred.size();) {
+            for (size_t q; !run_progress::cancelFlag().load() && (q = next.fetch_add(1)) < deferred.size();) {
                 Deferred& d = deferred[q];
                 refineFreeform(*d.patch, d.scale, d.pts0, d.noise, d.outlineEdges, d.pts, d.raw, d.tris, turn, d.faceIdx);
                 d.folds = d.pts.size() > d.pts0 && runsTwice(d.pts, d.tris);
@@ -1883,6 +1911,7 @@ TessMesh tessellateSolid(const Solid& solid, int turnSamples, int threads)
         for (size_t t = 1; t < nThreads; t++) pool.emplace_back(work);
         work();
         for (auto& th : pool) th.join();
+        if (run_progress::cancelFlag().load()) return TessMesh();
 
         for (Deferred& d : deferred) {
             if (std::getenv("FIELDES_TESS_QUALITY")) {
@@ -1923,13 +1952,6 @@ TessMesh tessellateSolid(const Solid& solid, int turnSamples, int threads)
 }  // namespace step
 }  // namespace libfive
 
-// TEMP DEBUG (2026-09-23): direct entry point for validating
-// tessellateSolid() from Python before the mesh-based winding-number
-// oracle (stage 2) exists to wrap it properly. Writes solid `solidIdx`
-// of the STEP file at `path` to an OBJ file at `outPath`. Returns 1 on
-// success, 0 on failure (bad path/index). Remove once step_oracle.cpp
-// wraps this mesh directly and nothing needs to reach it from outside
-// the library anymore.
 extern "C" int libfive_step_debug_tessellate(const char* path, int solidIdx, const char* outPath)
 {
     using namespace libfive::step;
@@ -1969,14 +1991,6 @@ extern "C" int libfive_step_debug_tessellate(const char* path, int solidIdx, con
     return 1;
 }
 
-// TEMP DEBUG (2026-09-24): lists every B-spline face of one solid with
-// its REAL trim-boundary bbox (Face::boundMin/boundMax, built directly
-// from the loop's actual 3D boundary points at import time -- see
-// resolveFace/resolveLoop in step_face.cpp) -- completely independent of
-// tessellateSolid()'s own triangulation, so this can be used to check
-// whether a tessellated/colored B-spline patch's on-screen location
-// actually matches the real face's own geometry, or whether the
-// tessellation pipeline itself is misattributing/misplacing it.
 extern "C" int libfive_step_debug_bspline_faces(const char* path, int solidIdx, char* outBuf, int outBufLen)
 {
     using namespace libfive::step;

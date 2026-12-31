@@ -637,7 +637,7 @@ class ParametricResult(FieldResult):
 
 def _conditions_as_items(conditions):
     ''' The `conditions=` of parametric_optimization as a list: a single condition is a list of one.  Only optimization conditions (analysis_results.py) are read -- made from the results of the
-        analysis, which is what ties them to it (PC1, the user, 2026-11-02: "You did make parametric optimization use optimization conditions as well, right?") '''
+        analysis, which is what ties them to it '''
     from fieldes.stdlib.analysis_results import OptimizationCondition
     if isinstance(conditions, OptimizationCondition):
         conditions = [conditions]
@@ -688,7 +688,7 @@ def parametric_optimization(analysis, variables, conditions=(), max_evaluations=
         raise ParametricError("parametric_optimization: say what the design is for -- conditions=[minimize(mass_1), keep_below(max_von_mises_1, 90), ...]")
     vars_ = _variables(variables, host)
     d = len(vars_)
-    budget = int(max_evaluations) if max_evaluations else max(20, d + 2)       # (H185, the user, 2026-11-12: "The default iteration count of any optimization (topology and parametric) should be 20, not 100": it was 20 + 10 for each variable)
+    budget = int(max_evaluations) if max_evaluations else max(20, d + 2)
     if budget < d + 2:
         raise ParametricError('parametric_optimization: max_evaluations must be at least %d for %d variable(s)' % (d + 2, d))
     original = [v.start for v in vars_]
