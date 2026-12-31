@@ -61,31 +61,47 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $payload = Join-Path $work 'payload.zip'
     $root = (Resolve-Path $Folder).Path.TrimEnd('\')
+    # What goes into both packages.  The program comes from the portable folder.  The Python package, the examples, the pages and
+    # the translations come from the repository: the folder may hold files that were changed or written while working in it.
+    $content = @('python', 'examples', 'docs', 'translations', 'validation', 'godot')
+    $pages = @('README.md', 'LICENSE-GPL-2.0', 'LICENSE-MPL-2.0', 'NOTICE.md', 'CHANGELOG.md', 'KNOWN_ISSUES.md')
+    $packed = [ordered]@{}
+    foreach ($f in Get-ChildItem $root -Recurse -File -Force) {
+        $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+        $top = $rel.Split('/')[0]
+        if ($content -contains $top -or $top -eq 'blocks' -or $pages -contains $rel) { continue }
+        if ($rel -match '(^|/)__pycache__/|\.pyc$|-setup\.exe$') { continue }
+        if ($rel -eq $top -and @('.paint', '.hmap', '.uvedit') -contains $f.Extension) { continue }
+        $packed[$rel] = $f.FullName
+    }
+    foreach ($rel in (git -C $Source ls-files -- $content $pages)) {
+        if ($rel -match '\.(step|stp)$') { continue }
+        $packed[$rel] = Join-Path $Source $rel
+    }
+    $bracket = 'examples/step/PivotBearingSupportBracket.STEP'      # (the one sample part that is distributed)
+    if (Test-Path -LiteralPath (Join-Path $Source $bracket)) { $packed[$bracket] = Join-Path $Source $bracket }
+    if (-not $packed['python/fieldes/__init__.py']) { throw 'the files of the repository are not listed (git ls-files)' }
+    if (-not @($packed.Keys | Where-Object { $_ -like 'seed-cache/*' }).Count) {
+        Write-Warning 'these packages carry no solved problems of the guided tour: the tour solves them when it first shows them.'
+    }
+
     $zip = [IO.Compression.ZipFile]::Open($payload, 'Create')
     try {
-        $count = 0
-        Get-ChildItem $root -Recurse -File -Force | Where-Object {
-            $_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pyc' -and $_.Name -notlike 'FielDes-*-setup.exe'
-        } | ForEach-Object {
-            $rel = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [IO.Compression.CompressionLevel]::Optimal)
-            $count++
+        foreach ($rel in $packed.Keys) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $packed[$rel], $rel, [IO.Compression.CompressionLevel]::Optimal)
         }
     } finally { $zip.Dispose() }
-    Write-Host ("payload: {0} files, {1:N0} MB" -f $count, ((Get-Item $payload).Length / 1MB))
+    Write-Host ("payload: {0} files, {1:N0} MB" -f $packed.Count, ((Get-Item $payload).Length / 1MB))
 
-    # 2b. the same folder as the portable download, next to Setup: a zip that unpacks into a folder of the program's name
+    # 2b. the same files as the portable download, next to Setup: a zip that unpacks into a folder of the program's name
     $name = Split-Path -Leaf $root
     $portable = Join-Path (Split-Path -Parent $Out) "$name-$version-windows-x64.zip"
     New-Item -ItemType Directory -Force (Split-Path -Parent $portable) | Out-Null
     if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Force }
     $zip = [IO.Compression.ZipFile]::Open($portable, 'Create')
     try {
-        Get-ChildItem $root -Recurse -File -Force | Where-Object {
-            $_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pyc' -and $_.Name -notlike "$name-*-setup.exe"
-        } | ForEach-Object {
-            $rel = $name + '/' + $_.FullName.Substring($root.Length + 1).Replace('\', '/')
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [IO.Compression.CompressionLevel]::Optimal)
+        foreach ($rel in $packed.Keys) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $packed[$rel], ($name + '/' + $rel), [IO.Compression.CompressionLevel]::Optimal)
         }
     } finally { $zip.Dispose() }
     Write-Host ("Portable zip: {0}  ({1:N0} MB)" -f $portable, ((Get-Item $portable).Length / 1MB))
